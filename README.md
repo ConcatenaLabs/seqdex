@@ -9,13 +9,18 @@ always an atomic transaction (same-chain), a hash-time-locked contract pair
 (cross-chain) or a consensus-enforced covenant spend (passive resting orders),
 and the order-book relay holds no keys, no wallet, and no funds.
 
+Its trade daemon is a fork of [tdex-daemon](https://github.com/tdex-network/tdex-daemon),
+part of the TDEX stack by TDex Network, and its wallet daemon a fork of
+[Ocean](https://github.com/vulpemventures/ocean) by Vulpem Ventures; see
+[LICENSE](LICENSE) and [NOTICE](NOTICE).
+
 Everything here is **testnet software**. There is no Sequentia mainnet.
 
 ## Where this fits in the Sequentia ecosystem
 
 | Repo | One-liner |
 |---|---|
-| [`Sequentia`](https://github.com/ConcatenaLabs/Sequentia) | The Sequentia node (Sequentia Core, a fork of Elements 23.3.3; binaries `sequentiad` / `sequentia-cli`): consensus, anchoring, proof of stake, open fee market, plus the canonical protocol documentation in `doc/sequentia/`. |
+| [`Sequentia`](https://github.com/ConcatenaLabs/Sequentia) | The Sequentia node (Sequentia Core, a fork of Elements; binaries `sequentiad` / `sequentia-cli`): consensus, anchoring, proof of stake, open fee market, plus the canonical protocol documentation in `doc/sequentia/`. |
 | [`seqdex`](https://github.com/ConcatenaLabs/seqdex) | SeqDEX: non-custodial atomic-swap DEX - P2P order book (seqob), same-chain swaps, and cross-chain BTC<->asset swaps made safe by Bitcoin anchoring. |
 | [`seqdex-web`](https://github.com/ConcatenaLabs/seqdex-web) | The SeqDEX website, live at https://sequentiatestnet.com/dex/: three trading surfaces over the relay mounts, settling through the Ambra browser extension. |
 | [`SWK`](https://github.com/ConcatenaLabs/SWK) | Sequentia Wallet Kit: a fork of Blockstream LWK - Rust wallet library, CLI, and WASM bindings for building Sequentia (and Bitcoin testnet4) wallets. |
