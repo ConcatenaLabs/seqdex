@@ -143,12 +143,14 @@ func (e *reorgEnv) seqHdr(t *testing.T, h string) reorgHdr {
 
 type reorgTx struct {
 	Txid          string `json:"txid"`
+	Locktime      uint32 `json:"locktime"`
 	BlockHash     string `json:"blockhash"`
 	Confirmations int64  `json:"confirmations"`
 	Hex           string `json:"hex"`
 	Vin           []struct {
-		Txid string `json:"txid"`
-		Vout uint32 `json:"vout"`
+		Txid     string `json:"txid"`
+		Vout     uint32 `json:"vout"`
+		Sequence uint32 `json:"sequence"`
 	} `json:"vin"`
 	Vout []struct {
 		Value        json.Number `json:"value"`
@@ -451,6 +453,20 @@ func reorgSellerRun(t *testing.T, e *reorgEnv, dir string) {
 
 	lt, err := e.seqTx(lockTxid)
 	reorgMust(t, err)
+	if lt.Locktime != 0 {
+		t.Fatalf("asset lock %s has non-zero locktime %d; expected 0", lockTxid, lt.Locktime)
+	}
+	if len(lt.Vin) == 0 {
+		t.Fatalf("asset lock %s has no inputs", lockTxid)
+	}
+	seqs := make([]string, len(lt.Vin))
+	for i, in := range lt.Vin {
+		seqs[i] = fmt.Sprintf("0x%08x", in.Sequence)
+		if in.Sequence < 0xfffffffe {
+			t.Fatalf("asset lock %s vin[%d] sequence 0x%08x signals RBF; expected >= 0xfffffffe", lockTxid, i, in.Sequence)
+		}
+	}
+	t.Logf("asset lock %s finality: locktime=%d vin.sequence=%v", lockTxid, lt.Locktime, seqs)
 	lockBlock = lt.BlockHash
 	lh := e.seqHdr(t, lockBlock)
 	// Let the claim confirm.

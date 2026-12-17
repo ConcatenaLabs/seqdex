@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/btcsuite/btcd/txscript"
 )
@@ -17,8 +19,10 @@ import (
 // vout, fetching destination scripts, mining, broadcasting, and (for the
 // Sequentia leg) reading anchor metadata.
 type Chain struct {
-	rpc    *RPC
-	wallet string
+	rpc          *RPC
+	wallet       string
+	lockMu       sync.Mutex
+	pendingLocks map[string]string // p2sh -> verified signed tx hex (rebroadcast on retry after sendrawtransaction timeout)
 }
 
 // NewChain binds a Chain to a node and its wallet name.
@@ -138,10 +142,11 @@ func (c *Chain) findHTLCUTXOAt(p2sh string) (*FundedHTLC, error) {
 
 // locateFundedHTLC is the dry-locate that makes LockHTLC idempotent: a funding
 // this wallet already sent to the HTLC's P2SH (still unspent), whether it is in
-// the mempool or confirmed. sendtoaddress can succeed on the node while the HTTP
-// reply times out, and a retry then funded the same deterministic P2SH AGAIN —
-// two outputs the counterparty could claim with one preimage. Any lookup error
-// fails closed: better to not fund than to fund twice.
+// the mempool or confirmed. A funding broadcast can succeed on the node while
+// the HTTP reply times out, and a retry would otherwise fund the same
+// deterministic P2SH a second time — two outputs the counterparty could claim
+// with one preimage. Any lookup error fails closed: better to not fund than to
+// fund twice.
 func (c *Chain) locateFundedHTLC(p2sh, spkHex string) (*FundedHTLC, error) {
 	var txns []struct {
 		TxID     string `json:"txid"`
@@ -194,42 +199,121 @@ func (c *Chain) locateFundedHTLC(p2sh, spkHex string) (*FundedHTLC, error) {
 			if utxo != nil {
 				return &FundedHTLC{TxID: tx.TxID, Vout: v.N, Amount: coinsToAtoms(v.Value), AssetID: v.Asset}, nil
 			}
+			// This wallet already funded this deterministic P2SH and the output
+			// is now spent (e.g. claimed by the counterparty). Never fund the
+			// same redeem script a second time.
+			return nil, fmt.Errorf("HTLC %s was already funded in %s:%d and spent; refusing to fund again", p2sh, tx.TxID, v.N)
 		}
 	}
 	return c.findHTLCUTXOAt(p2sh)
 }
 
-// htlcSendArgs is sendtoaddress's named arguments for funding an HTLC: the amount
-// of the asset to the P2SH, and the fee paid in that same asset. Sequentia has an
-// open fee market, so a send whose fee asset nothing determines must name it, and
-// a node refuses one that does not ("Nothing in this transaction determines the
-// fee asset"). Every maker that funds the Sequentia leg holds the asset it locks,
-// which the node prices like any other, so that asset pays its own fee and none is
-// privileged. "" is the chain's pegged "bitcoin" asset, which then pays its fee.
+// htlcLockRPCArgs holds the RPC parameters for constructing and funding a final
+// Sequentia HTLC lock transaction: locktime 0, non-RBF (replaceable false), and
+// an explicit fee asset.
+type htlcLockRPCArgs struct {
+	Outputs     []map[string]interface{}
+	Locktime    uint32
+	Replaceable bool
+	FundOptions map[string]interface{}
+}
+
+// isHex64 reports whether s is a 64-character hexadecimal asset identifier.
+func isHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// htlcLockArgs builds the createrawtransaction outputs and fundrawtransaction
+// options for funding an HTLC. Sequentia has an open fee market, so a funding
+// transaction whose fee asset nothing determines must name it; the locked asset
+// pays its own fee ("bitcoin" when assetHex is "" or "bitcoin", where the
+// output omits "asset" so ConstructTransaction uses the chain's policy asset).
 //
-// The funding is sent final (replaceable false). A swap's lock is mined again
-// from the mempool after a Bitcoin reorganization drops its block; by then the
-// secret may be public and the funder may have claimed the other side. A lock
-// that signals replaceability lets its funder replace it in every honest
-// mempool at that moment, which drops the counterparty's claim and keeps both
-// sides of the swap (proof review PV9, runs 18 and 20).
-func htlcSendArgs(p2sh, amountCoins, assetLabel string) map[string]interface{} {
-	asset := assetLabel
-	if asset == "" {
-		asset = "bitcoin"
+// The lock is built with locktime 0 and replaceable false (nSequence 0xfffffffe)
+// so it stays final and non-replaceable across a Sequentia reorganization driven
+// by a Bitcoin reorganization: sendtoaddress applies anti-fee-sniping locktimes
+// that can exceed a post-reorg tip and prevent immediate mempool re-entry, while
+// Sequentia's send RPC does not blind confidential wallet change outputs.
+func htlcLockArgs(p2sh, amountCoins, assetHex string) htlcLockRPCArgs {
+	out := map[string]interface{}{p2sh: amountCoins}
+	feeAsset := "bitcoin"
+	if assetHex != "" && assetHex != "bitcoin" {
+		out["asset"] = assetHex
+		feeAsset = assetHex
 	}
-	named := map[string]interface{}{"address": p2sh, "amount": amountCoins, "fee_asset_label": asset, "replaceable": false}
-	if assetLabel != "" {
-		named["assetlabel"] = assetLabel
+	return htlcLockRPCArgs{
+		Outputs:     []map[string]interface{}{out},
+		Locktime:    0,
+		Replaceable: false,
+		FundOptions: map[string]interface{}{
+			"replaceable":  false,
+			"lockUnspents": false,
+			"fee_asset":    feeAsset,
+		},
 	}
-	return named
+}
+
+// resolveLockAssetHex normalizes assetLabel into either "" (pegged bitcoin, so
+// ConstructTransaction uses the chain's policy asset) or a 64-char lowercase
+// hex asset ID. Non-hex labels are resolved via dumpassetlabels.
+func (c *Chain) resolveLockAssetHex(assetLabel string) (string, error) {
+	if assetLabel == "" || strings.EqualFold(assetLabel, "bitcoin") {
+		return "", nil
+	}
+	if isHex64(assetLabel) {
+		return strings.ToLower(assetLabel), nil
+	}
+	var labels map[string]string
+	if err := c.rpc.Call(&labels, "dumpassetlabels"); err != nil {
+		return "", fmt.Errorf("resolve asset label %q via dumpassetlabels: %w", assetLabel, err)
+	}
+	hexID, ok := labels[assetLabel]
+	if !ok || !isHex64(hexID) {
+		return "", fmt.Errorf("unknown asset label %q", assetLabel)
+	}
+	return strings.ToLower(hexID), nil
 }
 
 // LockHTLC pays `amountCoins` (a decimal string, e.g. "10") of the given asset
 // to the HTLC's P2SH address and returns the funded outpoint. assetLabel may be
-// "" to pay the chain's default (pegged "bitcoin") asset — that is how the BTC
-// leg is funded.
+// "" or "bitcoin" to pay the chain's default (pegged "bitcoin") asset, a
+// 64-char hex asset ID, or a registered asset label.
+//
+// Funding uses createrawtransaction (locktime 0, replaceable false) ->
+// fundrawtransaction (replaceable false, lockUnspents false, explicit fee_asset) ->
+// blindrawtransaction (ignoreblindfail true) -> signrawtransactionwithwallet ->
+// decoderawtransaction finality & explicit-output verification ->
+// sendrawtransaction so the emitted lock is verified final (locktime 0,
+// non-RBF, explicit P2SH output) before broadcast.
 func (c *Chain) LockHTLC(redeemScript []byte, amountCoins, assetLabel string) (*FundedHTLC, error) {
+	c.lockMu.Lock()
+	defer c.lockMu.Unlock()
+
+	wantAtoms := coinsToAtoms(json.Number(amountCoins))
+	if wantAtoms == 0 {
+		return nil, fmt.Errorf("lock HTLC: invalid non-positive amount %q", amountCoins)
+	}
+	assetHex, err := c.resolveLockAssetHex(assetLabel)
+	if err != nil {
+		return nil, err
+	}
+	wantAsset := assetHex
+	if wantAsset == "" {
+		wantAsset, err = c.PeggedAsset()
+		if err != nil {
+			return nil, fmt.Errorf("lock HTLC: resolve pegged asset: %w", err)
+		}
+	}
+
 	p2sh, err := c.P2SHAddress(redeemScript)
 	if err != nil {
 		return nil, err
@@ -241,21 +325,106 @@ func (c *Chain) LockHTLC(redeemScript []byte, amountCoins, assetLabel string) (*
 	if err := c.rpc.Call(&va, "validateaddress", p2sh); err != nil {
 		return nil, err
 	}
+	if va.ScriptPubKey == "" {
+		return nil, fmt.Errorf("lock HTLC: validateaddress returned empty scriptPubKey for %s", p2sh)
+	}
 
 	// Idempotency: a funding of this exact script already sent by this wallet and
-	// still unspent is adopted instead of funding the P2SH a second time.
+	// still unspent is adopted instead of funding the P2SH a second time,
+	// provided it is final, explicit, and matches the requested amount and asset.
 	if prior, err := c.locateFundedHTLC(p2sh, va.ScriptPubKey); err != nil {
 		return nil, fmt.Errorf("lock HTLC: cannot establish whether it is already funded: %w", err)
 	} else if prior != nil {
+		if prior.Amount == 0 || prior.AssetID == "" {
+			return nil, fmt.Errorf("lock HTLC: prior output %s:%d is missing explicit amount or asset", prior.TxID, prior.Vout)
+		}
+		if prior.Amount != wantAtoms {
+			return nil, fmt.Errorf("lock HTLC: prior output %s:%d amount %d != requested %d", prior.TxID, prior.Vout, prior.Amount, wantAtoms)
+		}
+		if !strings.EqualFold(prior.AssetID, wantAsset) {
+			return nil, fmt.Errorf("lock HTLC: prior output %s:%d asset %s != requested %s", prior.TxID, prior.Vout, prior.AssetID, wantAsset)
+		}
+		var priorTx struct {
+			Locktime uint32 `json:"locktime"`
+			Vin      []struct {
+				Sequence uint32 `json:"sequence"`
+			} `json:"vin"`
+		}
+		if err := c.rpc.Call(&priorTx, "getrawtransaction", prior.TxID, true); err != nil {
+			return nil, fmt.Errorf("lock HTLC: verify prior lock finality %s: %w", prior.TxID, err)
+		}
+		if priorTx.Locktime != 0 {
+			return nil, fmt.Errorf("lock HTLC: prior lock %s has non-zero locktime %d", prior.TxID, priorTx.Locktime)
+		}
+		if len(priorTx.Vin) == 0 {
+			return nil, fmt.Errorf("lock HTLC: prior lock %s has no inputs", prior.TxID)
+		}
+		for i, in := range priorTx.Vin {
+			if in.Sequence < 0xfffffffe {
+				return nil, fmt.Errorf("lock HTLC: prior lock %s vin[%d] sequence 0x%08x signals RBF", prior.TxID, i, in.Sequence)
+			}
+		}
+		delete(c.pendingLocks, p2sh)
 		return prior, nil
 	}
 
-	var txid string
-	if err := c.rpc.CallNamed(&txid, "sendtoaddress", htlcSendArgs(p2sh, amountCoins, assetLabel)); err != nil {
-		return nil, err
+	// If a previous attempt signed a verified tx for this P2SH and timed out
+	// during sendrawtransaction before the wallet noticed it, rebroadcast that
+	// exact tx instead of building a second funding transaction.
+	signedHex := c.pendingLocks[p2sh]
+	if signedHex == "" {
+		args := htlcLockArgs(p2sh, amountCoins, assetHex)
+
+		var rawHex string
+		if err := c.rpc.Call(&rawHex, "createrawtransaction", []interface{}{}, args.Outputs, args.Locktime, args.Replaceable); err != nil {
+			return nil, err
+		}
+		var funded struct {
+			Hex string `json:"hex"`
+		}
+		if err := c.rpc.Call(&funded, "fundrawtransaction", rawHex, args.FundOptions); err != nil {
+			return nil, err
+		}
+		if funded.Hex == "" {
+			return nil, fmt.Errorf("fundrawtransaction returned empty hex")
+		}
+		var blindedHex string
+		if err := c.rpc.Call(&blindedHex, "blindrawtransaction", funded.Hex, true); err != nil {
+			return nil, err
+		}
+		if blindedHex == "" {
+			return nil, fmt.Errorf("blindrawtransaction returned empty hex")
+		}
+		var signed struct {
+			Hex      string `json:"hex"`
+			Complete bool   `json:"complete"`
+			Errors   []struct {
+				Error string `json:"error"`
+			} `json:"errors"`
+		}
+		if err := c.rpc.Call(&signed, "signrawtransactionwithwallet", blindedHex); err != nil {
+			return nil, err
+		}
+		if !signed.Complete || signed.Hex == "" {
+			if len(signed.Errors) > 0 && signed.Errors[0].Error != "" {
+				return nil, fmt.Errorf("signrawtransactionwithwallet incomplete (complete=%v): %s", signed.Complete, signed.Errors[0].Error)
+			}
+			return nil, fmt.Errorf("signrawtransactionwithwallet incomplete (complete=%v, empty_hex=%v)", signed.Complete, signed.Hex == "")
+		}
+		signedHex = signed.Hex
 	}
 
-	var raw struct {
+	// Verify finality (including non-replaceable unconfirmed ancestors) and
+	// explicit HTLC output on the signed transaction before broadcasting so a
+	// node cannot silently emit a timelocked, replaceable, or blinded lock.
+	var decoded struct {
+		Txid     string `json:"txid"`
+		Locktime uint32 `json:"locktime"`
+		Vin      []struct {
+			Txid     string `json:"txid"`
+			Vout     uint32 `json:"vout"`
+			Sequence uint32 `json:"sequence"`
+		} `json:"vin"`
 		Vout []struct {
 			Value        json.Number `json:"value"`
 			Asset        string      `json:"asset"`
@@ -265,20 +434,124 @@ func (c *Chain) LockHTLC(redeemScript []byte, amountCoins, assetLabel string) (*
 			} `json:"scriptPubKey"`
 		} `json:"vout"`
 	}
-	if err := c.rpc.Call(&raw, "getrawtransaction", txid, true); err != nil {
-		return nil, err
+	if err := c.rpc.Call(&decoded, "decoderawtransaction", signedHex); err != nil {
+		return nil, fmt.Errorf("decoderawtransaction before broadcast: %w", err)
 	}
-	for _, v := range raw.Vout {
-		if v.ScriptPubKey.Hex == va.ScriptPubKey {
-			return &FundedHTLC{
-				TxID:    txid,
-				Vout:    v.N,
-				Amount:  coinsToAtoms(v.Value),
-				AssetID: v.Asset,
-			}, nil
+	if decoded.Txid == "" {
+		return nil, fmt.Errorf("decoderawtransaction returned empty txid; refusing to broadcast")
+	}
+	if decoded.Locktime != 0 {
+		return nil, fmt.Errorf("signed HTLC lock has non-zero locktime %d; refusing to broadcast", decoded.Locktime)
+	}
+	if len(decoded.Vin) == 0 {
+		return nil, fmt.Errorf("signed HTLC lock has no inputs; refusing to broadcast")
+	}
+	checkedParents := make(map[string]bool, len(decoded.Vin))
+	for i, in := range decoded.Vin {
+		if in.Sequence < 0xfffffffe {
+			return nil, fmt.Errorf("signed HTLC lock vin[%d] sequence 0x%08x signals RBF; refusing to broadcast", i, in.Sequence)
+		}
+		if in.Txid == "" || checkedParents[in.Txid] {
+			continue
+		}
+		checkedParents[in.Txid] = true
+		var parentConfs int64
+		var parentUtxo *struct {
+			Confirmations int64 `json:"confirmations"`
+		}
+		if err := c.rpc.Call(&parentUtxo, "gettxout", in.Txid, in.Vout, true); err != nil {
+			return nil, fmt.Errorf("verify parent %s:%d finality before broadcast: %w", in.Txid, in.Vout, err)
+		}
+		if parentUtxo != nil {
+			parentConfs = parentUtxo.Confirmations
+		} else {
+			var parentRaw struct {
+				Confirmations int64 `json:"confirmations"`
+			}
+			if err := c.rpc.Call(&parentRaw, "getrawtransaction", in.Txid, true); err != nil {
+				return nil, fmt.Errorf("verify parent %s finality before broadcast: %w", in.Txid, err)
+			}
+			parentConfs = parentRaw.Confirmations
+		}
+		if parentConfs <= 0 {
+			var mp struct {
+				BIP125Replaceable bool `json:"bip125-replaceable"`
+			}
+			if err := c.rpc.Call(&mp, "getmempoolentry", in.Txid); err != nil {
+				return nil, fmt.Errorf("verify unconfirmed parent %s mempool replaceability: %w", in.Txid, err)
+			}
+			if mp.BIP125Replaceable {
+				return nil, fmt.Errorf("signed HTLC lock spends unconfirmed replaceable ancestor %s; refusing to broadcast", in.Txid)
+			}
 		}
 	}
-	return nil, fmt.Errorf("HTLC output not found in funding tx %s", txid)
+	var matchedOut *FundedHTLC
+	for _, v := range decoded.Vout {
+		if v.ScriptPubKey.Hex != va.ScriptPubKey {
+			continue
+		}
+		if matchedOut != nil {
+			return nil, fmt.Errorf("signed HTLC lock has multiple outputs for %s; refusing to broadcast", p2sh)
+		}
+		gotAtoms := coinsToAtoms(v.Value)
+		if v.Value == "" || gotAtoms != wantAtoms || v.Asset == "" {
+			return nil, fmt.Errorf("signed HTLC output vout %d is blinded or has unexpected amount/asset (value=%q asset=%q); refusing to broadcast", v.N, v.Value, v.Asset)
+		}
+		if !strings.EqualFold(v.Asset, wantAsset) {
+			return nil, fmt.Errorf("signed HTLC output vout %d asset %s != requested %s; refusing to broadcast", v.N, v.Asset, wantAsset)
+		}
+		matchedOut = &FundedHTLC{
+			TxID:    decoded.Txid,
+			Vout:    v.N,
+			Amount:  gotAtoms,
+			AssetID: v.Asset,
+		}
+	}
+	if matchedOut == nil {
+		return nil, fmt.Errorf("signed HTLC lock missing output for %s; refusing to broadcast", p2sh)
+	}
+
+	if c.pendingLocks == nil {
+		c.pendingLocks = make(map[string]string)
+	}
+	c.pendingLocks[p2sh] = signedHex
+
+	var txid string
+	if err := c.rpc.Call(&txid, "sendrawtransaction", signedHex); err != nil {
+		// If the node already accepted this exact transaction (e.g. a previous
+		// sendrawtransaction timed out after mempool acceptance), recover its
+		// txid instead of leaving the caller stuck or double-funding.
+		var utxo *struct {
+			Confirmations int `json:"confirmations"`
+		}
+		if gerr := c.rpc.Call(&utxo, "gettxout", decoded.Txid, matchedOut.Vout, true); gerr == nil && utxo != nil {
+			delete(c.pendingLocks, p2sh)
+			return matchedOut, nil
+		}
+		// Only drop the cached tx when the node returned a definite JSON-RPC
+		// rejection AND confirms decoded.Txid is absent from chain/mempool
+		// (-5). If it exists (already mined/spent), fail closed without
+		// dropping safety; on transport errors keep the cached tx so a retry
+		// rebroadcasts the same tx rather than double-funding.
+		var re *rpcErr
+		if errors.As(err, &re) {
+			var probe json.RawMessage
+			perr := c.rpc.Call(&probe, "getrawtransaction", decoded.Txid, false)
+			var pre *rpcErr
+			if errors.As(perr, &pre) && pre.Code == -5 {
+				delete(c.pendingLocks, p2sh)
+			}
+		}
+		return nil, err
+	}
+	if txid == "" {
+		return nil, fmt.Errorf("sendrawtransaction returned empty txid")
+	}
+	if !strings.EqualFold(txid, decoded.Txid) {
+		return nil, fmt.Errorf("sendrawtransaction txid %s != decoded txid %s", txid, decoded.Txid)
+	}
+	delete(c.pendingLocks, p2sh)
+	return matchedOut, nil
 }
 
 // NewDestScript returns a fresh address' scriptPubKey to receive a redeem/refund.
