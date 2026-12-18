@@ -23,8 +23,9 @@ is a 2026-07-08 snapshot).
 
 The repo holds seven Go modules; the two that matter are `daemon/` and
 `wallet/` (the others are the top-level `proto/gen` module and small
-self-contained modules under `daemon/pkg` and `daemon/cmd/migration`). Build
-the two service modules:
+self-contained modules under `daemon/pkg` and `daemon/cmd/migration`). There is
+no committed `go.work`; keep any Go workspace file local. Build the two service
+modules:
 
 ```sh
 cd daemon && go build ./...
@@ -49,7 +50,14 @@ go build -o ../bin/seqdex-wallet ./cmd/oceand       # wallet daemon
 
 (Upstream `make build` in `daemon/` builds `tdexd` via `scripts/build` with
 CGO and `-ldflags="-s -w"`; the plain `go build` above is fine for
-development.)
+development. Always pass `-o ../bin/<name>` when building from `daemon/` or
+`wallet/` so binaries are not left inside the module directories.)
+
+`daemon/Makefile` also provides `test` (`-race`), `cov`, `vet`, `lint`
+(`golangci-lint`), `proto`, `mock`, and `integrationtest`. Note that `make run`
+and `daemon/resources/compose/docker-compose.yml` are stale upstream remnants
+that export `TDEX_*` variables; `tdexd` reads `SEQDEX_*` instead (the only
+remaining `TDEX_` variable is `TDEX_OPERATOR_DATADIR` in `cmd/tdex`).
 
 ## Tests
 
@@ -62,6 +70,13 @@ cd ../wallet && go test ./pkg/...
 
 Notes:
 
+- CI (`.github/workflows/tests.yml`) builds both modules and runs their Go
+  tests on every pull request and on `main`, including `daemon/pkg/explorer`
+  (a separate Go module omitted from `daemon/`'s `./...`) and the `wallet/`
+  storage tests against Postgres (`make pg` in `wallet/`). It skips
+  `daemon/test/e2e` (`make integrationtest`) and the regtest/Lightning-gated
+  tests (`SEQDEX_XCHAIN_*`, `SEQDEX_BTC_REGTEST`, `SEQLN_*`,
+  `TEST_*_ENDPOINT`), which self-skip when unset.
 - `daemon/pkg/xchain` contains real two-chain integration tests
   (`TestCrossChainSwap`, `TestReverseCrossChainSwap`, anchor negative tests).
   They automatically start and stop a two-chain regtest via
@@ -362,6 +377,52 @@ The daemon and wallet vendor their own generated stubs under
 `daemon/api-spec/protobuf/gen` and `wallet/api-spec/protobuf/gen`
 (`make proto` in each directory; requires buf).
 
+## Implementation and operational notes
+
+- **`daemon/pkg/xchain/` is live.** Although the legacy RFQ cross-chain rail is
+  gone, `daemon/pkg/xchain/` is the live cross-chain HTLC engine imported by
+  `seqob-maker`, `seqob-cli`, `seqob-settler`, `seqob-bridge`, `seqob-crosser`,
+  the `daemon/internal/seqob/client/x*.go` courier drivers (`xcourier*.go`,
+  `xdriver*.go`, `xminslice.go`), `cmd/seqdex-xchain-swapdemo`, and `tdexd`'s
+  fee-rate client (`daemon/internal/core/application/wallet/feerates.go`).
+  Determine dead code by reachability from live entry points rather than by
+  package or file name.
+- **Each maker requires a unique identity key.** Supply a distinct
+  `-maker-priv` key (or let the process generate one) per running `seqob-maker`
+  instance. Sharing a maker identity key across live makers cross-wires courier
+  swap sessions and can strand a funded taker HTLC until its CLTV refund. Keep
+  the maker's `-xstate-dir` and `seqob-crosser`'s `-state-dir` directories
+  intact so interrupted swaps remain recoverable.
+- **Maker shutdown and supervision.** `seqob-maker` drains in-flight lifts on
+  `SIGTERM` before exiting so it does not terminate mid-swap. It also exits
+  intentionally shortly before its offers expire (or at `-max-quote-age`)
+  rather than leaving expired offers on the book, and expects an external
+  supervisor to restart it. Systemd units and deployment scripts are maintained
+  outside this repository.
+- **Counterparty-supplied values are always clamped.** Cross-chain drivers
+  treat counterparty-reported courier values (such as confirmation heights and
+  amounts) as untrusted and clamp them rather than trusting them directly.
+- **The native asset is not 1:1 for fees.** Network fees are sized from the
+  node's published exchange rates (`getfeeexchangerates`) for every asset,
+  including the native asset; assuming a 1:1 rate under-pays fees.
+- **Offer canonical bytes and covenant byte order are a cross-language
+  contract.** `CanonicalOfferBytes` (`daemon/internal/seqob/offer/offer.go`)
+  excludes mutable chain-location fields — the outpoint on `CovenantTerms`,
+  `SimplicityCovenantTerms`, `RoundOrderTerms`, and `GatedOrderTerms`; the
+  coin locator and value on `RestingLeafTerms`; and the two coins on
+  `PoolTerms` — so the relay can re-point a resting order after a partial fill
+  while its maker is offline. `sequentia-web-wallet` re-implements offer
+  canonical signing and covenant construction in JavaScript, so wire-format or
+  byte-order changes must land in both repositories together. At the covenant
+  boundary, asset IDs, programs, and keys use internal byte order (matching
+  on-chain introspection), while txids and RPC outputs use display byte order.
+  Golden vector files pin the Go and JavaScript implementations together:
+  - `daemon/internal/seqob/offer/testdata/covenant_offer_vectors.json`
+  - `daemon/internal/seqob/offer/testdata/simplicity_offer_vectors.json`
+  - `daemon/internal/seqob/offer/testdata/resting_leaf_offer_vectors.json`
+  - `daemon/internal/seqob/offer/testdata/time_in_force_offer_vectors.json`
+  - `daemon/pkg/covenant/testdata/fill_vectors.json`
+
 ## Contributing
 
 - Branch from `main`, open PRs against `main`.
@@ -369,5 +430,5 @@ The daemon and wallet vendor their own generated stubs under
 - Module import paths are `github.com/aejkcs50/seqdex/...` (a historical
   GitHub username; the modules are self-contained so this only affects import
   strings, not fetching).
-- Never commit keys, seeds, RPC credentials, or wallet files; the repo is
-  public.
+- Never commit keys, seeds, wallet files, RPC credentials, `.env` files, or
+  tokens; the repo is public.
