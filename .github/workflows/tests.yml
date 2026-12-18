@@ -1,7 +1,7 @@
 # Build both modules and run their Go tests on every pull request and on main, on Go 1.25.0,
 # the Go the testnet server builds the daemons with.
 #
-# Not run here, by design (CLAUDE.md, "Build and test"):
+# Not run here, by design (see docs/DEV.md, "Tests"):
 # - SKIPPED (needs a regtest stack): daemon/test/e2e (`make integrationtest`), and every test
 #   gated on SEQDEX_XCHAIN_*, SEQDEX_BTC_REGTEST, SEQLN_* or TEST_*_ENDPOINT; those skip
 #   themselves when the variable is unset.
