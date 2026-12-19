@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/aejkcs50/seqdex/daemon/internal/posfinality"
 	"github.com/btcsuite/btcd/txscript"
 )
 
@@ -913,25 +914,15 @@ func (c *Chain) BlockOnActiveChain(blockHash string) (bool, error) {
 	return hdr.Confirmations > 0, nil
 }
 
-// BlockCertification reports whether a Sequentia block is quorum-certified
-// (immediately final): its committee countersignatures reached the quorum. This
-// is stronger than anchoring — anchoring binds the leg to Bitcoin, quorum
-// certification means the committee finalized it. `present` is false against a
-// node predating the getblockheader poscertified field, so the caller can keep
-// anchor-only behavior during a rolling upgrade rather than break.
+// BlockCertification reports the PoS verdict for this block. Only headers
+// with neither finality field retain the anchor-only fallback.
 func (c *Chain) BlockCertification(blockHash string) (certified, present bool, err error) {
-	var hdr struct {
-		PosCertified   *bool `json:"poscertified"`
-		PosCountersigs *int  `json:"poscountersigs"`
-		PosQuorum      *int  `json:"posquorum"`
+	var hdr posfinality.Header
+	if err := c.rpc.Call(&hdr, "getblockheader", blockHash, true); err != nil {
+		return false, false, err
 	}
-	if e := c.rpc.Call(&hdr, "getblockheader", blockHash, true); e != nil {
-		return false, false, e
-	}
-	if hdr.PosCertified == nil {
-		return false, false, nil // node without the field: caller falls back to anchor-only
-	}
-	return *hdr.PosCertified, true, nil
+	certified, present = hdr.Verdict()
+	return certified, present, nil
 }
 
 // BlockHashOfTx returns the block hash that confirmed a tx (the SEQ-leg block

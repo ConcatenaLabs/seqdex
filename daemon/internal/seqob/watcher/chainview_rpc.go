@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aejkcs50/seqdex/daemon/internal/posfinality"
 	"github.com/aejkcs50/seqdex/daemon/pkg/covenant"
 )
 
@@ -240,7 +241,7 @@ func (c *rpcChain) TxStatus(txid string) (TxStatus, error) {
 			Confirmations int64  `json:"confirmations"`
 			Height        int64  `json:"height"`
 			AnchorHeight  *int64 `json:"anchorheight"`
-			PosCertified  *bool  `json:"poscertified"`
+			posfinality.Header
 		}
 		if err := c.call(&hdr, "getblockheader", tx.BlockHash, true); err != nil {
 			return ts, err
@@ -251,12 +252,10 @@ func (c *rpcChain) TxStatus(txid string) (TxStatus, error) {
 			if hdr.AnchorHeight != nil {
 				ts.BlockAnchor = *hdr.AnchorHeight
 			}
-			if hdr.PosCertified != nil {
-				ts.CertPresent = true
-				ts.Certified = *hdr.PosCertified
-				if !ts.Certified {
-					ts.Certified = c.certifiedAbove(hdr.Height, hdr.Confirmations)
-				}
+			ts.HeaderDepth = hdr.AnchorDepth
+			ts.Certified, ts.CertPresent = hdr.Verdict()
+			if hdr.PosFinal == nil && ts.CertPresent && !ts.Certified {
+				ts.Certified = c.certifiedAbove(hdr.Height, hdr.Confirmations)
 			}
 			return ts, nil
 		}
@@ -269,9 +268,8 @@ func (c *rpcChain) TxStatus(txid string) (TxStatus, error) {
 	return ts, nil
 }
 
-// certifiedAbove reports whether a block above height (on the active chain, up
-// to the tip and at most certLookback blocks) is quorum-certified: a certified
-// block cannot be left without leaving its ancestors.
+// certifiedAbove looks for a legacy descendant certificate. At the activation
+// boundary the first explicit verdict already accounts for later proofs.
 func (c *rpcChain) certifiedAbove(height, confirmations int64) bool {
 	top := height + confirmations - 1
 	if top > height+certLookback {
@@ -282,14 +280,12 @@ func (c *rpcChain) certifiedAbove(height, confirmations int64) bool {
 		if err := c.call(&bh, "getblockhash", h); err != nil {
 			return false
 		}
-		var hdr struct {
-			PosCertified *bool `json:"poscertified"`
-		}
+		var hdr posfinality.Header
 		if err := c.call(&hdr, "getblockheader", bh, true); err != nil {
 			return false
 		}
-		if hdr.PosCertified != nil && *hdr.PosCertified {
-			return true
+		if final, _ := hdr.Verdict(); hdr.PosFinal != nil || final {
+			return final
 		}
 	}
 	return false
