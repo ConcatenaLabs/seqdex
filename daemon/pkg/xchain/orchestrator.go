@@ -213,7 +213,7 @@ type AnchorEvidence struct {
 	SeqBlockAnchor   int64
 	AnchorStatus     string
 	NodeAnchorHeight int64
-	Certified        bool // the SEQ block is quorum-certified (immediately final)
+	Certified        bool // the SEQ block passes its PoS rule
 	CertPresent      bool // the node reported certification (false = pre-upgrade node)
 	OK               bool
 }
@@ -240,11 +240,8 @@ func (s *Swap) VerifySeqLegSafe(seqBlockHash string, btcLegHeight int64) (*Ancho
 	if err != nil {
 		return nil, err
 	}
-	// Quorum certification, IN ADDITION to anchoring (Alberto 2026-07-02): a leg's
-	// block must be immediately-final (committee quorum), not merely anchored.
-	// NOTE: this does NOT add any min-anchor-DEPTH wait — that would defeat
-	// Sequentia's real-time anchoring (kept 0-conf on the anchor axis on purpose).
-	// Feature-detected: a node predating the poscertified field keeps anchor-only.
+	// Enforce the block's PoS verdict alongside ordering and node health.
+	// No extra anchor burial is required for this leg.
 	certified, certPresent, cerr := s.seq.BlockCertification(seqBlockHash)
 	if cerr != nil {
 		return nil, cerr

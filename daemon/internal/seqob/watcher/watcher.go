@@ -315,6 +315,10 @@ func finality(ts TxStatus, a AnchorTip, anchorKnown bool, required int64) (depth
 		if depth < 0 {
 			depth = 0
 		}
+		// Both the height difference and any reported burial must suffice.
+		if ts.HeaderDepth != nil && *ts.HeaderDepth < depth {
+			depth = *ts.HeaderDepth
+		}
 		return depth, certified, certified && a.Status == "ok" && depth >= required
 	}
 	depth = ts.Confirmations - 1

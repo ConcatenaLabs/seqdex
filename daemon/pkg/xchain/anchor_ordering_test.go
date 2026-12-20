@@ -39,6 +39,7 @@ const (
 )
 
 type mockBlock struct {
+	fields    map[string]interface{}
 	anchor    int64
 	certified bool
 	orphaned  bool // known header, no longer on the active chain (confirmations -1)
@@ -76,10 +77,14 @@ func (m *mockSeqNode) chain(t *testing.T) *xchain.Chain {
 			if b.orphaned {
 				confs = -1
 			}
-			reply(map[string]interface{}{
+			header := map[string]interface{}{
 				"hash": hash, "anchorheight": b.anchor, "poscertified": b.certified,
 				"poscountersigs": 15, "posquorum": 14, "confirmations": confs,
-			})
+			}
+			for k, v := range b.fields {
+				header[k] = v
+			}
+			reply(header)
 		case "getanchorstatus":
 			reply(map[string]interface{}{
 				"validateanchor": true, "tipheight": 47958,
@@ -235,5 +240,41 @@ func TestVerifySeqLegSafeRequiresQuorumCertification(t *testing.T) {
 	}
 	if errors.Is(err, xchain.ErrAnchorOrderingTerminal) {
 		t.Fatalf("certification accrues over time, so this must stay retryable: %v", err)
+	}
+}
+
+func TestExplicitFinality(t *testing.T) {
+	for _, tc := range []struct {
+		name, field string
+		value       interface{}
+		want        bool
+	}{
+		{"legacy", "posfinal", nil, true},
+		{"pending", "posfinal", false, false},
+		{"final", "poscertified", false, true},
+		{"stalled", "chain_operational", false, false},
+		{"conflict", "unresolvedconflict", true, false},
+		{"undecided", "anchorstatus", "undecided", false},
+		{"no health", "chain_operational", nil, false},
+		{"no conflict flag", "unresolvedconflict", nil, false},
+		{"no status", "anchorstatus", nil, false},
+		{"depth unavailable", "anchordepth", -1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := map[string]interface{}{"posfinal": true, "unresolvedconflict": false, "chain_operational": true, "anchorstatus": "standing"}
+			if tc.value == nil {
+				delete(fields, tc.field)
+			} else {
+				fields[tc.field] = tc.value
+			}
+			node := mockSeqNode{
+				blocks:    map[string]mockBlock{liveLegBlock: {anchor: liveBTCLegHeight, certified: true, fields: fields}},
+				tipAnchor: liveBTCLegHeight, tipStatus: "ok",
+			}
+			ev, err := node.swap(t).VerifySeqLegSafe(liveLegBlock, liveBTCLegHeight)
+			if (err == nil) != tc.want || (err != nil && !errors.Is(err, xchain.ErrAnchorOrdering)) {
+				t.Fatalf("want safe=%v, got %+v, %v", tc.want, ev, err)
+			}
+		})
 	}
 }

@@ -140,9 +140,10 @@ type TxStatus struct {
 	Block         string
 	Height        int64
 	Confirmations int64
-	BlockAnchor   int64 // the Bitcoin anchor height its block commits
-	CertPresent   bool  // the node reports quorum certification
-	Certified     bool  // its block, or one above it, is quorum-certified
+	BlockAnchor   int64  // the Bitcoin anchor height its block commits
+	HeaderDepth   *int64 // anchor depth reported for this block, when available
+	CertPresent   bool   // the node reports a PoS verdict
+	Certified     bool   // the block passes its PoS rule
 }
 
 // AnchorTip is the Bitcoin anchor of the node's tip.
