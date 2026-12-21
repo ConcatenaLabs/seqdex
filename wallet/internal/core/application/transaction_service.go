@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"math/bits"
 	"os"
 	"strings"
 	"time"
@@ -578,6 +579,9 @@ func (ts *TransactionService) Transfer(
 	ctx context.Context, accountName string, outputs Outputs,
 	millisatsPerByte uint64,
 ) (string, error) {
+	if err := outputs.checkTotals(); err != nil {
+		return "", err
+	}
 	// Ensure lbtc outs are not dust.
 	for _, out := range outputs {
 		if out.Asset == ts.network.AssetID {
@@ -607,7 +611,8 @@ func (ts *TransactionService) Transfer(
 		return "", fmt.Errorf("account %s has 0 balance", accountName)
 	}
 	for asset, amount := range outputs.totalAmountByAsset() {
-		if (balance[asset].Confirmed + balance[asset].Unconfirmed) < amount {
+		// the total is capped at the largest uint64, which covers any amount
+		if b, ok := balance[asset]; !ok || b.Total() < amount {
 			return "", fmt.Errorf(
 				"not enough funds to cover amount %d of asset %s", amount, asset,
 			)
@@ -683,6 +688,32 @@ func (ts *TransactionService) Transfer(
 		inputsByIndex[uint32(i)] = input
 	}
 
+	// A supervised asset anywhere in this transaction makes all of it
+	// explicit, change included.
+	supervised := touchesSupervisedAsset(outputs.toWalletOutputs()) ||
+		supervisedAssets[strings.ToLower(feeAsset)]
+	for asset := range changeByAsset {
+		if supervisedAssets[strings.ToLower(asset)] {
+			supervised = true
+		}
+	}
+	// newChange makes a change output on a fresh internal address.
+	newChange := func(asset string, amount uint64) (wallet.Output, error) {
+		addressesInfo, err := walletRepo.DeriveNextInternalAddressesForAccount(
+			ctx, account.Namespace, 1,
+		)
+		if err != nil {
+			return wallet.Output{}, err
+		}
+		script, _ := hex.DecodeString(addressesInfo[0].Script)
+		var blindingKey []byte
+		if !account.Unconf && !supervised {
+			addr, _ := seqnet.FromConfidential(addressesInfo[0].Address, ts.network)
+			blindingKey = addr.BlindingKey
+		}
+		return wallet.Output{Asset: asset, Amount: amount, Script: script, BlindingKey: blindingKey}, nil
+	}
+
 	changeOutputs := make([]wallet.Output, 0)
 	if len(changeByAsset) > 0 {
 		addressesInfo, err := walletRepo.DeriveNextInternalAddressesForAccount(
@@ -690,18 +721,6 @@ func (ts *TransactionService) Transfer(
 		)
 		if err != nil {
 			return "", err
-		}
-
-		// A supervised asset anywhere in this transaction makes all of it
-		// explicit, change included.
-		supervised := touchesSupervisedAsset(outputs.toWalletOutputs())
-		if !supervised {
-			for asset := range changeByAsset {
-				if supervisedAssets[strings.ToLower(asset)] {
-					supervised = true
-					break
-				}
-			}
 		}
 
 		i := 0
@@ -757,110 +776,121 @@ func (ts *TransactionService) Transfer(
 			}
 		}
 
-		// If feeAmount is greater than the feeAsset change, another coin-selection
-		// round is required, but only in case the user is not trasferring the
-		// whole balance.
+		// If feeAmount is greater than the feeAsset change, the fee is taken from an
+		// output of the fee asset that can afford it, or paid by more inputs.
 		if feeAmount > changeByAsset[feeAsset] {
-			if changeByAsset[feeAsset] == 0 {
-				// If there's no dust it means no change was actually produced during
-				// the first coin selection. In this case, the fee amount is subtracted
-				// from the output of the same asset with the biggest amount.
-				if dust == 0 {
-					outIndex := 0
-					outAmount := uint64(0)
-					for i, out := range outputs {
-						if out.Asset == feeAsset {
-							if out.Amount >= outAmount {
-								outIndex = i
-								outAmount = out.Amount
-							}
-						}
+			// the feeAsset change or its dust, whichever there is, already funds part of it
+			have := changeByAsset[feeAsset] + dust
+			covered := false
+			if have == 0 {
+				// No change was produced during the first coin selection: the fee amount
+				// is subtracted from the output of the fee asset with the biggest amount,
+				// if there is one that can pay it in full.
+				outIndex := -1
+				for i, out := range outs {
+					if out.Asset != feeAsset || out.Amount <= feeAmount {
+						continue
 					}
+					if outIndex < 0 || out.Amount >= outs[outIndex].Amount {
+						outIndex = i
+					}
+				}
+				if outIndex >= 0 {
+					covered = true
 					if outs[outIndex].Amount-feeAmount >= ts.dustAmount {
-						outs[outIndex] = wallet.Output{
-							Asset:        outs[outIndex].Asset,
-							Amount:       outs[outIndex].Amount - feeAmount,
-							Script:       outs[outIndex].Script,
-							BlindingKey:  outs[outIndex].BlindingKey,
-							BlinderIndex: outs[outIndex].BlinderIndex,
-						}
+						outs[outIndex].Amount -= feeAmount
 					} else {
 						// Otherwise the target output becomes fees.
 						feeAmount = outs[outIndex].Amount
-						outs = append(
-							outs[:outIndex], outs[outIndex+1:]...,
-						)
+						outs = append(outs[:outIndex], outs[outIndex+1:]...)
 					}
 				}
-			} else {
-				targetAsset := feeAsset
-				targetAmount := changeByAsset[feeAsset] - feeAmount
-
-				// Coin-selection must be done over remaining utxos.
-				remainingUtxos := getRemainingUtxos(utxos, selectedUtxos)
-				selectedUtxos, _, err := DefaultCoinSelector.SelectUtxos(
-					remainingUtxos, targetAmount, targetAsset,
-				)
-				if err != nil {
-					return "", err
-				}
-
-				for _, u := range selectedUtxos {
-					input := wallet.Input{
-						TxID:            u.TxID,
-						TxIndex:         u.VOut,
-						Value:           u.Value,
-						Asset:           u.Asset,
-						Script:          u.Script,
-						ValueBlinder:    u.ValueBlinder,
-						AssetBlinder:    u.AssetBlinder,
-						ValueCommitment: u.ValueCommitment,
-						AssetCommitment: u.AssetCommitment,
-						Nonce:           u.Nonce,
-					}
-					inputs = append(inputs, input)
-					inputsByIndex[uint32(len(inputs))] = input
-				}
-
-				// Now that we have all inputs and outputs, estimate the real fee
-				// amount (native atoms) and convert it to feeAsset atoms (round UP)
-				// so the comparisons below are all denominated in feeAsset.
-				feeAmount := feeInAsset(wallet.EstimateFees(
-					inputs, append(outs, changeOutputs...), millisatsPerByte,
-				), feeRate)
-
-				outAmount := uint64(0)
-				for _, out := range outs {
-					if out.Asset == feeAsset {
-						outAmount += out.Amount
-					}
-				}
-				inAmount := uint64(0)
-				for _, in := range inputs {
-					if in.Asset == feeAsset {
-						inAmount += in.Value
-					}
-				}
-
-				// The change is calculated as:
-				// total in amount - (total out amount + fee amount)
-				changeAmount := inAmount - outAmount - feeAmount
-				changeIndex := 0
+			}
+			if !covered {
+				// The fee is paid with more inputs of the fee asset. Its change output, if
+				// there is one already, is set aside: whether the transaction has one, and
+				// of what amount, is decided here along with the fee, for its size counts
+				// towards the fee.
+				var feeChange *wallet.Output
+				otherOuts := append([]wallet.Output{}, outs...)
+				otherChange := make([]wallet.Output, 0, len(changeOutputs))
 				for i, out := range changeOutputs {
 					if out.Asset == feeAsset {
-						changeIndex = i
-						break
+						feeChange = &changeOutputs[i]
+						continue
 					}
+					otherChange = append(otherChange, out)
 				}
-
-				// The change output is updated and eventually removed if became dust,
-				changeOutputs[changeIndex].Amount = changeAmount
-				if changeAmount < ts.dustAmount {
-					feeAmount += changeAmount
-					changeOutputs = append(
-						changeOutputs[:changeIndex], changeOutputs[changeIndex+1:]...,
+				otherOuts = append(otherOuts, otherChange...)
+				estimateFee := func(outputs []wallet.Output) uint64 {
+					return feeInAsset(
+						wallet.EstimateFees(inputs, outputs, millisatsPerByte), feeRate,
 					)
 				}
+
+				// available is what the inputs of the fee asset leave after its outputs, to
+				// split between the fee and the change.
+				available := have
+				for {
+					feeAmount = estimateFee(otherOuts)
+					if available >= feeAmount {
+						break
+					}
+
+					// Every input added raises the fee, so this goes on until they pay for
+					// themselves too, or the account has no more of them.
+					feeUtxos, _, err := DefaultCoinSelector.SelectUtxos(
+						getRemainingUtxos(utxos, selectedUtxos), feeAmount-available, feeAsset,
+					)
+					if err != nil {
+						return "", fmt.Errorf("not enough funds to pay the fee: %w", err)
+					}
+					for _, u := range feeUtxos {
+						input := wallet.Input{
+							TxID:            u.TxID,
+							TxIndex:         u.VOut,
+							Value:           u.Value,
+							Asset:           u.Asset,
+							Script:          u.Script,
+							ValueBlinder:    u.ValueBlinder,
+							AssetBlinder:    u.AssetBlinder,
+							ValueCommitment: u.ValueCommitment,
+							AssetCommitment: u.AssetCommitment,
+							Nonce:           u.Nonce,
+						}
+						inputs = append(inputs, input)
+						inputsByIndex[uint32(len(inputs)-1)] = input
+
+						sum, carry := bits.Add64(available, u.Value, 0)
+						if carry != 0 {
+							return "", fmt.Errorf("the inputs paying the fee total more than can be counted")
+						}
+						available = sum
+					}
+					// they are locked along with the others
+					selectedUtxos = append(selectedUtxos, feeUtxos...)
+				}
+
+				// The inputs pay for the transaction without a change output of the fee
+				// asset. It gets one only if what is left, once the output's own size is
+				// paid for too, is not dust. Otherwise all of it is fee.
+				changeOutputs = otherChange
+				if available-feeAmount >= ts.dustAmount {
+					if feeChange == nil {
+						out, err := newChange(feeAsset, 0)
+						if err != nil {
+							return "", err
+						}
+						feeChange = &out
+					}
+					feeWithChange := estimateFee(append(otherOuts, *feeChange))
+					if available >= feeWithChange && available-feeWithChange >= ts.dustAmount {
+						feeChange.Amount = available - feeWithChange
+						changeOutputs = append(changeOutputs, *feeChange)
+						available = feeWithChange
+					}
+				}
+				feeAmount = available
 			}
 		}
 	}

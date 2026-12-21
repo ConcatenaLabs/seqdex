@@ -3,6 +3,8 @@ package domain
 import (
 	"encoding/hex"
 	"fmt"
+	"math"
+	"math/bits"
 	"time"
 
 	"github.com/btcsuite/btcd/btcutil"
@@ -53,8 +55,32 @@ type Balance struct {
 	Locked      uint64
 }
 
+// Total is the confirmed and unconfirmed balance together, capped at math.MaxUint64.
 func (b *Balance) Total() uint64 {
-	return b.Confirmed + b.Unconfirmed
+	return SaturatingAdd(b.Confirmed, b.Unconfirmed)
+}
+
+// AddUtxo counts the coin in the balance: locked, else confirmed, else unconfirmed. A sum above
+// math.MaxUint64 atoms stays at math.MaxUint64 and never wraps around to a small figure; an
+// asset can be reissued at will, so a balance may be made to hold more than a uint64 can.
+func (b *Balance) AddUtxo(u *Utxo) {
+	switch {
+	case u.IsLocked():
+		b.Locked = SaturatingAdd(b.Locked, u.Value)
+	case u.IsConfirmed():
+		b.Confirmed = SaturatingAdd(b.Confirmed, u.Value)
+	default:
+		b.Unconfirmed = SaturatingAdd(b.Unconfirmed, u.Value)
+	}
+}
+
+// SaturatingAdd returns a+b, or math.MaxUint64 if the sum does not fit in a uint64.
+func SaturatingAdd(a, b uint64) uint64 {
+	sum, carry := bits.Add64(a, b, 0)
+	if carry != 0 {
+		return math.MaxUint64
+	}
+	return sum
 }
 
 type UtxoStatus struct {

@@ -39,7 +39,7 @@ func newNotify(conn *grpc.ClientConn) (*notify, error) {
 		reopened:            make(chan struct{}, 1),
 	}
 
-	txStream, err := svc.openTxStream()
+	txStream, err := svc.openTxStream(context.Background())
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf(
@@ -47,7 +47,7 @@ func newNotify(conn *grpc.ClientConn) (*notify, error) {
 		)
 	}
 
-	utxoStream, err := svc.openUtxoStream()
+	utxoStream, err := svc.openUtxoStream(context.Background())
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf(
@@ -83,46 +83,112 @@ var giveUp = func(err error, what string) {
 	log.WithError(err).Fatalf("notification handler: error while listenting to %s notifications", what)
 }
 
-// startListeningForTxNotifications hands every tx notification on. When the stream breaks or
-// ends (the wallet daemon stopped or restarted) it is opened again as soon as the wallet answers, for up
-// to walletWait; only then is the process ended. Each reopen requests state reconciliation.
-func (m *notify) startListeningForTxNotifications(
-	stream pb.NotificationService_TransactionNotificationsClient,
-) {
+// A stream that is opened and ends at once (a proxy, a handler that refuses while locked) must
+// not be reopened in a tight loop: the pause between reopenings doubles from streamPauseMin to
+// streamPauseMax, and the walletWait deadline counts from the first break. Both start again
+// only once a stream has delivered a message or stayed open for streamHealthy.
+var (
+	streamHealthy  = 10 * time.Second
+	streamPauseMin = 100 * time.Millisecond
+	streamPauseMax = 5 * time.Second
+)
+
+// listen reads one stream after the other. `deliver` receives one message and hands it on; it
+// returns the stream's error, or errClosed once the client is closed. `reopen` opens the
+// stream again. Exit happens on close, or through giveUp once walletWait has passed since the
+// first break that no healthy stream followed.
+func (m *notify) listen(what string, deliver func() error, reopen func(ctx context.Context) error) {
+	var (
+		firstBreakAt time.Time
+		pause        time.Duration
+	)
 	for {
+		opened := time.Now()
+		delivered := false
 		var err error
 		for {
-			var n *pb.TransactionNotificationsResponse
-			if n, err = stream.Recv(); err != nil {
+			if err = deliver(); err != nil {
 				break
 			}
-			select {
-			case m.chTxNotifications <- txNotifyInfo{n}:
-			case <-m.closed:
-				return
-			}
+			delivered = true
+		}
+		if err == errClosed {
+			return
 		}
 		select {
 		case <-m.closed:
 			return
 		default:
 		}
-		log.WithError(err).Warn("notification handler: the tx notifications stream broke, opening it again")
-		if err = waitForWallet(m.closed, func(ctx context.Context) error {
-			s, err := m.openTxStream()
-			if err == nil {
-				stream = s
+
+		now := time.Now()
+		healthy := delivered || now.Sub(opened) >= streamHealthy
+		if healthy {
+			firstBreakAt, pause = time.Time{}, 0
+		}
+		if firstBreakAt.IsZero() {
+			firstBreakAt = now
+		}
+		deadline := firstBreakAt.Add(walletWait)
+		log.WithError(err).Warnf("notification handler: the %s notifications stream broke, opening it again", what)
+
+		if !healthy { // it ended at once: do not open it again in a tight loop
+			if pause == 0 {
+				pause = streamPauseMin
+			} else if pause *= 2; pause > streamPauseMax {
+				pause = streamPauseMax
 			}
-			return err
-		}); err != nil {
+			left := time.Until(deadline)
+			if left <= 0 {
+				giveUp(err, what)
+				return
+			}
+			wait := pause
+			if wait > left {
+				wait = left
+			}
+			select {
+			case <-m.closed:
+				return
+			case <-time.After(wait):
+			}
+		}
+
+		if err = waitForWalletUntil(m.closed, deadline, reopen); err != nil {
 			if err != errClosed {
-				giveUp(err, "tx")
+				giveUp(err, what)
 			}
 			return
 		}
-		log.Info("notification handler: the tx notifications stream is open again")
+		log.Infof("notification handler: the %s notifications stream is open again", what)
 		m.signalReopen()
 	}
+}
+
+// startListeningForTxNotifications hands every tx notification on. When the stream breaks or
+// ends (the wallet daemon stopped or restarted) it is opened again as soon as the wallet answers, for up
+// to walletWait; only then is the process ended. Each reopen requests state reconciliation.
+func (m *notify) startListeningForTxNotifications(
+	stream pb.NotificationService_TransactionNotificationsClient,
+) {
+	m.listen("tx", func() error {
+		n, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		select {
+		case m.chTxNotifications <- txNotifyInfo{n}:
+			return nil
+		case <-m.closed:
+			return errClosed
+		}
+	}, func(est context.Context) error {
+		s, err := m.openTxStream(est)
+		if err == nil {
+			stream = s
+		}
+		return err
+	})
 }
 
 // startListeningForUtxoNotifications is startListeningForTxNotifications for utxo
@@ -130,40 +196,24 @@ func (m *notify) startListeningForTxNotifications(
 func (m *notify) startListeningForUtxoNotifications(
 	stream pb.NotificationService_UtxosNotificationsClient,
 ) {
-	for {
-		var err error
-		for {
-			var n *pb.UtxosNotificationsResponse
-			if n, err = stream.Recv(); err != nil {
-				break
-			}
-			select {
-			case m.chUtxoNotifications <- utxoNotifyInfo{n}:
-			case <-m.closed:
-				return
-			}
+	m.listen("utxo", func() error {
+		n, err := stream.Recv()
+		if err != nil {
+			return err
 		}
 		select {
+		case m.chUtxoNotifications <- utxoNotifyInfo{n}:
+			return nil
 		case <-m.closed:
-			return
-		default:
+			return errClosed
 		}
-		log.WithError(err).Warn("notification handler: the utxo notifications stream broke, opening it again")
-		if err = waitForWallet(m.closed, func(ctx context.Context) error {
-			s, err := m.openUtxoStream()
-			if err == nil {
-				stream = s
-			}
-			return err
-		}); err != nil {
-			if err != errClosed {
-				giveUp(err, "utxo")
-			}
-			return
+	}, func(est context.Context) error {
+		s, err := m.openUtxoStream(est)
+		if err == nil {
+			stream = s
 		}
-		log.Info("notification handler: the utxo notifications stream is open again")
-		m.signalReopen()
-	}
+		return err
+	})
 }
 
 type txNotifyInfo struct {
@@ -257,14 +307,19 @@ func (i utxoStatusInfo) GetBlockInfo() ports.BlockInfo {
 // Headers acknowledge that the server has installed the subscription before
 // reconciliation begins. The connection attempt is bounded; a successful stream
 // keeps the service lifetime context instead of the retry attempt's deadline.
-func (m *notify) openTxStream() (pb.NotificationService_TransactionNotificationsClient, error) {
+func (m *notify) openTxStream(est context.Context) (pb.NotificationService_TransactionNotificationsClient, error) {
 	if m.txStreamCancel != nil {
 		m.txStreamCancel()
 	}
 	ctx, cancel := context.WithCancel(m.ctx)
+	// `est` ends the establishment only: once the stream is open and acknowledged it is let go.
+	release := context.AfterFunc(est, cancel)
 	stream, err := m.client.TransactionNotifications(ctx, &pb.TransactionNotificationsRequest{})
 	if err == nil {
 		err = waitSubscriptionHeader(ctx, stream.Header, 10*time.Second)
+	}
+	if !release() && err == nil { // `est` ended first and cancelled the stream
+		err = est.Err()
 	}
 	if err != nil {
 		cancel()
@@ -277,14 +332,19 @@ func (m *notify) openTxStream() (pb.NotificationService_TransactionNotifications
 // Headers acknowledge that the server has installed the subscription before
 // reconciliation begins. The connection attempt is bounded; a successful stream
 // keeps the service lifetime context instead of the retry attempt's deadline.
-func (m *notify) openUtxoStream() (pb.NotificationService_UtxosNotificationsClient, error) {
+func (m *notify) openUtxoStream(est context.Context) (pb.NotificationService_UtxosNotificationsClient, error) {
 	if m.utxoStreamCancel != nil {
 		m.utxoStreamCancel()
 	}
 	ctx, cancel := context.WithCancel(m.ctx)
+	// `est` ends the establishment only: once the stream is open and acknowledged it is let go.
+	release := context.AfterFunc(est, cancel)
 	stream, err := m.client.UtxosNotifications(ctx, &pb.UtxosNotificationsRequest{})
 	if err == nil {
 		err = waitSubscriptionHeader(ctx, stream.Header, 10*time.Second)
+	}
+	if !release() && err == nil { // `est` ended first and cancelled the stream
+		err = est.Err()
 	}
 	if err != nil {
 		cancel()

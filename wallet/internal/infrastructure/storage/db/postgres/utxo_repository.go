@@ -353,10 +353,9 @@ func (u *utxoRepositoryPg) GetLockedUtxosForAccount(
 func (u *utxoRepositoryPg) GetBalanceForAccount(
 	ctx context.Context, account string,
 ) (map[string]*domain.Balance, error) {
-	resp := make(map[string]*domain.Balance)
 	utxos, err := u.querier.GetUtxosForAccount(ctx, account)
 	if err != nil {
-		return nil, nil
+		return nil, err
 	}
 
 	req := make([]queries.GetAllUtxosRow, 0, len(utxos))
@@ -370,31 +369,25 @@ func (u *utxoRepositoryPg) GetBalanceForAccount(
 
 	utxosByKey, err := u.convertToUtxos(req)
 	if err != nil {
-		return nil, nil
+		return nil, err
 	}
 
-	for _, v := range utxosByKey {
+	return balanceOf(utxosByKey), nil
+}
+
+// balanceOf sums the unspent coins per asset, capped at math.MaxUint64.
+func balanceOf(utxos map[domain.UtxoKey]*domain.Utxo) map[string]*domain.Balance {
+	resp := make(map[string]*domain.Balance)
+	for _, v := range utxos {
 		if v.IsSpent() {
 			continue
 		}
-
 		if _, ok := resp[v.Asset]; !ok {
 			resp[v.Asset] = &domain.Balance{}
 		}
-
-		b := resp[v.Asset]
-		if v.IsLocked() {
-			b.Locked += v.Value
-		} else {
-			if v.IsConfirmed() {
-				b.Confirmed += v.Value
-			} else {
-				b.Unconfirmed += v.Value
-			}
-		}
+		resp[v.Asset].AddUtxo(v)
 	}
-
-	return resp, nil
+	return resp
 }
 
 func (u *utxoRepositoryPg) SpendUtxos(
