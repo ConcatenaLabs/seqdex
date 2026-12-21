@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	log "github.com/sirupsen/logrus"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/ports"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	log "github.com/sirupsen/logrus"
 )
 
 // Notification service has the very simple task of making the event channels
@@ -36,9 +36,8 @@ type NotificationService struct {
 	log func(format string, a ...interface{})
 }
 
-// notifyBuffer is how many events a client may fall behind before the ones past
-// that are dropped for it (and said in the log): a client that stops reading
-// never holds up the wallet.
+// notifyBuffer is how many events a client may fall behind before its stream
+// disconnects, prompting recovery instead of silently losing notifications.
 const notifyBuffer = 1024
 
 func NewNotificationService(
@@ -166,6 +165,8 @@ func (ns *NotificationService) publishUtxo(event domain.UtxoEvent) {
 		select {
 		case ch <- event:
 		default:
+			delete(ns.utxoSubs, ch)
+			disconnectSubscriber(ch)
 			ns.drop("coin")
 		}
 	}
@@ -179,6 +180,8 @@ func (ns *NotificationService) publishTx(event domain.TransactionEvent) {
 		select {
 		case ch <- event:
 		default:
+			delete(ns.txSubs, ch)
+			disconnectSubscriber(ch)
 			ns.drop("transaction")
 		}
 	}
@@ -188,7 +191,7 @@ func (ns *NotificationService) publishTx(event domain.TransactionEvent) {
 func (ns *NotificationService) drop(what string) {
 	ns.dropped++
 	if ns.dropped&(ns.dropped-1) == 0 { // the 1st, 2nd, 4th, 8th…
-		log.Warnf("notification service: a client %d events behind: %d events dropped for it so far (the last a %s event)", notifyBuffer, ns.dropped, what)
+		log.Warnf("notification service: a client %d events behind: %d overflow disconnections so far (the last a %s event)", notifyBuffer, ns.dropped, what)
 	}
 }
 
@@ -259,6 +262,12 @@ func (ns *NotificationService) listenToTxChannel(
 	ns.log("start listening to tx channel for script %s", scriptHash)
 
 	for tx := range chTxs {
+		// External watches publish notifications without persisting transactions.
+		// Release the scanner's delivery barrier before publishing the event.
+		if scanner, ok := ns.bcScanner.(interface{ AcknowledgeTransaction(string, error) }); ok {
+			scanner.AcknowledgeTransaction(scriptHash, nil)
+		}
+
 		eventType := domain.TransactionConfirmed
 		if !tx.IsConfirmed() {
 			eventType = domain.TransactionAdded
@@ -267,5 +276,18 @@ func (ns *NotificationService) listenToTxChannel(
 			EventType:   eventType,
 			Transaction: tx,
 		})
+	}
+}
+
+// Called under mu, with no concurrent publishers. Discard the backlog so the
+// receiver observes closure promptly and starts recovery.
+func disconnectSubscriber[T any](ch chan T) {
+	for {
+		select {
+		case <-ch:
+		default:
+			close(ch)
+			return
+		}
 	}
 }

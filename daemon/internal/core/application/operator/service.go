@@ -5,17 +5,18 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
-	"github.com/shopspring/decimal"
-	log "github.com/sirupsen/logrus"
 	"github.com/aejkcs50/seqdex/daemon/internal/core/application/pubsub"
 	"github.com/aejkcs50/seqdex/daemon/internal/core/application/wallet"
 	"github.com/aejkcs50/seqdex/daemon/internal/core/domain"
 	"github.com/aejkcs50/seqdex/daemon/internal/core/ports"
 	"github.com/aejkcs50/seqdex/daemon/pkg/registry"
 	"github.com/aejkcs50/seqdex/daemon/pkg/seqnet"
+	"github.com/shopspring/decimal"
+	log "github.com/sirupsen/logrus"
 	"github.com/vulpemventures/go-elements/confidential"
 	"github.com/vulpemventures/go-elements/elementsutil"
 	"github.com/vulpemventures/go-elements/network"
@@ -82,7 +83,45 @@ func NewService(
 		registry.NewClient(registryURL),
 	}
 
-	svc.wallet.RegisterHandlerForTxEvent(svc.classifyAndStoreTx())
+	classify := svc.transactionClassifier()
+	svc.wallet.RegisterHandlerForTxEvent(func(n ports.WalletTxNotification) bool { return classify(context.Background(), n) })
+	svc.wallet.RegisterRecoveryHandler(func(ctx context.Context) error {
+		status, err := svc.wallet.Wallet().Status(ctx)
+		if err != nil {
+			return err
+		}
+		if !status.IsUnlocked() {
+			return fmt.Errorf("wallet locked")
+		}
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		ctx = context.WithValue(ctx, replayFailureKey{}, cancel)
+		ctx = context.WithValue(ctx, replayAddressesKey{}, make(map[string][]string))
+		var knownTradeTxIDs map[string]struct{}
+		err = svc.wallet.ListTransactions(ctx, func(n ports.WalletTxNotification) {
+			// Snapshot after the wallet has fetched history, so trades committed
+			// before that history read are included.
+			if knownTradeTxIDs == nil {
+				trades, err := svc.repoManager.TradeRepository().GetAllTrades(ctx, nil)
+				if err != nil {
+					cancel()
+					return
+				}
+				knownTradeTxIDs = make(map[string]struct{}, len(trades))
+				for _, trade := range trades {
+					if trade.IsSettled() {
+						knownTradeTxIDs[trade.TxId] = struct{}{}
+					}
+				}
+				ctx = context.WithValue(ctx, replayTradesKey{}, knownTradeTxIDs)
+			}
+			classify(ctx, n)
+		})
+		if err != nil {
+			return err
+		}
+		return ctx.Err()
+	})
 	svc.wallet.RegisterHandlerForTxEvent(svc.checkAccountsLowBalance())
 	return svc, nil
 }
@@ -223,18 +262,80 @@ func (s *service) checkAccountsLowBalance() func(ports.WalletTxNotification) boo
 }
 
 func (s *service) classifyAndStoreTx() func(ports.WalletTxNotification) bool {
-	return func(notification ports.WalletTxNotification) bool {
-		tx, _ := transaction.NewTxFromHex(notification.GetTxHex())
-		txid := tx.TxHash().String()
-		ctx := context.Background()
-		eventType := notification.GetEventType()
+	classify := s.transactionClassifier()
+	return func(n ports.WalletTxNotification) bool { return classify(context.Background(), n) }
+}
+func (s *service) transactionClassifier() func(context.Context, ports.WalletTxNotification) bool {
+	var mu sync.Mutex
+	return func(ctx context.Context, notification ports.WalletTxNotification) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		classified := false
+		defer func() {
+			if !classified {
+				if cancel, ok := ctx.Value(replayFailureKey{}).(context.CancelFunc); ok {
+					cancel()
+				}
+			}
+		}()
 
-		// If the tx is unconfirmed, let's check if a deposit or withdrawal is
-		// already stored in db, otherwise add it by reconstructing related info.
-		if eventType.IsBroadcasted() || eventType.IsUnconfirmed() {
+		tx, err := transaction.NewTxFromHex(notification.GetTxHex())
+		if err != nil {
+			log.WithError(err).Warn("invalid wallet transaction")
+			return false
+		}
+		txid := tx.TxHash().String()
+		if ctx.Err() != nil {
+			return false
+		}
+		eventType := notification.GetEventType()
+		timestamp := time.Now().Unix()
+		if block := notification.GetBlockDetails(); block != nil && block.GetTimestamp() > 0 {
+			timestamp = block.GetTimestamp()
+		}
+
+		// Replay can first encounter a transaction after confirmation. Repository
+		// insertion deduplicates both live deliveries and repeated history scans.
+		if eventType.IsBroadcasted() || eventType.IsUnconfirmed() || eventType.IsConfirmed() {
+			recorded := true
+			for _, namespace := range notification.GetAccountNames() {
+				account := s.accounts.getLabel(namespace)
+				deposit, err := s.repoManager.DepositRepository().HasTransaction(ctx, account, txid)
+				if err != nil {
+					return false
+				}
+				withdrawal, err := s.repoManager.WithdrawalRepository().HasTransaction(ctx, account, txid)
+				if err != nil {
+					return false
+				}
+				if !deposit && !withdrawal {
+					recorded = false
+				}
+			}
+			if recorded {
+				classified = true
+				return false
+			}
+			known, replay := ctx.Value(replayTradesKey{}).(map[string]struct{})
+			_, isTrade := known[txid]
+			if !replay {
+				trade, err := s.repoManager.TradeRepository().GetTradeByTxId(ctx, txid)
+				if err != nil {
+					return false
+				}
+				isTrade = trade != nil && trade.IsSettled()
+			}
+			if isTrade {
+				classified = true
+				return false
+			}
 			deposits := make([]domain.Deposit, 0)
 			withdrawals := make([]domain.Withdrawal, 0)
-			walletInfo, _ := s.wallet.Wallet().Info(context.Background())
+			walletInfo, err := s.wallet.Wallet().Info(ctx)
+			if err != nil || walletInfo == nil {
+				log.WithError(err).Warn("cannot classify wallet transaction")
+				return false
+			}
 			accountsInfo := walletInfo.GetAccounts()
 
 			for _, accountNamespace := range notification.GetAccountNames() {
@@ -246,12 +347,16 @@ func (s *service) classifyAndStoreTx() func(ports.WalletTxNotification) bool {
 						break
 					}
 				}
-				txInfo := s.getTxInfo(tx, account, masterBlindingKey)
+				txInfo, err := s.getTxInfoContext(ctx, tx, account, masterBlindingKey)
+				if err != nil {
+					log.WithError(err).Warn("cannot read transaction inputs for classification")
+					return false
+				}
 				if txInfo.isDeposit() {
 					deposits = append(deposits, domain.Deposit{
 						AccountName:       account,
 						TxID:              txid,
-						Timestamp:         time.Now().Unix(),
+						Timestamp:         timestamp,
 						TotAmountPerAsset: txInfo.depositAmountPerAsset(),
 					})
 				}
@@ -263,7 +368,7 @@ func (s *service) classifyAndStoreTx() func(ports.WalletTxNotification) bool {
 					withdrawals = append(withdrawals, domain.Withdrawal{
 						AccountName:       account,
 						TxID:              txid,
-						Timestamp:         time.Now().Unix(),
+						Timestamp:         timestamp,
 						TotAmountPerAsset: totAmountPerAsset,
 					})
 				}
@@ -273,6 +378,7 @@ func (s *service) classifyAndStoreTx() func(ports.WalletTxNotification) bool {
 				count, err := s.repoManager.DepositRepository().AddDeposits(ctx, deposits)
 				if err != nil {
 					log.WithError(err).Warn("failed to add deposit txs")
+					return false
 				} else {
 					if count > 0 {
 						log.Debugf("added %d new deposit(s) for account %s", count, deposits[0].AccountName)
@@ -280,6 +386,8 @@ func (s *service) classifyAndStoreTx() func(ports.WalletTxNotification) bool {
 						// Spawn go routine to publish event for account's deposit.
 						go func() {
 							defer recoverHandler("publishing a deposit")
+							ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+							defer cancel()
 							for _, deposit := range deposits {
 								accountName := deposit.AccountName
 								// Skip fragmenters account, we just don't want to publish
@@ -319,6 +427,7 @@ func (s *service) classifyAndStoreTx() func(ports.WalletTxNotification) bool {
 				count, err := s.repoManager.WithdrawalRepository().AddWithdrawals(ctx, withdrawals)
 				if err != nil {
 					log.WithError(err).Warn("failed to add withdrawal txs")
+					return false
 				} else {
 					if count > 0 {
 						log.Debugf("added %d new withdrawal(s) for account %s", count, withdrawals[0].AccountName)
@@ -326,6 +435,8 @@ func (s *service) classifyAndStoreTx() func(ports.WalletTxNotification) bool {
 						// Spawn go routine to publish event for account's withdrawal.
 						go func() {
 							defer recoverHandler("publishing a withdrawal")
+							ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+							defer cancel()
 							for _, withdrawal := range withdrawals {
 								accountName := withdrawal.AccountName
 								// Skip fragmenters account, we just don't want to publish
@@ -362,19 +473,32 @@ func (s *service) classifyAndStoreTx() func(ports.WalletTxNotification) bool {
 			}
 		}
 
+		classified = true
 		return false
 	}
 }
 
-func (s *service) getTxInfo(
-	tx *transaction.Transaction, account, masterBlindingKey string,
-) txInfo {
-	ctx := context.Background()
+func (s *service) getTxInfo(tx *transaction.Transaction, account, masterBlindingKey string) txInfo {
+	info, _ := s.getTxInfoContext(context.Background(), tx, account, masterBlindingKey)
+	return info
+}
+func (s *service) getTxInfoContext(ctx context.Context, tx *transaction.Transaction, account, masterBlindingKey string) (txInfo, error) {
 	ownedInputs := make([]txOutputInfo, 0)
 	notOwnedInputs := make([]txOutputInfo, 0)
 	ownedOutputs := make([]txOutputInfo, 0)
 	notOwnedOutputs := make([]txOutputInfo, 0)
-	addresses, _ := s.wallet.Account().ListAddresses(ctx, account)
+	cache, _ := ctx.Value(replayAddressesKey{}).(map[string][]string)
+	addresses, cached := cache[account]
+	if !cached {
+		var err error
+		addresses, err = s.wallet.Account().ListAddresses(ctx, account)
+		if err != nil {
+			return txInfo{}, err
+		}
+		if cache != nil {
+			cache[account] = addresses
+		}
+	}
 	buf, _ := hex.DecodeString(masterBlindingKey)
 	masterKey, _ := slip77.FromMasterKey(buf)
 
@@ -411,7 +535,26 @@ func (s *service) getTxInfo(
 
 	for _, in := range tx.Inputs {
 		txid := elementsutil.TxIDFromBytes(in.Hash)
-		txHex, _ := s.wallet.Transaction().GetTransaction(ctx, txid)
+		txHex, err := s.wallet.Transaction().GetTransaction(ctx, txid)
+		if err != nil {
+			if ctx.Err() != nil {
+				return txInfo{}, ctx.Err()
+			}
+			// Elements cannot fetch transactions outside the wallet database.
+			// Preserve other failures, including failures reading our own rows.
+			if !strings.Contains(err.Error(), "not implemented") {
+				return txInfo{}, err
+			}
+			coins, lookupErr := s.wallet.GetUtxos(ctx, []ports.Utxo{previousInput{txid: txid, index: in.Index}})
+			if lookupErr != nil {
+				return txInfo{}, lookupErr
+			}
+			if len(coins) > 0 {
+				return txInfo{}, err
+			}
+			notOwnedInputs = append(notOwnedInputs, txOutputInfo{})
+			continue
+		}
 		if txHex == "" {
 			continue
 		}
@@ -444,5 +587,20 @@ func (s *service) getTxInfo(
 	return txInfo{
 		account, *tx,
 		ownedInputs, notOwnedInputs, ownedOutputs, notOwnedOutputs, fee,
-	}
+	}, nil
 }
+
+type replayAddressesKey struct{}
+
+type replayFailureKey struct{}
+
+type previousInput struct {
+	ports.Utxo
+	txid  string
+	index uint32
+}
+
+func (u previousInput) GetTxid() string  { return u.txid }
+func (u previousInput) GetIndex() uint32 { return u.index }
+
+type replayTradesKey struct{}

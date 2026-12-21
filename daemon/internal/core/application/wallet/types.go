@@ -60,6 +60,8 @@ type utxoNotificationQueue struct {
 }
 
 func (q *utxoNotificationQueue) len() int {
+	q.lock.Lock()
+	defer q.lock.Unlock()
 	return len(q.list)
 }
 
@@ -90,6 +92,8 @@ type txNotificationQueue struct {
 }
 
 func (q *txNotificationQueue) len() int {
+	q.lock.Lock()
+	defer q.lock.Unlock()
 	return len(q.list)
 }
 

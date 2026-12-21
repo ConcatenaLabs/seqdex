@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"sort"
 
-	"github.com/dgraph-io/badger/v3"
 	"github.com/aejkcs50/seqdex/daemon/internal/core/domain"
+	"github.com/dgraph-io/badger/v3"
 	"github.com/timshannon/badgerhold/v4"
 )
 
@@ -205,4 +205,8 @@ func (t tradeRepositoryImpl) insertTrade(
 		return err
 	}
 	return nil
+}
+
+func (t tradeRepositoryImpl) GetPendingTrades(ctx context.Context) ([]domain.Trade, error) {
+	return t.findTrades(ctx, badgerhold.Where("Status.Code").In(domain.TradeStatusCodeAccepted, domain.TradeStatusCodeCompleted))
 }

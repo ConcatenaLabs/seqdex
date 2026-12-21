@@ -1,0 +1,12 @@
+syntax = "proto3";
+package ocean.v1;
+import "ocean/v1/types.proto";
+import "ocean/v1/notification.proto";
+// Read APIs for recovering notification gaps. Unknown (non-wallet) inputs are omitted.
+service RecoveryService {
+  rpc GetUtxos(GetUtxosRequest) returns (GetUtxosResponse);
+  rpc ListTransactions(ListTransactionsRequest) returns (stream TransactionNotificationsResponse);
+}
+message GetUtxosRequest { repeated Input inputs = 1; }
+message GetUtxosResponse { repeated Utxo utxos = 1; bool wallet_unlocked = 2; int64 synced_block_time = 3; }
+message ListTransactionsRequest { uint64 min_block_height = 1; uint32 page_size = 2; uint32 page_number = 3; }

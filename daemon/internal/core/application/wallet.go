@@ -21,7 +21,7 @@ type WalletService interface {
 		feesToAdd bool, blind bool,
 	) (string, []ports.Utxo, int64, error)
 	RegisterHandlerForTxEvent(handler func(ports.WalletTxNotification) bool)
-	RegisterHandlerForUtxoEvent(handler func(ports.WalletUtxoNotification) bool)
+	RegisterHandlerForUtxoEvent(handler func(ports.WalletUtxoNotification) bool, tradeID ...string)
 	Close()
 }
 

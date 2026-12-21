@@ -3,50 +3,68 @@ package oceanwallet
 import (
 	"context"
 	"fmt"
+	"google.golang.org/grpc/metadata"
 	"sync"
+	"time"
 
-	log "github.com/sirupsen/logrus"
 	pb "github.com/aejkcs50/seqdex/daemon/api-spec/protobuf/gen/ocean/v1"
 	"github.com/aejkcs50/seqdex/daemon/internal/core/ports"
+	log "github.com/sirupsen/logrus"
 	"google.golang.org/grpc"
 )
 
 type notify struct {
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	wg                  sync.WaitGroup
+	txStreamCancel      context.CancelFunc
+	utxoStreamCancel    context.CancelFunc
 	client              pb.NotificationServiceClient
 	chTxNotifications   chan ports.WalletTxNotification
 	chUtxoNotifications chan ports.WalletUtxoNotification
 	// closed is closed by the service's Close: the streams are not opened again after it
+	reopened  chan struct{}
 	closed    chan struct{}
 	closeOnce sync.Once
 }
 
 func newNotify(conn *grpc.ClientConn) (*notify, error) {
+	ctx, cancel := context.WithCancel(context.Background())
 	svc := &notify{
+		ctx: ctx, cancel: cancel,
 		client:              pb.NewNotificationServiceClient(conn),
 		chTxNotifications:   make(chan ports.WalletTxNotification),
 		chUtxoNotifications: make(chan ports.WalletUtxoNotification),
 		closed:              make(chan struct{}),
+		reopened:            make(chan struct{}, 1),
 	}
 
-	txStream, err := svc.client.TransactionNotifications(
-		context.Background(), &pb.TransactionNotificationsRequest{},
-	)
+	txStream, err := svc.openTxStream()
 	if err != nil {
+		cancel()
 		return nil, fmt.Errorf(
 			"failed to open stream for tx notifications: %s", err,
 		)
 	}
-	go svc.startListeningForTxNotifications(txStream)
 
-	utxoStream, err := svc.client.UtxosNotifications(
-		context.Background(), &pb.UtxosNotificationsRequest{},
-	)
+	utxoStream, err := svc.openUtxoStream()
 	if err != nil {
+		cancel()
 		return nil, fmt.Errorf(
 			"failed to open stream for utxo notifications: %s", err,
 		)
 	}
-	go svc.startListeningForUtxoNotifications(utxoStream)
+	svc.wg.Add(2)
+	go func() {
+		defer svc.wg.Done()
+		defer close(svc.chTxNotifications)
+		svc.startListeningForTxNotifications(txStream)
+	}()
+	go func() {
+		defer svc.wg.Done()
+		defer close(svc.chUtxoNotifications)
+		svc.startListeningForUtxoNotifications(utxoStream)
+	}()
 
 	return svc, nil
 }
@@ -67,8 +85,7 @@ var giveUp = func(err error, what string) {
 
 // startListeningForTxNotifications hands every tx notification on. When the stream breaks or
 // ends (the wallet daemon stopped or restarted) it is opened again as soon as the wallet answers, for up
-// to walletWait; only then is the process ended. Notifications sent while it was broken are
-// not seen, as they were not when the process ended and started again.
+// to walletWait; only then is the process ended. Each reopen requests state reconciliation.
 func (m *notify) startListeningForTxNotifications(
 	stream pb.NotificationService_TransactionNotificationsClient,
 ) {
@@ -81,7 +98,8 @@ func (m *notify) startListeningForTxNotifications(
 			}
 			select {
 			case m.chTxNotifications <- txNotifyInfo{n}:
-			default:
+			case <-m.closed:
+				return
 			}
 		}
 		select {
@@ -91,7 +109,7 @@ func (m *notify) startListeningForTxNotifications(
 		}
 		log.WithError(err).Warn("notification handler: the tx notifications stream broke, opening it again")
 		if err = waitForWallet(m.closed, func(ctx context.Context) error {
-			s, err := m.client.TransactionNotifications(context.Background(), &pb.TransactionNotificationsRequest{})
+			s, err := m.openTxStream()
 			if err == nil {
 				stream = s
 			}
@@ -103,6 +121,7 @@ func (m *notify) startListeningForTxNotifications(
 			return
 		}
 		log.Info("notification handler: the tx notifications stream is open again")
+		m.signalReopen()
 	}
 }
 
@@ -120,7 +139,8 @@ func (m *notify) startListeningForUtxoNotifications(
 			}
 			select {
 			case m.chUtxoNotifications <- utxoNotifyInfo{n}:
-			default:
+			case <-m.closed:
+				return
 			}
 		}
 		select {
@@ -130,7 +150,7 @@ func (m *notify) startListeningForUtxoNotifications(
 		}
 		log.WithError(err).Warn("notification handler: the utxo notifications stream broke, opening it again")
 		if err = waitForWallet(m.closed, func(ctx context.Context) error {
-			s, err := m.client.UtxosNotifications(context.Background(), &pb.UtxosNotificationsRequest{})
+			s, err := m.openUtxoStream()
 			if err == nil {
 				stream = s
 			}
@@ -142,6 +162,7 @@ func (m *notify) startListeningForUtxoNotifications(
 			return
 		}
 		log.Info("notification handler: the utxo notifications stream is open again")
+		m.signalReopen()
 	}
 }
 
@@ -231,4 +252,62 @@ type utxoStatusInfo struct {
 
 func (i utxoStatusInfo) GetBlockInfo() ports.BlockInfo {
 	return i.UtxoStatus.GetBlockInfo()
+}
+
+// Headers acknowledge that the server has installed the subscription before
+// reconciliation begins. The connection attempt is bounded; a successful stream
+// keeps the service lifetime context instead of the retry attempt's deadline.
+func (m *notify) openTxStream() (pb.NotificationService_TransactionNotificationsClient, error) {
+	if m.txStreamCancel != nil {
+		m.txStreamCancel()
+	}
+	ctx, cancel := context.WithCancel(m.ctx)
+	stream, err := m.client.TransactionNotifications(ctx, &pb.TransactionNotificationsRequest{})
+	if err == nil {
+		err = waitSubscriptionHeader(ctx, stream.Header, 10*time.Second)
+	}
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	m.txStreamCancel = cancel
+	return stream, nil
+}
+
+// Headers acknowledge that the server has installed the subscription before
+// reconciliation begins. The connection attempt is bounded; a successful stream
+// keeps the service lifetime context instead of the retry attempt's deadline.
+func (m *notify) openUtxoStream() (pb.NotificationService_UtxosNotificationsClient, error) {
+	if m.utxoStreamCancel != nil {
+		m.utxoStreamCancel()
+	}
+	ctx, cancel := context.WithCancel(m.ctx)
+	stream, err := m.client.UtxosNotifications(ctx, &pb.UtxosNotificationsRequest{})
+	if err == nil {
+		err = waitSubscriptionHeader(ctx, stream.Header, 10*time.Second)
+	}
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	m.utxoStreamCancel = cancel
+	return stream, nil
+}
+
+// Legacy servers send no initial headers. A timeout only ends this wait;
+// the stream retains its lifetime context and still participates in recovery.
+func waitSubscriptionHeader(ctx context.Context, header func() (metadata.MD, error), timeout time.Duration) error {
+	result := make(chan error, 1)
+	go func() { _, err := header(); result <- err }()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-result:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		log.Warn("wallet subscription header timeout; continuing with legacy stream")
+		return nil
+	}
 }

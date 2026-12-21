@@ -8,11 +8,11 @@ import (
 	"sync"
 	"time"
 
-	log "github.com/sirupsen/logrus"
 	pb "github.com/aejkcs50/seqdex/wallet/api-spec/protobuf/gen/go/ocean/v1"
 	appconfig "github.com/aejkcs50/seqdex/wallet/internal/app-config"
 	grpc_handler "github.com/aejkcs50/seqdex/wallet/internal/interfaces/grpc/handler"
 	grpc_interceptor "github.com/aejkcs50/seqdex/wallet/internal/interfaces/grpc/interceptor"
+	log "github.com/sirupsen/logrus"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
@@ -115,6 +115,7 @@ func (s *service) start() (*grpc.Server, error) {
 
 	pb.RegisterAccountServiceServer(grpcServer, accountHandler)
 	pb.RegisterTransactionServiceServer(grpcServer, txHandler)
+	pb.RegisterRecoveryServiceServer(grpcServer, grpc_handler.NewRecoveryHandler(s.appConfig.TransactionService()))
 	pb.RegisterNotificationServiceServer(grpcServer, notifyHandler)
 	s.log("registered account handler on public interface")
 	s.log("registered transaction handler on public interface")

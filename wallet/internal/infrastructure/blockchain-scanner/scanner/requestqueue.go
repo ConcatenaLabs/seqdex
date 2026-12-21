@@ -72,3 +72,17 @@ func (queue *scanRequestQueue) isEmpty() bool {
 
 	return len(queue.requests) == 0
 }
+
+// lowestHeight returns a value while holding the queue lock. Unlike peek, it
+// does not expose a request that a worker can subsequently dequeue and mutate.
+func (queue *scanRequestQueue) lowestHeight() (uint32, bool) {
+	queue.locker.Lock()
+	defer queue.locker.Unlock()
+	var lowest uint32
+	for i, r := range queue.requests {
+		if i == 0 || r.StartHeight < lowest {
+			lowest = r.StartHeight
+		}
+	}
+	return lowest, len(queue.requests) > 0
+}

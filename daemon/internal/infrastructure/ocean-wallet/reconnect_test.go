@@ -2,21 +2,26 @@ package oceanwallet
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"testing"
 	"time"
 
 	pb "github.com/aejkcs50/seqdex/daemon/api-spec/protobuf/gen/ocean/v1"
+	"github.com/aejkcs50/seqdex/daemon/internal/core/ports"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 )
 
 // fakeWallet answers Status and sends what `txs` carries on every tx stream.
 type fakeWallet struct {
 	pb.UnimplementedWalletServiceServer
 	pb.UnimplementedNotificationServiceServer
-	txs chan string
+	txs       chan string
+	txBreak   chan struct{}
+	utxoBreak chan struct{}
 }
 
 func (f *fakeWallet) Status(context.Context, *pb.StatusRequest) (*pb.StatusResponse, error) {
@@ -26,8 +31,13 @@ func (f *fakeWallet) Status(context.Context, *pb.StatusRequest) (*pb.StatusRespo
 func (f *fakeWallet) TransactionNotifications(
 	_ *pb.TransactionNotificationsRequest, s pb.NotificationService_TransactionNotificationsServer,
 ) error {
+	if err := s.SendHeader(metadata.MD{}); err != nil {
+		return err
+	}
 	for {
 		select {
+		case <-f.txBreak:
+			return errors.New("tx stream gap")
 		case id := <-f.txs:
 			if err := s.Send(&pb.TransactionNotificationsResponse{Txid: id}); err != nil {
 				return err
@@ -41,8 +51,15 @@ func (f *fakeWallet) TransactionNotifications(
 func (f *fakeWallet) UtxosNotifications(
 	_ *pb.UtxosNotificationsRequest, s pb.NotificationService_UtxosNotificationsServer,
 ) error {
-	<-s.Context().Done()
-	return nil
+	if err := s.SendHeader(metadata.MD{}); err != nil {
+		return err
+	}
+	select {
+	case <-s.Context().Done():
+		return nil
+	case <-f.utxoBreak:
+		return errors.New("utxo stream gap")
+	}
 }
 
 // serve starts the fake wallet on addr ("127.0.0.1:0" for any port) and returns its server and
@@ -109,6 +126,11 @@ func TestTheStreamsOpenAgainWhenTheWalletComesBack(t *testing.T) {
 
 	f.txs <- "after"
 	require.Equal(t, "after", nextTx(t, svc, 20*time.Second))
+	select {
+	case <-svc.notify.GetReconnectNotifications():
+	case <-time.After(time.Second):
+		t.Fatal("reopen did not request reconciliation")
+	}
 	require.Zero(t, gaveUp())
 }
 
@@ -170,4 +192,22 @@ func TestAClosedClientStopsWaiting(t *testing.T) {
 	w.Close()
 	time.Sleep(3 * time.Second)
 	require.Zero(t, gaveUp())
+}
+
+func TestEitherStreamReopenRequestsRecovery(t *testing.T) {
+	withWait(t, 10*time.Second)
+	f := &fakeWallet{txBreak: make(chan struct{}, 1), utxoBreak: make(chan struct{}, 1)}
+	srv, addr := serve(t, "127.0.0.1:0", f)
+	defer srv.Stop()
+	w, err := NewService(addr)
+	require.NoError(t, err)
+	defer w.Close()
+	for _, gap := range []chan struct{}{f.txBreak, f.utxoBreak} {
+		gap <- struct{}{}
+		select {
+		case <-w.Notification().(ports.ReconnectNotifications).GetReconnectNotifications():
+		case <-time.After(5 * time.Second):
+			t.Fatal("stream reopened without recovery signal")
+		}
+	}
 }

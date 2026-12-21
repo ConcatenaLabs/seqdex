@@ -4,11 +4,12 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
-	log "github.com/sirupsen/logrus"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/ports"
+	log "github.com/sirupsen/logrus"
 )
 
 // AccountService is responsible for operations related to wallet accounts:
@@ -30,9 +31,11 @@ import (
 // for any existing account in case the wallet is already initialized and was
 // just restarted.
 type AccountService struct {
-	repoManager ports.RepoManager
-	bcScanner   ports.BlockchainScanner
-	txQueue     *transactionQueue
+	repoManager   ports.RepoManager
+	bcScanner     ports.BlockchainScanner
+	txQueue       *transactionQueue
+	listeners     sync.Map
+	transactionMu sync.Mutex
 
 	log  func(format string, a ...interface{})
 	warn func(err error, format string, a ...interface{})
@@ -51,7 +54,7 @@ func NewAccountService(
 		log.WithError(err).Warnf(format, a...)
 	}
 
-	svc := &AccountService{repoManager, bcScanner, txQueue, logFn, warnFn}
+	svc := &AccountService{repoManager: repoManager, bcScanner: bcScanner, txQueue: txQueue, log: logFn, warn: warnFn}
 	svc.registerHandlerForWalletEvents()
 	return svc
 }
@@ -283,9 +286,20 @@ func (as *AccountService) registerHandlerForWalletEvents() {
 func (as *AccountService) listenToUtxoChannel(
 	accountName string, chUtxos chan []*domain.Utxo,
 ) {
+	if _, loaded := as.listeners.LoadOrStore(chUtxos, struct{}{}); loaded {
+		return
+	}
+	defer as.listeners.Delete(chUtxos)
 	as.log("start listening to utxo channel for account %s", accountName)
 
+	persisted := true
 	for utxos := range chUtxos {
+		if len(utxos) == 0 {
+			if scanner, ok := as.bcScanner.(interface{ AcknowledgeRecovery(string, bool) }); ok {
+				scanner.AcknowledgeRecovery(accountName, persisted)
+			}
+			continue
+		}
 		time.Sleep(time.Millisecond)
 
 		utxoKeys := make([]domain.UtxoKey, 0, len(utxos))
@@ -298,6 +312,7 @@ func (as *AccountService) listenToUtxoChannel(
 				context.Background(), utxoKeys, utxos[0].SpentStatus,
 			)
 			if err != nil {
+				persisted = false
 				as.warn(
 					err, "error while updating utxos status to confirmed spend for account %s",
 					accountName,
@@ -314,6 +329,7 @@ func (as *AccountService) listenToUtxoChannel(
 				context.Background(), utxoKeys, utxos[0].SpentStatus.Txid,
 			)
 			if err != nil {
+				persisted = false
 				as.warn(
 					err, "error while updating utxos status to spent for account %s",
 					accountName,
@@ -330,6 +346,7 @@ func (as *AccountService) listenToUtxoChannel(
 				context.Background(), utxoKeys, utxos[0].ConfirmedStatus,
 			)
 			if err != nil {
+				persisted = false
 				as.warn(
 					err, "error while updating utxos status to confirmed for account %s",
 					accountName,
@@ -345,6 +362,7 @@ func (as *AccountService) listenToUtxoChannel(
 			context.Background(), utxos,
 		)
 		if err != nil {
+			persisted = false
 			as.warn(err, "error while adding new utxos for account %s", accountName)
 		}
 		if count > 0 {
@@ -356,9 +374,14 @@ func (as *AccountService) listenToUtxoChannel(
 func (as *AccountService) listenToTxChannel(
 	accountName string, chTxs chan *domain.Transaction,
 ) {
+	if _, loaded := as.listeners.LoadOrStore(chTxs, struct{}{}); loaded {
+		return
+	}
+	defer as.listeners.Delete(chTxs)
 	as.log("start listening to tx channel for account %s", accountName)
 
-	// Every tx received from the blockchain scanner is pushed to a queue that is
+	// Scanners with persistence acknowledgments are saved synchronously. Other
+	// scanners use a queue that is
 	// emptied 1 second after the first elem is added. All the queued txs are
 	// then persisted in the repository. This because it can happen to receive
 	// here the same tx on 2 different channels in case the user moves
@@ -366,6 +389,14 @@ func (as *AccountService) listenToTxChannel(
 	// In such cases, the queue takes care of updating a tx if it's already
 	// queued, instead of doing this operation against the repo (can be slower).
 	for tx := range chTxs {
+		if scanner, ok := as.bcScanner.(interface{ AcknowledgeTransaction(string, error) }); ok {
+			err := as.persistTransaction(tx)
+			if err != nil {
+				as.warn(err, "cannot persist transaction %s", tx.TxID)
+			}
+			scanner.AcknowledgeTransaction(accountName, err)
+			continue
+		}
 		if as.txQueue.len() <= 0 {
 			go func() {
 				time.Sleep(time.Second)
@@ -435,4 +466,27 @@ func (as *AccountService) birthdayOf(accountName string, known uint32) uint32 {
 		}
 	}
 	return 0
+}
+
+func (as *AccountService) persistTransaction(tx *domain.Transaction) error {
+	as.transactionMu.Lock()
+	defer as.transactionMu.Unlock()
+	ctx := context.Background()
+	repo := as.repoManager.TransactionRepository()
+	added, err := repo.AddTransaction(ctx, tx)
+	if err != nil || added {
+		return err
+	}
+	if err := repo.UpdateTransaction(ctx, tx.TxID, func(stored *domain.Transaction) (*domain.Transaction, error) {
+		for name := range tx.Accounts {
+			stored.AddAccount(name)
+		}
+		return stored, nil
+	}); err != nil {
+		return err
+	}
+	if tx.IsConfirmed() {
+		_, err = repo.ConfirmTransaction(ctx, tx.TxID, tx.BlockHash, tx.BlockHeight, tx.BlockTime)
+	}
+	return err
 }

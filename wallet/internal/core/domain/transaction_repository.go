@@ -31,6 +31,7 @@ type TransactionEvent struct {
 // TransactionRepository is the abstraction for any kind of database intended
 // to persist Transactions.
 type TransactionRepository interface {
+	ListTransactions(context.Context, ...TransactionFilter) ([]*Transaction, error)
 	// AddTransaction adds the provided transaction to the repository by
 	// preventing duplicates.
 	// Generates a TransactionAdded event if successful.
@@ -52,4 +53,10 @@ type TransactionRepository interface {
 	) error
 	// GetEventChannel retunrs the channel of TransactionEvents.
 	GetEventChannel() chan TransactionEvent
+}
+
+// TransactionFilter limits recovery reads; unconfirmed transactions are always included.
+type TransactionFilter struct {
+	MinBlockHeight       uint64
+	PageSize, PageNumber uint32
 }

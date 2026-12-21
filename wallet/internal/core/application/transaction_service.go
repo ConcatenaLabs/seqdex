@@ -87,6 +87,12 @@ func (ts *TransactionService) GetTransactionInfo(
 ) (*TransactionInfo, error) {
 	tx, err := ts.repoManager.TransactionRepository().GetTransaction(ctx, txid)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err.Error() != "transaction not found" {
+			return nil, err
+		}
 		res, err := ts.bcScanner.GetTransactions([]string{txid})
 		if err != nil {
 			return nil, err

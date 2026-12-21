@@ -3,12 +3,11 @@ package trade
 import (
 	"context"
 	"fmt"
-	"time"
 
-	log "github.com/sirupsen/logrus"
 	"github.com/aejkcs50/seqdex/daemon/internal/core/domain"
 	"github.com/aejkcs50/seqdex/daemon/internal/core/ports"
 	pkgswap "github.com/aejkcs50/seqdex/daemon/pkg/swap"
+	log "github.com/sirupsen/logrus"
 )
 
 func (s *Service) TradePreview(
@@ -66,11 +65,19 @@ func (s *Service) TradePropose(
 
 	defer func() {
 		ctx := context.Background()
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		if err := s.repoManager.TradeRepository().AddTrade(ctx, trade); err != nil {
 			log.WithError(err).Warnf("failed to add trade with id %s", trade.Id)
 			return
 		}
 		log.Debugf("added new trade with id %s", trade.Id)
+		if trade.IsAccepted() {
+			coins, err := tradeInputs(trade)
+			if err == nil {
+				s.wallet.RegisterHandlerForUtxoEvent(s.makeTradeSettledOrExpired(trade.Id, coins), trade.Id)
+			}
+		}
 	}()
 
 	feeAsset := swapRequest.GetFeeAsset()
@@ -116,9 +123,7 @@ func (s *Service) TradePropose(
 		return nil, trade.SwapFailMessage(), -1, nil
 	}
 
-	s.wallet.RegisterHandlerForUtxoEvent(
-		s.makeTradeSettledOrExpired(trade.Id, selectedUtxos),
-	)
+	// The deferred insert registers the handler after persistence.
 
 	return swapAcceptInfo{trade.SwapAcceptMessage()}, nil,
 		trade.ExpiryTime, nil
@@ -128,6 +133,8 @@ func (s *Service) TradeComplete(
 	ctx context.Context,
 	swapComplete ports.SwapComplete, swapFail ports.SwapFail,
 ) (txidRes string, swapFailRes ports.SwapFail, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if swapFail != nil {
 		return s.tradeFail(ctx, swapFail)
 	}
@@ -144,7 +151,10 @@ func (s *Service) TradeComplete(
 
 	defer func() {
 		if _err := s.repoManager.TradeRepository().UpdateTrade(
-			ctx, trade.Id, func(_ *domain.Trade) (*domain.Trade, error) {
+			ctx, trade.Id, func(current *domain.Trade) (*domain.Trade, error) {
+				if current.IsSettled() || current.Status.Code == domain.TradeStatusCodeExpired {
+					return current, nil
+				}
 				return trade, nil
 			},
 		); _err != nil {
@@ -161,7 +171,9 @@ func (s *Service) TradeComplete(
 
 	log.Debugf("trade with id %s completed", trade.Id)
 
+	s.mu.Unlock()
 	txid, err := s.wallet.Transaction().BroadcastTransaction(ctx, trade.TxHex)
+	s.mu.Lock()
 	if err != nil {
 		log.WithError(err).Debugf("failed to broadcast trade with id %s", trade.Id)
 		trade.Fail(
@@ -200,82 +212,4 @@ func (s *Service) tradeFail(
 	}
 
 	return "", trade.SwapFailMessage(), nil
-}
-
-func (s *Service) makeTradeSettledOrExpired(
-	tradeId string, tradeUtxos []ports.Utxo,
-) func(ports.WalletUtxoNotification) bool {
-	contains := func(utxos []ports.Utxo, utxo ports.Utxo) bool {
-		for _, u := range utxos {
-			if u.GetTxid() == utxo.GetTxid() && u.GetIndex() == utxo.GetIndex() {
-				return true
-			}
-		}
-		return false
-	}
-
-	return func(notification ports.WalletUtxoNotification) bool {
-		eventType := notification.GetEventType()
-		utxos := notification.GetUtxos()
-		found := false
-		for _, u := range tradeUtxos {
-			if contains(utxos, u) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false
-		}
-
-		ctx := context.Background()
-		trade, _ := s.repoManager.TradeRepository().GetTradeById(ctx, tradeId)
-		var tradeStatus string
-
-		if eventType.IsSpent() {
-			settlementTimestamp := time.Now().Unix()
-			if status := utxos[0].GetSpentStatus(); status != nil &&
-				status.GetBlockInfo() != nil &&
-				status.GetBlockInfo().GetTimestamp() > 0 {
-				settlementTimestamp = status.GetBlockInfo().GetTimestamp()
-			}
-			//nolint
-			trade.Settle(settlementTimestamp)
-			tradeStatus = "settled"
-		} else if eventType.IsUnlocked() {
-			//nolint
-			trade.Expire()
-			tradeStatus = "expired"
-		}
-
-		//nolint
-		s.repoManager.TradeRepository().UpdateTrade(
-			ctx, trade.Id, func(_ *domain.Trade) (*domain.Trade, error) {
-				return trade, nil
-			},
-		)
-		log.Debugf("trade with id %s %s", trade.Id, tradeStatus)
-
-		if trade.IsSettled() {
-			go func() {
-				balance, _ := s.wallet.Account().GetBalance(
-					context.Background(), trade.MarketName,
-				)
-				if err := s.pubsub.PublishTradeSettledEvent(
-					trade.MarketName, balance, *trade,
-				); err != nil {
-					log.WithError(err).Warnf(
-						"pubsub: failed to publish topic for settled trade with id %s",
-						trade.Id,
-					)
-				} else {
-					log.Debugf(
-						"pubsub: published topic for settled trade with id %s", trade.Id,
-					)
-				}
-			}()
-		}
-
-		return true
-	}
 }

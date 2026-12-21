@@ -11,11 +11,11 @@ import (
 	"github.com/aejkcs50/seqdex/daemon/internal/core/domain"
 	"github.com/aejkcs50/seqdex/daemon/internal/core/ports"
 	"github.com/aejkcs50/seqdex/daemon/pkg/seqnet"
+	log "github.com/sirupsen/logrus"
 	"github.com/vulpemventures/go-elements/elementsutil"
 	"github.com/vulpemventures/go-elements/network"
 	"github.com/vulpemventures/go-elements/psetv2"
 	"github.com/vulpemventures/go-elements/slip77"
-	log "github.com/sirupsen/logrus"
 )
 
 type Service struct {
@@ -29,6 +29,15 @@ type Service struct {
 
 	txNotificationHandlers   txNotificationQueue
 	utxoNotificationHandlers utxoNotificationQueue
+	pendingMu                sync.Mutex
+	pendingTrades            map[string]func(ports.WalletUtxoNotification) bool
+	recoveryMu               sync.Mutex
+	recoveryHandlers         []func(context.Context) error
+	periodicRecoveryHandlers []func(context.Context) error
+	recoveryWake             chan struct{}
+	recoveryCtx              context.Context
+	recoveryCancel           context.CancelFunc
+	recoveryWG               sync.WaitGroup
 }
 
 // NewService builds the wallet service. nodeRPC is an optional Sequentia node
@@ -63,7 +72,10 @@ func NewService(wallet ports.WalletService, nodeRPC string) (*Service, error) {
 		&sync.Mutex{}, make([]func(ports.WalletUtxoNotification) bool, 0),
 	}
 
-	svc := &Service{wallet, info, rates, txHandlers, utxoHandlers}
+	ctx, cancel := context.WithCancel(context.Background())
+	svc := &Service{wallet: wallet, staticInfo: info, rates: rates, txNotificationHandlers: txHandlers, utxoNotificationHandlers: utxoHandlers, recoveryWake: make(chan struct{}, 1), recoveryCtx: ctx, recoveryCancel: cancel}
+	svc.recoveryWG.Add(1)
+	go func() { defer svc.recoveryWG.Done(); svc.listenForRecovery() }()
 	go svc.listenToTxNotifications()
 	go svc.listenToUtxoNotifications()
 
@@ -690,13 +702,21 @@ func (s *Service) RegisterHandlerForTxEvent(
 }
 
 func (s *Service) RegisterHandlerForUtxoEvent(
-	handler func(ports.WalletUtxoNotification) bool,
+	handler func(ports.WalletUtxoNotification) bool, tradeID ...string,
 ) {
+	if len(tradeID) > 0 {
+		s.RegisterPendingTradeHandler(tradeID[0], handler)
+		return
+	}
 	s.utxoNotificationHandlers.pushBack(handler)
 }
 
 func (s *Service) Close() {
+	if s.recoveryCancel != nil {
+		s.recoveryCancel()
+	}
 	s.wallet.Close()
+	s.recoveryWG.Wait()
 }
 
 func (s *Service) listenToTxNotifications() {
@@ -718,6 +738,7 @@ func (s *Service) listenToTxNotifications() {
 
 func (s *Service) listenToUtxoNotifications() {
 	for notification := range s.wallet.Notification().GetUtxoNotifications() {
+		s.dispatchPendingTrades(notification)
 		toRepeat := make([]func(ports.WalletUtxoNotification) bool, 0)
 		numHandlers := s.utxoNotificationHandlers.len()
 		for i := 0; i < numHandlers; i++ {

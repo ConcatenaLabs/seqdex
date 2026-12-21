@@ -4,15 +4,13 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sync"
 
-	"github.com/shopspring/decimal"
-	log "github.com/sirupsen/logrus"
 	"github.com/aejkcs50/seqdex/daemon/internal/core/application/pubsub"
 	"github.com/aejkcs50/seqdex/daemon/internal/core/application/wallet"
-	"github.com/aejkcs50/seqdex/daemon/internal/core/domain"
 	"github.com/aejkcs50/seqdex/daemon/internal/core/ports"
-	"github.com/vulpemventures/go-elements/elementsutil"
-	"github.com/vulpemventures/go-elements/psetv2"
+	"github.com/shopspring/decimal"
+	log "github.com/sirupsen/logrus"
 )
 
 var (
@@ -30,6 +28,7 @@ type Service struct {
 
 	priceSlippage    decimal.Decimal
 	milliSatsPerByte uint64
+	mu               sync.Mutex
 }
 
 func NewService(
@@ -57,10 +56,10 @@ func NewService(
 	msatsPerByte := satsPerByte.Mul(decimal.NewFromInt(1000)).BigInt().Uint64()
 
 	svc := &Service{
-		walletSvc, pubsubSvc, repoManager, priceSlippage, msatsPerByte,
+		wallet: walletSvc, pubsub: pubsubSvc, repoManager: repoManager, priceSlippage: priceSlippage, milliSatsPerByte: msatsPerByte,
 	}
 
-	go svc.checkForPendingTrades()
+	svc.wallet.RegisterTradeRecoveryHandler(svc.reconcilePendingTrades)
 	return svc, nil
 }
 
@@ -129,42 +128,4 @@ func (s *Service) GetMarketBalance(
 	}
 
 	return marketInfo{*mkt, balance}, nil
-}
-
-func (s *Service) checkForPendingTrades() {
-	ctx := context.Background()
-	trades, _ := s.repoManager.TradeRepository().GetAllTrades(ctx, nil)
-	expiredTrades := make([]*domain.Trade, 0)
-	for i := range trades {
-		t := trades[i]
-		trade := &t
-		if trade.IsAccepted() || trade.IsCompleted() {
-			if ok, _ := trade.Expire(); ok {
-				expiredTrades = append(expiredTrades, trade)
-				continue
-			}
-
-			pset, _ := psetv2.NewPsetFromBase64(
-				trade.SwapAcceptMessage().Transaction,
-			)
-			tradeUtxos := make([]ports.Utxo, 0, pset.Global.InputCount)
-			for _, in := range pset.Inputs {
-				prevTxid := elementsutil.TxIDFromBytes(in.PreviousTxid)
-				tradeUtxos = append(tradeUtxos, utxo{prevTxid, in.PreviousTxIndex})
-			}
-			s.makeTradeSettledOrExpired(trade.Id, tradeUtxos)
-		}
-	}
-
-	for _, t := range expiredTrades {
-		if err := s.repoManager.TradeRepository().UpdateTrade(
-			ctx, t.Id, func(_ *domain.Trade) (*domain.Trade, error) {
-				return t, nil
-			},
-		); err != nil {
-			log.WithError(err).Warnf("failed to expire trade with id %s", t.Id)
-			continue
-		}
-		log.Debugf("expired trade with id %s", t.Id)
-	}
 }

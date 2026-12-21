@@ -3,6 +3,7 @@ package inmemory
 import (
 	"context"
 	"fmt"
+	"sort"
 	"sync"
 
 	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
@@ -163,4 +164,35 @@ func (r *txRepository) reset() {
 func (r *txRepository) close() {
 	close(r.chEvents)
 	close(r.externalChEvents)
+}
+
+func (r *txRepository) ListTransactions(ctx context.Context, filters ...domain.TransactionFilter) ([]*domain.Transaction, error) {
+	r.store.lock.RLock()
+	defer r.store.lock.RUnlock()
+	result := make([]*domain.Transaction, 0, len(r.store.txs))
+	for _, tx := range r.store.txs {
+		if len(filters) > 0 && tx.BlockHeight != 0 && tx.BlockHeight < filters[0].MinBlockHeight {
+			continue
+		}
+		copy := *tx
+		copy.Accounts = make(map[string]struct{}, len(tx.Accounts))
+		for a := range tx.Accounts {
+			copy.Accounts[a] = struct{}{}
+		}
+		result = append(result, &copy)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].TxID < result[j].TxID })
+	if len(filters) > 0 && filters[0].PageSize > 0 {
+		f := filters[0]
+		start := uint64(f.PageSize) * uint64(f.PageNumber)
+		end := start + uint64(f.PageSize)
+		if start >= uint64(len(result)) {
+			return nil, ctx.Err()
+		}
+		if end > uint64(len(result)) {
+			end = uint64(len(result))
+		}
+		result = result[start:end]
+	}
+	return result, ctx.Err()
 }

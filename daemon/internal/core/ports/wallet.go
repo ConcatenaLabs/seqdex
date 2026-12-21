@@ -126,3 +126,13 @@ type WalletUtxoEventType interface {
 	IsUnlocked() bool
 	IsSpent() bool
 }
+
+// WalletRecovery supplies authoritative state after notification gaps.
+// GetUtxos omits inputs not owned by this wallet; errors must not imply expiry.
+type WalletRecovery interface {
+	GetUtxos(context.Context, []Utxo) ([]Utxo, error)
+	ListTransactions(context.Context, func(WalletTxNotification)) error
+}
+type ReconnectNotifications interface {
+	GetReconnectNotifications() <-chan struct{}
+}

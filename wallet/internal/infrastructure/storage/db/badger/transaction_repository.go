@@ -5,13 +5,15 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
 	"github.com/dgraph-io/badger/v4"
 	log "github.com/sirupsen/logrus"
 	"github.com/timshannon/badgerhold/v4"
-	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
 )
 
 type transactionRepository struct {
+	done             chan struct{}
+	closeOnce        sync.Once
 	store            *badgerhold.Store
 	chEvents         chan domain.TransactionEvent
 	externalChEvents chan domain.TransactionEvent
@@ -37,7 +39,7 @@ func newTransactionRepository(
 		log.Debugf(format, a...)
 	}
 	return &transactionRepository{
-		store, chEvents, extrernalChEvents, lock, logFn,
+		store: store, chEvents: chEvents, externalChEvents: extrernalChEvents, lock: lock, log: logFn, done: make(chan struct{}),
 	}
 }
 
@@ -166,8 +168,17 @@ func (r *transactionRepository) publishEvent(event domain.TransactionEvent) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
+	select {
+	case <-r.done:
+		return
+	default:
+	}
 	r.log("publish event %s", event.EventType)
-	r.chEvents <- event
+	select {
+	case <-r.done:
+		return
+	case r.chEvents <- event:
+	}
 
 	// send over channel without blocking in case nobody is listening.
 	select {
@@ -181,7 +192,34 @@ func (r *transactionRepository) reset() {
 }
 
 func (r *transactionRepository) close() {
-	r.store.Close()
-	close(r.chEvents)
-	close(r.externalChEvents)
+	r.closeOnce.Do(func() {
+		// Release a blocked publisher before taking its lock, then close channels
+		// while no publisher can send. Late publications observe done and leave.
+		close(r.done)
+		r.lock.Lock()
+		close(r.chEvents)
+		close(r.externalChEvents)
+		r.lock.Unlock()
+		r.store.Close()
+	})
+}
+
+func (r *transactionRepository) ListTransactions(ctx context.Context, filters ...domain.TransactionFilter) ([]*domain.Transaction, error) {
+	var result []*domain.Transaction
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	query := &badgerhold.Query{}
+	if len(filters) > 0 {
+		f := filters[0]
+		query = badgerhold.Where("BlockHeight").MatchFunc(func(ra *badgerhold.RecordAccess) (bool, error) {
+			h := ra.Record().(*domain.Transaction).BlockHeight
+			return h == 0 || h >= f.MinBlockHeight, nil
+		})
+		if f.PageSize > 0 {
+			query.Skip(int(uint64(f.PageSize) * uint64(f.PageNumber))).Limit(int(f.PageSize))
+		}
+	}
+	err := r.store.Find(&result, query)
+	return result, err
 }

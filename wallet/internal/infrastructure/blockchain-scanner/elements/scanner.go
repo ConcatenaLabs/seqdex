@@ -44,6 +44,9 @@ func (u *unspentWatchItem) EventType() scanner.EventType {
 }
 
 type scannerService struct {
+	recoveryBarrier     chan chan bool
+	recoveryAck         chan bool
+	transactionAck      chan error
 	accountName         string
 	svc                 scanner.Service
 	blindingKeys        map[string][]byte
@@ -51,9 +54,9 @@ type scannerService struct {
 	// resumeFrom is where every watch starts after a restart: the account's saved height
 	// less the margin (or its birth when it has none)
 	resumeFrom uint32
-	chTxs               chan *domain.Transaction
-	chUtxos             chan []*domain.Utxo
-	lock                *sync.RWMutex
+	chTxs      chan *domain.Transaction
+	chUtxos    chan []*domain.Utxo
+	lock       *sync.RWMutex
 	// done ends the report loop; reports waits for it to have ended, so the channels it
 	// sends on are closed only once nothing can send on them.
 	done    chan struct{}
@@ -79,6 +82,9 @@ func newScannerSvc(
 		log.WithError(err).Warnf(format, a...)
 	}
 	scannerSvc := &scannerService{
+		recoveryBarrier:     make(chan chan bool),
+		recoveryAck:         make(chan bool),
+		transactionAck:      make(chan error),
 		accountName:         accountName,
 		svc:                 scanner.New(filtersDb, headersDb, blockSvc, genesisHash),
 		blindingKeys:        make(map[string][]byte),
@@ -124,12 +130,30 @@ func (s *scannerService) deliverUtxos(utxos []*domain.Utxo) bool {
 	}
 }
 
+// A report cannot advance to spend publication until its transaction is durable.
+// Failed writes retry with backoff; shutdown interrupts both waits.
 func (s *scannerService) deliverTx(tx *domain.Transaction) bool {
-	select {
-	case s.chTxs <- tx:
-		return true
-	case <-s.done:
-		return false
+	for {
+		select {
+		case s.chTxs <- tx:
+		case <-s.done:
+			return false
+		}
+		select {
+		case err := <-s.transactionAck:
+			if err == nil {
+				return true
+			}
+		case <-s.done:
+			return false
+		}
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-timer.C:
+		case <-s.done:
+			timer.Stop()
+			return false
+		}
 	}
 }
 
@@ -221,6 +245,20 @@ func (s *scannerService) listenToReports(chReports <-chan scanner.Report) {
 		var r scanner.Report
 		var ok bool
 		select {
+		case result := <-s.recoveryBarrier:
+			// The empty batch is an application persistence barrier, never a coin event.
+			if !s.deliverUtxos(nil) {
+				result <- false
+				return
+			}
+			select {
+			case persisted := <-s.recoveryAck:
+				result <- persisted
+			case <-s.done:
+				result <- false
+				return
+			}
+			continue
 		case r, ok = <-chReports:
 			if !ok {
 				return

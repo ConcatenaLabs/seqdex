@@ -7,13 +7,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aejkcs50/seqdex/daemon/internal/core/domain"
+	"github.com/aejkcs50/seqdex/daemon/internal/core/domain/mocks"
+	pkgswap "github.com/aejkcs50/seqdex/daemon/pkg/swap"
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"github.com/aejkcs50/seqdex/daemon/internal/core/domain"
-	"github.com/aejkcs50/seqdex/daemon/internal/core/domain/mocks"
-	pkgswap "github.com/aejkcs50/seqdex/daemon/pkg/swap"
 )
 
 func TestTradePropose(t *testing.T) {
@@ -213,6 +213,11 @@ func TestTradeComplete(t *testing.T) {
 	for i := range tests {
 		tt := tests[i]
 
+		parsedPset := randomBase64(100)
+		if tt.name == "with_trade_accepted_txHex" {
+			parsedPset = ""
+		}
+		acceptedPset := tt.trade.PsetBase64
 		mockedSwapParser := mocks.NewMockSwapParser(t)
 		mockedSwapParser.On(
 			"SerializeComplete", tt.trade.SwapAccept.Message, tt.tx,
@@ -220,7 +225,7 @@ func TestTradeComplete(t *testing.T) {
 		mockedSwapParser.On(
 			"ParseSwapTransaction", mock.Anything, mock.Anything,
 		).Return(&domain.SwapTransactionDetails{
-			PsetBase64: randomBase64(100),
+			PsetBase64: parsedPset,
 			TxHex:      randomHex(100),
 			Txid:       randomHex(32),
 		}, -1).Maybe()
@@ -233,6 +238,9 @@ func TestTradeComplete(t *testing.T) {
 			require.GreaterOrEqual(t, tt.trade.Status.Code, domain.TradeStatusCodeCompleted)
 			require.NotEmpty(t, tt.trade.TxHex)
 			require.NotEmpty(t, tt.trade.TxId)
+			if tt.name == "with_trade_accepted_txHex" {
+				require.Equal(t, acceptedPset, tt.trade.PsetBase64)
+			}
 		})
 	}
 }

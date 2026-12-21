@@ -3,8 +3,8 @@ package dbbadger
 import (
 	"context"
 
-	"github.com/dgraph-io/badger/v3"
 	"github.com/aejkcs50/seqdex/daemon/internal/core/domain"
+	"github.com/dgraph-io/badger/v3"
 	"github.com/timshannon/badgerhold/v4"
 )
 
@@ -102,4 +102,16 @@ func (d depositRepositoryImpl) findDeposits(
 	}
 
 	return deposits, nil
+}
+
+func (r depositRepositoryImpl) HasTransaction(ctx context.Context, account, txid string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	var record domain.Deposit
+	err := r.store.Get((domain.Deposit{AccountName: account, TxID: txid}).Key(), &record)
+	if err == badgerhold.ErrNotFound {
+		return false, nil
+	}
+	return err == nil, err
 }

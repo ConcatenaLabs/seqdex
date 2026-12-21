@@ -7,6 +7,7 @@ import (
 	pb "github.com/aejkcs50/seqdex/wallet/api-spec/protobuf/gen/go/ocean/v1"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/application"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -32,9 +33,15 @@ func (n notification) TransactionNotifications(
 		return err
 	}
 
+	if err := stream.SendHeader(metadata.MD{}); err != nil {
+		return err
+	}
 	for {
 		select {
-		case e := <-chTxEvents:
+		case e, ok := <-chTxEvents:
+			if !ok {
+				return nil
+			}
 			var blockDetails *pb.BlockDetails
 			if e.Transaction.IsConfirmed() {
 				blockDetails = &pb.BlockDetails{
@@ -69,9 +76,15 @@ func (n notification) UtxosNotifications(
 		return err
 	}
 
+	if err := stream.SendHeader(metadata.MD{}); err != nil {
+		return err
+	}
 	for {
 		select {
-		case e := <-chUtxoEvents:
+		case e, ok := <-chUtxoEvents:
+			if !ok {
+				return nil
+			}
 			if err := stream.Send(&pb.UtxosNotificationsResponse{
 				Utxos:     parseUtxos(e.Utxos),
 				EventType: parseUtxoEventType(e.EventType),

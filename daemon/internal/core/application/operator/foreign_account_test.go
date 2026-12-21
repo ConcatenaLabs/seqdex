@@ -2,6 +2,7 @@ package operator
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -75,7 +76,9 @@ func (a sharedAccountAPI) ListAddresses(_ context.Context, account string) ([]st
 func (sharedAccountAPI) GetBalance(context.Context, string) (map[string]ports.Balance, error) {
 	return nil, nil
 }
-func (sharedTxAPI) GetTransaction(context.Context, string) (string, error) { return "", nil }
+func (sharedTxAPI) GetTransaction(context.Context, string) (string, error) {
+	return "", fmt.Errorf("not implemented")
+}
 func (n sharedNotifAPI) GetTxNotifications() chan ports.WalletTxNotification {
 	return n.w.ch
 }
@@ -216,4 +219,13 @@ func contains(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+func (n txNotification) GetBlockDetails() ports.BlockInfo { return nil }
+
+// These deposits have no wallet-owned inputs. Match the recovery API's omission
+// of unknown outpoints instead of fabricating a previous transaction.
+func (w *sharedWallet) GetUtxos(context.Context, []ports.Utxo) ([]ports.Utxo, error) { return nil, nil }
+func (w *sharedWallet) ListTransactions(context.Context, func(ports.WalletTxNotification)) error {
+	return nil
 }
