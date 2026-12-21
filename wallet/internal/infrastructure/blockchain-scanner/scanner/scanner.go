@@ -67,7 +67,7 @@ type scannerService struct {
 	// moves with the pass, block by block, so a checkpoint taken during a long pass (a first
 	// scan from an account's birth) keeps what the pass has done, and a restart resumes there
 	// rather than at the pass's start.
-	inFlight      atomic.Uint32
+	inFlight atomic.Uint32
 	// name says whose scanner this is in its log lines (SetName); progressAt is when it last
 	// said how far a pass had got
 	name          string
@@ -132,10 +132,7 @@ func (s *scannerService) Stop() {
 // LowestUnscanned is the lowest block height some watch has not scanned yet: every block
 // below it is scanned for every watch the scanner holds. ok is false while it holds none.
 func (s *scannerService) LowestUnscanned() (uint32, bool) {
-	low, ok := uint32(0), false
-	if r := s.requestsQueue.peek(); r != nil {
-		low, ok = r.StartHeight, true
-	}
+	low, ok := s.requestsQueue.lowestHeight()
 	if f := s.inFlight.Load(); f > 0 && (!ok || f-1 < low) {
 		low, ok = f-1, true
 	}

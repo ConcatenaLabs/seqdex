@@ -7,6 +7,7 @@ import (
 // TradeRepository is the abstraction for any kind of database intended to
 // persist Trades.
 type TradeRepository interface {
+	GetPendingTrades(context.Context) ([]Trade, error)
 	// AddTrade adds a new trade to the repository.
 	AddTrade(ctx context.Context, trade *Trade) error
 	// GetTradeById returns the trade with the given id if existing.

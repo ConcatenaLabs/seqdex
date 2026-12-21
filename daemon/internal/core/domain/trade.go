@@ -189,7 +189,7 @@ func (t *Trade) Complete(tx string) (bool, error) {
 	t.Status.Code = TradeStatusCodeCompleted
 	t.TxHex = txDetails.TxHex
 	t.TxId = txDetails.Txid
-	if len(t.PsetBase64) > 0 {
+	if len(txDetails.PsetBase64) > 0 {
 		t.PsetBase64 = txDetails.PsetBase64
 	}
 	return true, nil

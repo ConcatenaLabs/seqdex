@@ -5,6 +5,7 @@ import "context"
 // WithdrawalRepository is the abstraction for any kind of database intended to
 // persist Withdrawals.
 type WithdrawalRepository interface {
+	HasTransaction(context.Context, string, string) (bool, error)
 	// AddWithdrawals adds the provided withdrawals to the repository. Those already
 	// existing won't be re-added.
 	AddWithdrawals(ctx context.Context, withdrawals []Withdrawal) (int, error)

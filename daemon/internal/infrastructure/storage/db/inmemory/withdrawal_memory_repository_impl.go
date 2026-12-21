@@ -102,3 +102,10 @@ func (w *withdrawalRepositoryImpl) GetAllWithdrawals(
 
 	return pagWithdrawals, nil
 }
+
+func (r *withdrawalRepositoryImpl) HasTransaction(ctx context.Context, account, txid string) (bool, error) {
+	r.store.locker.RLock()
+	defer r.store.locker.RUnlock()
+	record, ok := r.store.withdrawals[txid]
+	return ok && record.AccountName == account, ctx.Err()
+}

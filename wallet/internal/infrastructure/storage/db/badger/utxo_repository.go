@@ -14,6 +14,8 @@ import (
 )
 
 type utxoRepository struct {
+	done             chan struct{}
+	closeOnce        sync.Once
 	store            *badgerhold.Store
 	chEvents         chan domain.UtxoEvent
 	externalChEvents chan domain.UtxoEvent
@@ -35,7 +37,7 @@ func newUtxoRepository(store *badgerhold.Store) *utxoRepository {
 		format = fmt.Sprintf("utxo repository: %s", format)
 		log.Debugf(format, a...)
 	}
-	return &utxoRepository{store, chEvents, externalChEvents, lock, newReadSlots(), logFn}
+	return &utxoRepository{store: store, chEvents: chEvents, externalChEvents: externalChEvents, lock: lock, reads: newReadSlots(), log: logFn, done: make(chan struct{})}
 }
 
 func (r *utxoRepository) AddUtxos(
@@ -646,8 +648,17 @@ func (r *utxoRepository) publishEvent(event domain.UtxoEvent) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
+	select {
+	case <-r.done:
+		return
+	default:
+	}
 	r.log("publish event %s", event.EventType)
-	r.chEvents <- event
+	select {
+	case <-r.done:
+		return
+	case r.chEvents <- event:
+	}
 
 	// send over channel without blocking in case nobody is listening.
 	select {
@@ -661,7 +672,14 @@ func (r *utxoRepository) reset() {
 }
 
 func (r *utxoRepository) close() {
-	r.store.Close()
-	close(r.chEvents)
-	close(r.externalChEvents)
+	r.closeOnce.Do(func() {
+		// Release a blocked publisher before taking its lock, then close channels
+		// while no publisher can send. Late publications observe done and leave.
+		close(r.done)
+		r.lock.Lock()
+		close(r.chEvents)
+		close(r.externalChEvents)
+		r.lock.Unlock()
+		r.store.Close()
+	})
 }

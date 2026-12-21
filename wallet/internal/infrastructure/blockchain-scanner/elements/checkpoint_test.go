@@ -1,10 +1,15 @@
 package elements_scanner
 
 import (
+	"context"
 	"errors"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/vulpemventures/go-elements/block"
+	"github.com/vulpemventures/neutrino-elements/pkg/repository"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
 	"github.com/aejkcs50/seqdex/wallet/internal/infrastructure/blockchain-scanner/scanner"
@@ -18,7 +23,7 @@ type fakeSvc struct {
 }
 
 func (f *fakeSvc) Start() (<-chan scanner.Report, error) { return make(chan scanner.Report), nil }
-func (f *fakeSvc) Stop()                                {}
+func (f *fakeSvc) Stop()                                 {}
 func (f *fakeSvc) Watch(opts ...scanner.ScanRequestOption) {
 	r := &scanner.ScanRequest{}
 	for _, o := range opts {
@@ -26,8 +31,10 @@ func (f *fakeSvc) Watch(opts ...scanner.ScanRequestOption) {
 	}
 	f.starts = append(f.starts, r.StartHeight)
 }
-func (f *fakeSvc) WatchDescriptorWallet(uuid.UUID, string, []scanner.EventType, int) error { return nil }
-func (f *fakeSvc) LowestUnscanned() (uint32, bool)                                       { return f.low, true }
+func (f *fakeSvc) WatchDescriptorWallet(uuid.UUID, string, []scanner.EventType, int) error {
+	return nil
+}
+func (f *fakeSvc) LowestUnscanned() (uint32, bool) { return f.low, true }
 
 func TestResumeHeight(t *testing.T) {
 	saved := map[string]uint32{"a": 190000, "low": 5}
@@ -138,4 +145,77 @@ func TestASaveKeepsTheAccountsNotOpenYet(t *testing.T) {
 	if got := loadCheckpoints(file); got["a"] != 209100 || got["b"] != 208500 || len(got) != 2 {
 		t.Fatalf("an opened account's height is its scanner's, the other's is kept: %v", got)
 	}
+}
+
+type recoveryHeaders struct {
+	repository.BlockHeaderRepository
+}
+
+func (recoveryHeaders) GetBlockHashByHeight(context.Context, uint32) (*chainhash.Hash, error) {
+	return &chainhash.Hash{}, nil
+}
+func (recoveryHeaders) GetBlockHeader(context.Context, chainhash.Hash) (*block.Header, error) {
+	return &block.Header{Timestamp: 1234}, nil
+}
+func TestRecoveryWatermarkWaitsForPersistence(t *testing.T) {
+	sc := &scannerService{svc: &fakeSvc{low: 100}, recoveryBarrier: make(chan chan bool), recoveryAck: make(chan bool), done: make(chan struct{}), chUtxos: make(chan []*domain.Utxo), log: func(string, ...interface{}) {}}
+	s := &service{lock: &sync.RWMutex{}, scanners: map[string]*scannerService{"account": sc}, headersRepo: recoveryHeaders{}}
+	reports := make(chan scanner.Report)
+	go sc.listenToReports(reports)
+	defer close(sc.done)
+	result := make(chan int64, 1)
+	go func() {
+		stamp, err := s.RecoveryTime(context.Background(), []string{"account"})
+		if err != nil {
+			stamp = -1
+		}
+		result <- stamp
+	}()
+	select {
+	case batch := <-sc.chUtxos:
+		if len(batch) != 0 {
+			t.Fatal("expected persistence barrier")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no barrier")
+	}
+	select {
+	case <-result:
+		t.Fatal("returned before persistence acknowledgment")
+	default:
+	}
+	s.AcknowledgeRecovery("account", true)
+	select {
+	case stamp := <-result:
+		if stamp != 1234 {
+			t.Fatalf("watermark %d", stamp)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no watermark")
+	}
+}
+
+func TestRecoveryHeightUsesSlowestAccount(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	s := &service{lock: &sync.RWMutex{}, scanners: map[string]*scannerService{}, headersRepo: recoveryHeaders{}}
+	var wg sync.WaitGroup
+	for name, height := range map[string]uint32{"fast": 101, "slow": 41} {
+		sc := &scannerService{svc: &fakeSvc{low: height}, recoveryBarrier: make(chan chan bool), done: make(chan struct{})}
+		s.scanners[name] = sc
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case result := <-sc.recoveryBarrier:
+				result <- true
+			case <-ctx.Done():
+			}
+		}()
+	}
+	height, err := s.RecoveryHeight(ctx, []string{"fast", "slow"})
+	if err != nil || height != 40 {
+		t.Fatalf("height=%d error=%v", height, err)
+	}
+	wg.Wait()
 }

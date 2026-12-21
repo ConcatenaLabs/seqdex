@@ -101,3 +101,10 @@ func (d *depositRepositoryImpl) GetAllDeposits(
 	}
 	return pagDeposits, nil
 }
+
+func (r *depositRepositoryImpl) HasTransaction(ctx context.Context, account, txid string) (bool, error) {
+	r.store.locker.RLock()
+	defer r.store.locker.RUnlock()
+	_, ok := r.store.deposits[(domain.Deposit{AccountName: account, TxID: txid}).Key()]
+	return ok, ctx.Err()
+}

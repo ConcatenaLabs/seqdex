@@ -42,6 +42,8 @@ func (r *tradeRepositoryImpl) AddTrade(
 func (r *tradeRepositoryImpl) GetTradeById(
 	_ context.Context, tradeId string,
 ) (*domain.Trade, error) {
+	r.store.locker.Lock()
+	defer r.store.locker.Unlock()
 	return r.getTrade(tradeId)
 }
 
@@ -257,4 +259,16 @@ func contain(list []string, id string) bool {
 		}
 	}
 	return false
+}
+
+func (r *tradeRepositoryImpl) GetPendingTrades(ctx context.Context) ([]domain.Trade, error) {
+	r.store.locker.Lock()
+	defer r.store.locker.Unlock()
+	var result []domain.Trade
+	for _, t := range r.store.trades {
+		if t.IsAccepted() || t.IsCompleted() {
+			result = append(result, t)
+		}
+	}
+	return result, ctx.Err()
 }

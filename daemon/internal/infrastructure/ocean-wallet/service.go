@@ -3,6 +3,7 @@ package oceanwallet
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/aejkcs50/seqdex/daemon/internal/core/ports"
@@ -12,8 +13,10 @@ import (
 )
 
 type service struct {
-	addr string
-	conn *grpc.ClientConn
+	replayMu     sync.Mutex
+	replayHeight uint64
+	addr         string
+	conn         *grpc.ClientConn
 
 	wallet  *wallet
 	account *account
@@ -37,9 +40,14 @@ func NewService(addr string) (ports.WalletService, error) {
 		_, err := svc.Wallet().Status(ctx)
 		return err
 	}); err != nil {
+		conn.Close()
 		return nil, err
 	}
-	svc.notify, _ = newNotify(conn)
+	svc.notify, err = newNotify(conn)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
 
 	return svc, nil
 }
@@ -62,7 +70,8 @@ func (s *service) Notification() ports.Notification {
 
 func (s *service) Close() {
 	if s.notify != nil {
-		s.notify.closeOnce.Do(func() { close(s.notify.closed) })
+		s.notify.closeOnce.Do(func() { close(s.notify.closed); s.notify.cancel() })
+		s.notify.wg.Wait()
 	}
 	s.conn.Close()
 }

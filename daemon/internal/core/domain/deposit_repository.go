@@ -5,6 +5,7 @@ import "context"
 // DepositRepository is the abstraction for any kind of database intended to
 // persist Deposits.
 type DepositRepository interface {
+	HasTransaction(context.Context, string, string) (bool, error)
 	// AddDeposits adds the provided deposits to the repository. Those already
 	// existing won't be re-added.
 	AddDeposits(ctx context.Context, deposits []Deposit) (int, error)

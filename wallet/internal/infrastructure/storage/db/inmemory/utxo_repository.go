@@ -59,7 +59,8 @@ func (r *utxoRepository) GetUtxosByKey(
 		if !ok {
 			continue
 		}
-		utxos = append(utxos, u)
+		copy := *u
+		utxos = append(utxos, &copy)
 	}
 
 	return utxos, nil

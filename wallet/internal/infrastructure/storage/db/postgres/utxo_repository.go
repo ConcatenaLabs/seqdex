@@ -6,10 +6,10 @@ import (
 	"database/sql"
 	"sync"
 
-	"github.com/jackc/pgconn"
-	"github.com/jackc/pgx/v4/pgxpool"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
 	"github.com/aejkcs50/seqdex/wallet/internal/infrastructure/storage/db/postgres/sqlc/queries"
+	"github.com/jackc/pgconn"
+	"github.com/jackc/pgx/v4/pgxpool"
 )
 
 const (
@@ -173,7 +173,7 @@ func (u *utxoRepositoryPg) GetUtxosByKey(
 				switch v.Status.Int32 {
 				case utxoSpent:
 					ut.SpentStatus = domain.UtxoStatus{
-						Txid:        v.TxID,
+						Txid:        v.TxID_2.String,
 						BlockHeight: uint64(v.BlockHeight.Int32),
 						BlockTime:   v.BlockTime.Int64,
 						BlockHash:   v.BlockHash.String,
@@ -848,7 +848,7 @@ func (u *utxoRepositoryPg) convertToUtxos(
 			switch v.Status.Int32 {
 			case utxoSpent:
 				utxo.SpentStatus = domain.UtxoStatus{
-					Txid:        v.TxID,
+					Txid:        v.TxID_2.String,
 					BlockHeight: uint64(v.BlockHeight.Int32),
 					BlockTime:   v.BlockTime.Int64,
 					BlockHash:   v.BlockHash.String,
@@ -890,6 +890,7 @@ func toGetAllUtxosRow(v queries.GetUtxosForAccountRow) queries.GetAllUtxosRow {
 		LockTimestamp:       v.LockTimestamp,
 		LockExpiryTimestamp: v.LockExpiryTimestamp,
 		ID_2:                v.ID_2,
+		TxID_2:              v.TxID_2,
 		BlockHeight:         v.BlockHeight,
 		BlockTime:           v.BlockTime,
 		BlockHash:           v.BlockHash,

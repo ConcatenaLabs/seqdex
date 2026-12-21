@@ -52,7 +52,7 @@ func TestNotificationsHoldNothingForAbsentClients(t *testing.T) {
 		t.Fatalf("%d clients listening after one stream ended, want 1", n)
 	}
 
-	// b stops reading: past its buffer its events are dropped, and publishing goes on
+	// b stops reading: overflow disconnects it, and publishing goes on.
 	done := make(chan struct{})
 	go func() {
 		for i := 0; i < notifyBuffer+500; i++ {
@@ -65,8 +65,29 @@ func TestNotificationsHoldNothingForAbsentClients(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("a client that stopped reading held publishing up")
 	}
-	if len(b) != notifyBuffer || ns.dropped == 0 {
-		t.Fatalf("a client behind: %d buffered (want %d), %d dropped", len(b), notifyBuffer, ns.dropped)
+	if len(b) != 0 || ns.dropped == 0 {
+		t.Fatalf("a client behind: %d buffered (want %d), %d dropped", len(b), 0, ns.dropped)
 	}
 	stopB()
+}
+
+func TestOverflowDisconnectsBothSubscribers(t *testing.T) {
+	ns := &NotificationService{txSubs: map[chan domain.TransactionEvent]struct{}{}, utxoSubs: map[chan domain.UtxoEvent]struct{}{}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	txs, _ := ns.GetTxChannel(ctx)
+	coins, _ := ns.GetUtxoChannel(ctx)
+	for i := 0; i <= notifyBuffer; i++ {
+		ns.publishTx(domain.TransactionEvent{})
+		ns.publishUtxo(domain.UtxoEvent{})
+	}
+	for range txs {
+	}
+	for range coins {
+	}
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	if len(ns.txSubs) != 0 || len(ns.utxoSubs) != 0 {
+		t.Fatal("overflowed subscribers remain registered")
+	}
 }

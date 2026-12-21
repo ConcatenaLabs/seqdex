@@ -520,3 +520,116 @@ func addressFromScript(script []byte, net network.Network) string {
 		return addr
 	}
 }
+
+// RecoveryTime returns a watermark only after all earlier UTXO reports have
+// been persisted. Header synchronization alone is not a wallet scan watermark.
+func (s *service) RecoveryTime(ctx context.Context, accounts []string) (int64, error) {
+	var oldest int64
+	for _, account := range accounts {
+		s.lock.Lock()
+		sc := s.scanners[account]
+		s.lock.Unlock()
+		if sc == nil {
+			return 0, nil
+		}
+		progress, ok := sc.svc.(interface{ LowestUnscanned() (uint32, bool) })
+		if !ok {
+			return 0, nil
+		}
+		height, ok := progress.LowestUnscanned()
+		if !ok || height == 0 {
+			return 0, nil
+		}
+		result := make(chan bool, 1)
+		select {
+		case sc.recoveryBarrier <- result:
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-sc.done:
+			return 0, nil
+		}
+		select {
+		case persisted := <-result:
+			if !persisted {
+				return 0, nil
+			}
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-sc.done:
+			return 0, nil
+		}
+		hash, err := s.headersRepo.GetBlockHashByHeight(ctx, height-1)
+		if err != nil {
+			return 0, err
+		}
+		header, err := s.headersRepo.GetBlockHeader(ctx, *hash)
+		if err != nil {
+			return 0, err
+		}
+		timestamp := int64(header.Timestamp)
+		if timestamp <= 0 {
+			return 0, nil
+		}
+		if oldest == 0 || timestamp < oldest {
+			oldest = timestamp
+		}
+	}
+	return oldest, nil
+}
+func (s *service) AcknowledgeRecovery(account string, persisted bool) {
+	s.lock.Lock()
+	sc := s.scanners[account]
+	s.lock.Unlock()
+	if sc == nil {
+		return
+	}
+	select {
+	case sc.recoveryAck <- persisted:
+	case <-sc.done:
+	}
+}
+
+func (s *service) AcknowledgeTransaction(account string, err error) {
+	s.lock.Lock()
+	sc := s.scanners[account]
+	s.lock.Unlock()
+	if sc == nil {
+		return
+	}
+	select {
+	case sc.transactionAck <- err:
+	case <-sc.done:
+	}
+}
+
+// RecoveryHeight is the minimum completed height across every watched account.
+func (s *service) RecoveryHeight(ctx context.Context, accounts []string) (uint64, error) {
+	var minimum uint32
+	for _, account := range accounts {
+		s.lock.Lock()
+		sc := s.scanners[account]
+		s.lock.Unlock()
+		if sc == nil {
+			return 0, nil
+		}
+		progress, ok := sc.svc.(interface{ LowestUnscanned() (uint32, bool) })
+		if !ok {
+			return 0, nil
+		}
+		height, ok := progress.LowestUnscanned()
+		if !ok || height == 0 {
+			return 0, nil
+		}
+		if minimum == 0 || height < minimum {
+			minimum = height
+		}
+	}
+	if minimum == 0 {
+		return 0, nil
+	}
+	stamp, err := s.RecoveryTime(ctx, accounts)
+	if err != nil || stamp == 0 {
+		return 0, err
+	}
+	return uint64(minimum - 1), nil
+}

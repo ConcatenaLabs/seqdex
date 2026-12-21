@@ -6,10 +6,10 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/jackc/pgconn"
-	"github.com/jackc/pgx/v4/pgxpool"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
 	"github.com/aejkcs50/seqdex/wallet/internal/infrastructure/storage/db/postgres/sqlc/queries"
+	"github.com/jackc/pgconn"
+	"github.com/jackc/pgx/v4/pgxpool"
 )
 
 var (
@@ -233,4 +233,44 @@ func (t *txRepositoryPg) reset(
 	querier *queries.Queries, ctx context.Context,
 ) {
 	querier.ResetTransactions(ctx)
+}
+
+func (r *txRepositoryPg) ListTransactions(ctx context.Context, filters ...domain.TransactionFilter) ([]*domain.Transaction, error) {
+	query := "SELECT tx_id FROM transaction ORDER BY tx_id"
+	var args []interface{}
+	if len(filters) > 0 {
+		f := filters[0]
+		query = "SELECT tx_id FROM transaction WHERE block_height >= $1 OR block_height = 0 OR block_height IS NULL ORDER BY tx_id"
+		args = append(args, f.MinBlockHeight)
+		if f.PageSize > 0 {
+			query += " LIMIT $2 OFFSET $3"
+			args = append(args, f.PageSize, uint64(f.PageSize)*uint64(f.PageNumber))
+		}
+	}
+	rows, err := r.pgxPool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	result := make([]*domain.Transaction, 0, len(ids))
+	for _, id := range ids {
+		tx, err := r.GetTransaction(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, tx)
+	}
+	return result, nil
 }

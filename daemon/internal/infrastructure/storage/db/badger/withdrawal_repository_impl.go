@@ -3,8 +3,8 @@ package dbbadger
 import (
 	"context"
 
-	"github.com/dgraph-io/badger/v3"
 	"github.com/aejkcs50/seqdex/daemon/internal/core/domain"
+	"github.com/dgraph-io/badger/v3"
 	"github.com/timshannon/badgerhold/v4"
 )
 
@@ -103,4 +103,16 @@ func (w withdrawalRepositoryImpl) findWithdrawals(
 	}
 
 	return withdrawals, nil
+}
+
+func (r withdrawalRepositoryImpl) HasTransaction(ctx context.Context, account, txid string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	var record domain.Withdrawal
+	err := r.store.Get(txid, &record)
+	if err == badgerhold.ErrNotFound {
+		return false, nil
+	}
+	return err == nil && record.AccountName == account, err
 }
