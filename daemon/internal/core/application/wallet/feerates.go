@@ -2,6 +2,7 @@ package wallet
 
 import (
 	"fmt"
+	"math/bits"
 	"net/url"
 	"strconv"
 	"strings"
@@ -163,9 +164,19 @@ func (s *Service) feeExchangeRate(asset string) (uint64, bool, error) {
 // (native_equivalent = amount * rate / exchange_rate_scale) never underpays the
 // required fee. rate is atoms-of-asset per exchange_rate_scale native atoms; a
 // rate equal to exchange_rate_scale (native / 1:1) returns nativeFee unchanged.
-func feeInAsset(nativeFee, rate uint64) uint64 {
+// The product is taken in 128 bits; a fee that does not fit 64 bits is an error.
+func feeInAsset(nativeFee, rate uint64) (uint64, error) {
 	if rate == 0 {
-		return nativeFee
+		return nativeFee, nil
 	}
-	return (nativeFee*exchangeRateScale + rate - 1) / rate
+	hi, lo := bits.Mul64(nativeFee, exchangeRateScale)
+	lo, carry := bits.Add64(lo, rate-1, 0)
+	hi += carry
+	if hi >= rate {
+		return 0, fmt.Errorf(
+			"a fee of %d native atoms at rate %d overflows the fee asset", nativeFee, rate,
+		)
+	}
+	q, _ := bits.Div64(hi, lo, rate)
+	return q, nil
 }

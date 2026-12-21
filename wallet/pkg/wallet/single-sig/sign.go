@@ -3,6 +3,7 @@ package singlesig
 import (
 	"encoding/hex"
 	"fmt"
+	"sort"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
@@ -89,12 +90,41 @@ func (w *Wallet) SignTransaction(args SignTransactionArgs) (string, error) {
 type SignPsetArgs struct {
 	PsetBase64        string
 	DerivationPathMap map[string]string
-	SigHashType       txscript.SigHashType
+	// InputsToSign, when set, names the only inputs to sign, by index, each with
+	// the derivation path of its signing key, and DerivationPathMap is ignored.
+	// An input is then never signed because the prevout script the pset declares
+	// for it matches a script of the wallet: that script is whatever the pset's
+	// author wrote, so matching on it signs any input the author points at it.
+	InputsToSign map[uint32]string
+	SigHashType  txscript.SigHashType
 }
 
 func (a SignPsetArgs) validate() error {
-	if _, err := psetv2.NewPsetFromBase64(a.PsetBase64); err != nil {
+	ptx, err := psetv2.NewPsetFromBase64(a.PsetBase64)
+	if err != nil {
 		return err
+	}
+	if len(a.InputsToSign) > 0 {
+		for index, pathStr := range a.InputsToSign {
+			if int(index) >= len(ptx.Inputs) {
+				return fmt.Errorf("input index %d out of range", index)
+			}
+			if ptx.Inputs[index].GetUtxo() == nil {
+				return fmt.Errorf("missing prevout of input %d", index)
+			}
+			derivationPath, err := path.ParseDerivationPath(pathStr)
+			if err != nil {
+				return fmt.Errorf(
+					"invalid derivation path '%s' for input %d: %v", pathStr, index, err,
+				)
+			}
+			if err := checkDerivationPath(derivationPath); err != nil {
+				return fmt.Errorf(
+					"invalid derivation path '%s' for input %d: %v", pathStr, index, err,
+				)
+			}
+		}
+		return nil
 	}
 	if len(a.DerivationPathMap) <= 0 {
 		return ErrMissingDerivationPaths
@@ -127,8 +157,9 @@ func (a SignPsetArgs) sighashType() txscript.SigHashType {
 	return a.SigHashType
 }
 
-// SignPset signs all inputs of a partial transaction matching the given
-// scripts of the derivation path map.
+// SignPset signs the inputs named by InputsToSign, or, when that is unset, all
+// inputs of a partial transaction matching the given scripts of the
+// derivation path map.
 func (w *Wallet) SignPset(args SignPsetArgs) (string, error) {
 	if err := args.validate(); err != nil {
 		return "", err
@@ -138,6 +169,23 @@ func (w *Wallet) SignPset(args SignPsetArgs) (string, error) {
 	}
 
 	ptx, _ := psetv2.NewPsetFromBase64(args.PsetBase64)
+	if len(args.InputsToSign) > 0 {
+		indexes := make([]int, 0, len(args.InputsToSign))
+		for index := range args.InputsToSign {
+			indexes = append(indexes, int(index))
+		}
+		sort.Ints(indexes)
+		for _, i := range indexes {
+			err := w.signInput(
+				ptx, i, args.InputsToSign[uint32(i)], args.sighashType(),
+			)
+			if err != nil {
+				return "", err
+			}
+		}
+		return ptx.ToBase64()
+	}
+
 	for i, in := range ptx.Inputs {
 		prevout := in.GetUtxo()
 		if prevout == nil {

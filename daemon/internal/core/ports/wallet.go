@@ -60,8 +60,12 @@ type Transaction interface {
 	BlindPset(
 		ctx context.Context, pset string, extraUnblindedIns []UnblindedInput,
 	) (string, error)
+	// SignPset has the wallet sign exactly the inputs spending inputsToSign,
+	// which must not be empty: the wallet signs no other input, and refuses
+	// a pset that spends any other coin of its own.
 	SignPset(
 		ctx context.Context, pset string, extractRawTx bool,
+		inputsToSign []UtxoKey,
 	) (string, error)
 	Transfer(
 		ctx context.Context,

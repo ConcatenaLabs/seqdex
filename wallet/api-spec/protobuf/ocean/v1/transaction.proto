@@ -186,6 +186,13 @@ message SignPsetRequest{
   // The sighash type. If not specified, SIGHASH_ALL is used for any input 
   // to sign that doesn't already have one set.
   uint32 sighash_type = 2;
+  // Optional outpoints (txid and index only) of the only inputs to sign.
+  // When set, the wallet signs exactly the pset inputs that spend these coins,
+  // and refuses the whole request if any of them is not an input of the pset,
+  // is named twice, or is not a locked coin of the wallet, or if the pset
+  // spends any other coin of the wallet, in any account. When unset, every
+  // input spending a locked coin of the wallet is signed.
+  repeated Input inputs_to_sign = 3;
 }
 message SignPsetResponse{
   // Signed partial transaction in base64 format.
