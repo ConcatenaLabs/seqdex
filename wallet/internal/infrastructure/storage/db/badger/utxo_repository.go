@@ -130,13 +130,7 @@ func (r *utxoRepository) GetBalanceForAccount(
 			b = &domain.Balance{}
 			balance[u.Asset] = b
 		}
-		if u.IsLocked() {
-			b.Locked += u.Value
-		} else if u.IsConfirmed() {
-			b.Confirmed += u.Value
-		} else {
-			b.Unconfirmed += u.Value
-		}
+		b.AddUtxo(u)
 	}); err != nil {
 		return nil, err
 	}

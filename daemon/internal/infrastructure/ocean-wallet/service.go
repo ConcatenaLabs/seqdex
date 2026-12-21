@@ -3,6 +3,7 @@ package oceanwallet
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -87,14 +88,28 @@ var walletWait = 3 * time.Minute
 var errClosed = errors.New("the wallet client is closed")
 
 // waitForWallet calls `try` until it succeeds or walletWait has passed, 1 s apart at first and
-// at most 10 s apart, each call with a 10 s deadline, and returns the last error; or errClosed
-// as soon as `closed` is closed.
+// at most 10 s apart, and returns the last error; or errClosed as soon as `closed` is closed.
+// Each call gets a context that ends at the deadline; `try` bounds only the establishment of
+// what it opens by it, and must not tie what it opened to it.
 func waitForWallet(closed <-chan struct{}, try func(ctx context.Context) error) error {
-	deadline := time.Now().Add(walletWait)
+	return waitForWalletUntil(closed, time.Now().Add(walletWait), try)
+}
+
+// waitForWalletUntil is waitForWallet with the deadline given. No call is made once the
+// deadline has passed.
+func waitForWalletUntil(closed <-chan struct{}, deadline time.Time, try func(ctx context.Context) error) error {
 	pause := time.Second
+	var err error
 	for attempt := 1; ; attempt++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		err := try(ctx)
+		left := time.Until(deadline)
+		if left <= 0 {
+			if err == nil {
+				err = fmt.Errorf("the wallet wait ended before an attempt: %w", context.DeadlineExceeded)
+			}
+			return err
+		}
+		ctx, cancel := context.WithDeadline(context.Background(), deadline)
+		err = try(ctx)
 		cancel()
 		if err == nil {
 			if attempt > 1 {
@@ -102,8 +117,7 @@ func waitForWallet(closed <-chan struct{}, try func(ctx context.Context) error) 
 			}
 			return nil
 		}
-		left := time.Until(deadline)
-		if left <= 0 {
+		if left = time.Until(deadline); left <= 0 {
 			return err
 		}
 		if pause > left {

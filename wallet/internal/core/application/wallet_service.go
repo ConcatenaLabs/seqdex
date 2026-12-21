@@ -403,7 +403,9 @@ func (ws *WalletService) RestoreWallet(
 		if _, ok := accountsBalance[utxos[i].AccountName]; !ok {
 			accountsBalance[utxos[i].AccountName] = make(map[string]uint64)
 		}
-		accountsBalance[utxos[i].AccountName][utxo.Asset] += utxo.Value
+		accountsBalance[utxos[i].AccountName][utxo.Asset] = domain.SaturatingAdd(
+			accountsBalance[utxos[i].AccountName][utxo.Asset], utxo.Value,
+		)
 	}
 
 	count, err := ws.repoManager.UtxoRepository().AddUtxos(context.Background(), utxos)

@@ -3,6 +3,7 @@ package application
 import (
 	"encoding/hex"
 	"fmt"
+	"math/bits"
 	"strings"
 	"sync"
 
@@ -190,9 +191,24 @@ type CoinSelectorFactory func() ports.CoinSelector
 func (o Outputs) totalAmountByAsset() map[string]uint64 {
 	totAmount := make(map[string]uint64)
 	for _, out := range o {
-		totAmount[out.Asset] += out.Amount
+		totAmount[out.Asset] = domain.SaturatingAdd(totAmount[out.Asset], out.Amount)
 	}
 	return totAmount
+}
+
+// checkTotals fails if the outputs of one asset add up to more than a uint64 holds; the sum
+// would otherwise wrap around to a small amount that any balance covers. A total of exactly
+// math.MaxUint64 fits and is let through: funding it is up to the coin selection.
+func (o Outputs) checkTotals() error {
+	sums := make(map[string]uint64)
+	for _, out := range o {
+		sum, carry := bits.Add64(sums[out.Asset], out.Amount, 0)
+		if carry != 0 {
+			return fmt.Errorf("outputs of asset %s add up to more than can be sent", out.Asset)
+		}
+		sums[out.Asset] = sum
+	}
+	return nil
 }
 
 func (o Outputs) toWalletOutputs() []wallet.Output {
