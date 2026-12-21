@@ -1,9 +1,11 @@
 package esplora
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"sync"
 
@@ -77,11 +79,6 @@ func (e *esplora) GetUnspentStatus(
 	return unspentStatus, nil
 }
 
-type utxoResult struct {
-	utxo explorer.Utxo
-	err  error
-}
-
 func (e *esplora) getUtxos(addr string, blindingKeys [][]byte) ([]explorer.Utxo, error) {
 	url := fmt.Sprintf("%s/address/%s/utxo", e.apiURL, addr)
 	status, resp, err := e.client.NewHTTPRequest("GET", url, "", nil)
@@ -97,55 +94,51 @@ func (e *esplora) getUtxos(addr string, blindingKeys [][]byte) ([]explorer.Utxo,
 		return nil, fmt.Errorf("error on parsing utxos: %s", err)
 	}
 
-	utxos := make([]explorer.Utxo, 0, len(witnessOuts))
-	chRes := make(chan utxoResult)
-	wg := &sync.WaitGroup{}
-	wg.Add(len(witnessOuts))
-
-	go func() {
-		wg.Wait()
-		close(chRes)
-	}()
-
-	for i := range witnessOuts {
-		out := witnessOuts[i]
-		go e.getUtxoDetails(out, chRes, wg)
-	}
-
-	utxosToUnblind := make([]explorer.Utxo, 0)
-	for r := range chRes {
-		if r.err != nil {
-			return nil, fmt.Errorf("error on retrieving utxos: %s", r.err)
+	// Keep response order, and assign each transaction to exactly one worker.
+	groups := make(map[string][]int)
+	hashes := make([]string, 0)
+	for i, out := range witnessOuts {
+		if _, ok := groups[out.UHash]; !ok {
+			hashes = append(hashes, out.UHash)
 		}
-
-		if len(blindingKeys) > 0 && r.utxo.IsConfidential() {
-			utxosToUnblind = append(utxosToUnblind, r.utxo)
-		} else {
-			utxos = append(utxos, r.utxo)
-		}
+		groups[out.UHash] = append(groups[out.UHash], i)
 	}
-
-	if len(utxosToUnblind) > 0 {
-		chRes := make(chan utxoResult)
-		wg.Add(len(utxosToUnblind))
-
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	jobs := make(chan string)
+	var wg sync.WaitGroup
+	var once sync.Once
+	var firstErr error
+	fail := func(err error) { once.Do(func() { firstErr = err; cancel() }) }
+	utxos := make([]explorer.Utxo, len(witnessOuts))
+	for n := 0; n < utxoWorkerLimit && n < len(hashes); n++ {
+		wg.Add(1)
 		go func() {
-			wg.Wait()
-			close(chRes)
-		}()
-
-		for i := range utxosToUnblind {
-			utxo := utxosToUnblind[i]
-			go unblindUtxo(utxo, blindingKeys, chRes, wg)
-		}
-
-		for r := range chRes {
-			if r.err != nil {
-				return nil, fmt.Errorf("error on unblinding utxos: %s", r.err)
+			defer wg.Done()
+			for hash := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				err := e.fillUtxos(ctx, hash, groups[hash], witnessOuts, utxos, blindingKeys)
+				if err != nil {
+					fail(err)
+					return
+				}
 			}
-
-			utxos = append(utxos, r.utxo)
+		}()
+	}
+dispatch:
+	for _, hash := range hashes {
+		select {
+		case <-ctx.Done():
+			break dispatch
+		case jobs <- hash:
 		}
+	}
+	close(jobs)
+	wg.Wait()
+	if firstErr != nil {
+		return nil, fmt.Errorf("error on retrieving utxos: %w", firstErr)
 	}
 
 	return utxos, nil
@@ -170,43 +163,62 @@ func (e *esplora) getUnspentsForAddress(
 	chRes <- utxosResult{utxos: utxos}
 }
 
-func (e *esplora) getUtxoDetails(
-	utxo witnessUtxo,
-	chRes chan utxoResult,
-	wg *sync.WaitGroup,
-) {
-	defer wg.Done()
+const utxoWorkerLimit = 8
 
-	// in case of error the status is defaulted to unconfirmed
-	confirmed, _ := e.IsTransactionConfirmed(utxo.Hash())
-
-	prevoutTxHex, err := e.GetTransactionHex(utxo.Hash())
+// Only selected output fields escape this function; the full transaction is
+// released before the worker takes another job. Status comes from the UTXO list.
+func (e *esplora) fillUtxos(ctx context.Context, hash string, indexes []int,
+	outs []witnessUtxo, result []explorer.Utxo, keys [][]byte) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		fmt.Sprintf("%s/tx/%s/hex", e.apiURL, hash), nil)
 	if err != nil {
-		chRes <- utxoResult{err: err}
-		return
+		return err
 	}
-	trx, _ := transaction.NewTxFromHex(prevoutTxHex)
-	prevout := trx.Outputs[utxo.Index()]
-
-	if utxo.IsConfidential() {
-		utxo.UNonce = prevout.Nonce
-		utxo.URangeProof = prevout.RangeProof
-		utxo.USurjectionProof = prevout.SurjectionProof
+	resp, err := e.client.Do(req)
+	if err != nil {
+		return err
 	}
-	utxo.UScript = prevout.Script
-	utxo.UStatus = status{Confirmed: confirmed}
-
-	chRes <- utxoResult{utxo: utxo}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("transaction %s: %s", hash, body)
+	}
+	trx, err := transaction.NewTxFromHex(string(body))
+	if err != nil {
+		return fmt.Errorf("transaction %s: %w", hash, err)
+	}
+	for _, i := range indexes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		out := outs[i]
+		if uint64(out.UIndex) >= uint64(len(trx.Outputs)) {
+			return fmt.Errorf("transaction %s: output %d out of range", hash, out.UIndex)
+		}
+		prevout := trx.Outputs[out.UIndex]
+		out.UScript = append([]byte(nil), prevout.Script...)
+		if out.IsConfidential() {
+			out.UNonce = append([]byte(nil), prevout.Nonce...)
+			out.URangeProof = append([]byte(nil), prevout.RangeProof...)
+			out.USurjectionProof = append([]byte(nil), prevout.SurjectionProof...)
+		}
+		if len(keys) > 0 && out.IsConfidential() {
+			revealed, err := unblindUtxo(out, keys)
+			if err != nil {
+				return err
+			}
+			result[i] = revealed
+		} else {
+			result[i] = out
+		}
+	}
+	return nil
 }
 
-func unblindUtxo(
-	u explorer.Utxo,
-	blindKeys [][]byte,
-	chRes chan utxoResult,
-	wg *sync.WaitGroup,
-) {
-	defer wg.Done()
-
+func unblindUtxo(u explorer.Utxo, blindKeys [][]byte) (explorer.Utxo, error) {
 	utxo := u.(witnessUtxo)
 	// ignore the following errors because this function is called only if
 	// asset and value commitments are defined. However, if a bad (nil) nonce
@@ -232,10 +244,9 @@ func unblindUtxo(
 			utxo.UValue = unblinded.Value
 			utxo.UValueBlinder = unblinded.ValueBlindingFactor
 			utxo.UAssetBlinder = unblinded.AssetBlindingFactor
-			chRes <- utxoResult{utxo: utxo}
-			return
+			return utxo, nil
 		}
 	}
 
-	chRes <- utxoResult{err: fmt.Errorf("unable to unblind utxo with provided keys")}
+	return nil, fmt.Errorf("unable to unblind utxo with provided keys")
 }
