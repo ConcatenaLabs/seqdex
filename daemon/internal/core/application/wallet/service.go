@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math/big"
+	"math/bits"
 	"runtime/debug"
 	"sync"
 
@@ -235,7 +236,11 @@ func (s *Service) SendToMany(
 	if err != nil {
 		return "", err
 	}
-	txhex, err := txManager.SignPset(ctx, blindedPset, true)
+	inputsToSign := make([]ports.UtxoKey, 0, len(inputs))
+	for _, in := range inputs {
+		inputsToSign = append(inputsToSign, in)
+	}
+	txhex, err := txManager.SignPset(ctx, blindedPset, true, inputsToSign)
 	if err != nil {
 		return "", err
 	}
@@ -290,6 +295,26 @@ func (s *Service) CompleteSwap(
 	}
 	if ptx == nil {
 		return "", nil, 0, fmt.Errorf("swap request carried no transaction")
+	}
+	// SECURITY (#191): the wallet signs coins of its own that it finds in the
+	// transaction, so the request may spend none of them, in any account, and
+	// no coin twice. What it reveals must name its own inputs, each once.
+	requestCoins, err := requestInputs(ptx)
+	if err != nil {
+		return "", nil, -1, err
+	}
+	if err := checkRevealedInputs(
+		swapRequest.GetUnblindedInputs(), len(ptx.Inputs),
+	); err != nil {
+		return "", nil, -1, err
+	}
+	if err := s.refuseOwnCoins(ctx, requestCoins); err != nil {
+		return "", nil, -1, err
+	}
+	// The coins already spoken for: the request's, then each selected one.
+	taken := make(map[outpoint]string, len(requestCoins))
+	for _, op := range requestCoins {
+		taken[op] = "an input of the swap request"
 	}
 	for _, in := range ptx.Inputs {
 		var scriptSigSize, witnessSize int
@@ -347,6 +372,12 @@ func (s *Service) CompleteSwap(
 
 	amountR := swapRequest.GetAmountR()
 	if swapRequest.GetFeeAsset() == swapRequest.GetAssetR() && !feesToAdd {
+		if swapRequest.GetFeeAmount() >= amountR {
+			return "", nil, -1, fmt.Errorf(
+				"swap fee %d leaves nothing of amount_r %d to give",
+				swapRequest.GetFeeAmount(), amountR,
+			)
+		}
 		amountR -= swapRequest.GetFeeAmount()
 	}
 
@@ -354,6 +385,13 @@ func (s *Service) CompleteSwap(
 		ctx, account, swapRequest.GetAssetR(), amountR,
 	)
 	if err != nil {
+		return "", nil, -1, err
+	}
+	// SECURITY (#190): the coins must be what was asked for before anything is
+	// built from them.
+	if err := checkLeg(
+		"give", utxos, swapRequest.GetAssetR(), amountR, change, taken,
+	); err != nil {
 		return "", nil, -1, err
 	}
 	giveChange := change
@@ -386,8 +424,16 @@ func (s *Service) CompleteSwap(
 	}
 	amountP := swapRequest.GetAmountP()
 	if swapRequest.GetFeeAsset() == swapRequest.GetAssetP() && feesToAdd {
-		amountP += swapRequest.GetFeeAmount()
+		sum, carry := bits.Add64(amountP, swapRequest.GetFeeAmount(), 0)
+		if carry != 0 {
+			return "", nil, -1, fmt.Errorf(
+				"amount_p %d plus swap fee %d overflows",
+				amountP, swapRequest.GetFeeAmount(),
+			)
+		}
+		amountP = sum
 	}
+	receiveScript := hex.EncodeToString(info.Script)
 	recvKey := s.ownBlindingKey(ctx, account, info.Script, info.BlindingKey)
 	if blind && len(recvKey) == 0 {
 		return "", nil, -1, fmt.Errorf("account %s spends a confidential coin but derives no blinding key for %s", account, addresses[0])
@@ -395,9 +441,11 @@ func (s *Service) CompleteSwap(
 	outputs := []ports.TxOutput{
 		output{
 			swapRequest.GetAssetP(), amountP,
-			hex.EncodeToString(info.Script), outBlindKey(recvKey),
+			receiveScript, outBlindKey(recvKey),
 		},
 	}
+	// What each maker output is, for the balance check before signing.
+	roles := []string{roleReceive}
 	makerOutKeys = append(makerOutKeys, hex.EncodeToString(recvKey))
 	if change > 0 {
 		addresses, err := accountManager.DeriveChangeAddresses(ctx, account, 1)
@@ -413,6 +461,7 @@ func (s *Service) CompleteSwap(
 			swapRequest.GetAssetR(), change, hex.EncodeToString(info.Script),
 			outBlindKey(changeKey),
 		})
+		roles = append(roles, roleChange)
 		makerOutKeys = append(makerOutKeys, hex.EncodeToString(changeKey))
 	}
 
@@ -519,7 +568,10 @@ func (s *Service) CompleteSwap(
 		// working non-native path.
 
 		// Convert the required native-equivalent fee into feeAssetNet (round UP).
-		dummyFeeInAsset := feeInAsset(dummyFeeAmount, feeRate)
+		dummyFeeInAsset, err := feeInAsset(dummyFeeAmount, feeRate)
+		if err != nil {
+			return "", nil, -1, err
+		}
 		var change uint64
 		// When the fee is paid in the asset the give leg already spends, from the same
 		// account, and that leg's change covers it with room for a non-dust remainder,
@@ -530,7 +582,7 @@ func (s *Service) CompleteSwap(
 		// pinned two coins for the lock window.
 		const changeDustFloor = 1000
 		feeFromGiveChange := feeAssetNet == swapRequest.GetAssetR() && feeFundAccount == account &&
-			giveChange > dummyFeeInAsset+changeDustFloor
+			giveChange > dummyFeeInAsset && giveChange-dummyFeeInAsset > changeDustFloor
 		if feeFromGiveChange {
 			last := outputs[len(outputs)-1].(output)
 			change = giveChange - dummyFeeInAsset
@@ -540,6 +592,12 @@ func (s *Service) CompleteSwap(
 				ctx, feeFundAccount, feeAssetNet, dummyFeeInAsset,
 			)
 			if err != nil {
+				return "", nil, -1, err
+			}
+			// SECURITY (#190): as for the give leg.
+			if err := checkLeg(
+				"fee", feeUtxos, feeAssetNet, dummyFeeInAsset, change, taken,
+			); err != nil {
 				return "", nil, -1, err
 			}
 		}
@@ -581,6 +639,7 @@ func (s *Service) CompleteSwap(
 					feeAssetNet, change, hex.EncodeToString(info.Script),
 					outBlindKey(s.ownBlindingKey(ctx, feeFundAccount, info.Script, info.BlindingKey)),
 				})
+				roles = append(roles, roleChange)
 			}
 
 			allInputs := append(existingInputs, inputs...)
@@ -591,26 +650,57 @@ func (s *Service) CompleteSwap(
 			if err != nil {
 				return "", nil, -1, err
 			}
-			feeNetAmount = feeInAsset(feeAmount, feeRate)
+			feeNetAmount, err = feeInAsset(feeAmount, feeRate)
+			if err != nil {
+				return "", nil, -1, err
+			}
 
 			changeOut := outputs[len(outputs)-1]
 			changeOutScript := changeOut.(output).script
 			changeOutBlindKey := changeOut.(output).blindKey
 			// Refund the over-estimation (in feeAssetNet) back to the change output.
-			diff := dummyFeeInAsset - feeNetAmount
-			amount := changeOut.GetAmount() + diff
-			outputs[len(outputs)-1] = output{
-				changeOut.GetAsset(), amount, changeOutScript, changeOutBlindKey,
+			amount, err := feeRefund(changeOut.GetAmount(), dummyFeeInAsset, feeNetAmount)
+			if err != nil {
+				return "", nil, -1, err
+			}
+			if amount == 0 {
+				// The final fee takes the whole change: the coins pay it
+				// exactly, and no change output is written for nothing. The
+				// fee was estimated with that output, so it pays a little over
+				// the rate asked.
+				outputs = outputs[:len(outputs)-1]
+				roles = roles[:len(roles)-1]
+			} else {
+				outputs[len(outputs)-1] = output{
+					changeOut.GetAsset(), amount, changeOutScript, changeOutBlindKey,
+				}
 			}
 		}
 
 		// Exactly one explicit/unblinded Elements fee output, in feeAssetNet.
 		outputs = append(outputs, output{feeAssetNet, feeNetAmount, "", ""})
+		roles = append(roles, roleFee)
+	}
+
+	// SECURITY (#190): per asset, the maker's coins pay exactly its change, the
+	// fee it pays and what it gives; the taker pays amount_p to the maker.
+	makerCoins := make([]ports.Utxo, 0, len(utxos)+len(feeUtxos))
+	makerCoins = append(append(makerCoins, utxos...), feeUtxos...)
+	if err := checkMakerBalance(
+		makerCoins, outputs, roles, swapRequest.GetAssetR(), amountR,
+		swapRequest.GetAssetP(), amountP, receiveScript,
+	); err != nil {
+		return "", nil, -1, err
 	}
 
 	pset, err := txManager.UpdatePset(
 		ctx, swapRequest.GetTransaction(), inputs, outputs,
 	)
+	if err != nil {
+		return "", nil, -1, err
+	}
+	// The pset is the request plus exactly those coins and outputs.
+	toSign, makerInputs, err := checkUpdatedPset(pset, ptx, makerCoins, outputs)
 	if err != nil {
 		return "", nil, -1, err
 	}
@@ -625,16 +715,33 @@ func (s *Service) CompleteSwap(
 		if err != nil {
 			return "", nil, -1, err
 		}
+		// Blinding may write only commitments, and on the maker's own outputs
+		// they must commit to what the checks above read in the clear.
+		masters := s.masterBlindingKeys(ctx)
+		toSign, err = checkBlindedPset(
+			toSign, blindedPset, len(outputs),
+			func(script, blindingPubkey []byte) []byte {
+				return unblindingKey(masters, script, blindingPubkey)
+			},
+		)
+		if err != nil {
+			return "", nil, -1, err
+		}
 	}
 
-	signedPset, err := txManager.SignPset(ctx, blindedPset, false)
+	// SECURITY (#191): the wallet signs the coins this swap selected and no
+	// other input; what it returns is checked to be just that.
+	signedPset, err := txManager.SignPset(
+		ctx, blindedPset, false, coinKeys(makerCoins),
+	)
 	if err != nil {
 		return "", nil, -1, err
 	}
+	if err := checkSignedPset(toSign, signedPset, makerInputs); err != nil {
+		return "", nil, -1, err
+	}
 
-	utxos = append(utxos, feeUtxos...)
-
-	return signedPset, utxos, unlockTime, nil
+	return signedPset, makerCoins, unlockTime, nil
 }
 
 // isConfidentialBlinder reports whether a utxo blinder (hex) is a real blinding

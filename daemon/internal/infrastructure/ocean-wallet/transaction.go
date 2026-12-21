@@ -121,9 +121,20 @@ func (m *tx) BlindPset(
 
 func (m *tx) SignPset(
 	ctx context.Context, pset string, extractRawTx bool,
+	inputsToSign []ports.UtxoKey,
 ) (string, error) {
+	// Never ask for the wallet's blanket mode (every locked coin it finds in
+	// the pset, in any account): name the coins this transaction may spend.
+	if len(inputsToSign) == 0 {
+		return "", fmt.Errorf("refusing to sign a pset without naming its inputs to sign")
+	}
+	ins := make([]*pb.Input, 0, len(inputsToSign))
+	for _, in := range inputsToSign {
+		ins = append(ins, &pb.Input{Txid: in.GetTxid(), Index: in.GetIndex()})
+	}
 	res, err := m.client.SignPset(ctx, &pb.SignPsetRequest{
-		Pset: pset,
+		Pset:         pset,
+		InputsToSign: ins,
 	})
 	if err != nil {
 		return "", err

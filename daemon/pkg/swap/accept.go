@@ -1,11 +1,13 @@
 package swap
 
 import (
+	"bytes"
 	"fmt"
 
 	seqdexv1 "github.com/aejkcs50/seqdex/daemon/api-spec/protobuf/gen/seqdex/v1"
 	tdexv1 "github.com/aejkcs50/seqdex/daemon/api-spec/protobuf/gen/tdex/v1"
 	"github.com/thanhpk/randstr"
+	"github.com/vulpemventures/go-elements/psetv2"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
@@ -26,9 +28,75 @@ func (o AcceptOpts) validate() error {
 		)
 	}
 	if isPsetV2(o.Transaction) {
-		return validateSwapAcceptTx(o.Transaction, o.UnblindedInputs)
+		if err := validateSwapAcceptTx(o.Transaction, o.UnblindedInputs); err != nil {
+			return err
+		}
+		return validateAcceptAgainstRequest(o.Message, o.Transaction)
 	}
 	return fmt.Errorf("invalid swap transaction format")
+}
+
+// validateAcceptAgainstRequest is a second line behind the maker's own checks
+// (wallet.Service.CompleteSwap) on the transaction it is about to hand back:
+// the accepted transaction spends no outpoint twice, keeps the request's
+// inputs first and in order, adds at least one input of the maker, and adds no
+// signature to any input of the request. The maker signs its own coins only;
+// a signature it added to a request input would be on a coin of its own that
+// the taker named (#191).
+func validateAcceptAgainstRequest(requestMsg []byte, acceptTx string) error {
+	var req seqdexv1.SwapRequest
+	if err := proto.Unmarshal(requestMsg, &req); err != nil {
+		return fmt.Errorf("unmarshal swap request %w", err)
+	}
+	request, err := psetv2.NewPsetFromBase64(req.GetTransaction())
+	if err != nil {
+		return fmt.Errorf("swap request transaction is not a PSETv2: %w", err)
+	}
+	accepted, err := psetv2.NewPsetFromBase64(acceptTx)
+	if err != nil {
+		return fmt.Errorf("parse accepted transaction: %w", err)
+	}
+	if len(accepted.Inputs) <= len(request.Inputs) {
+		return fmt.Errorf("the accepted transaction adds no input of the maker")
+	}
+	seen := make(map[string]int, len(accepted.Inputs))
+	for i, in := range accepted.Inputs {
+		key := outpointKey(in.PreviousTxid, in.PreviousTxIndex)
+		if j, ok := seen[key]; ok {
+			return fmt.Errorf(
+				"the accepted transaction spends one outpoint twice (inputs %d and %d)", j, i,
+			)
+		}
+		seen[key] = i
+	}
+	for i, in := range request.Inputs {
+		got := accepted.Inputs[i]
+		if outpointKey(got.PreviousTxid, got.PreviousTxIndex) !=
+			outpointKey(in.PreviousTxid, in.PreviousTxIndex) {
+			return fmt.Errorf("input %d of the accepted transaction is not the request's", i)
+		}
+		if !sameInputSignatures(in, got) {
+			return fmt.Errorf(
+				"the accepted transaction adds a signature to request input %d", i,
+			)
+		}
+	}
+	return nil
+}
+
+func sameInputSignatures(a, b psetv2.Input) bool {
+	if a.SigHashType != b.SigHashType || len(a.PartialSigs) != len(b.PartialSigs) ||
+		!bytes.Equal(a.FinalScriptSig, b.FinalScriptSig) ||
+		!bytes.Equal(a.FinalScriptWitness, b.FinalScriptWitness) {
+		return false
+	}
+	for i := range a.PartialSigs {
+		if !bytes.Equal(a.PartialSigs[i].PubKey, b.PartialSigs[i].PubKey) ||
+			!bytes.Equal(a.PartialSigs[i].Signature, b.PartialSigs[i].Signature) {
+			return false
+		}
+	}
+	return true
 }
 
 func (o AcceptOpts) unblindedIns() []*seqdexv1.UnblindedInput {

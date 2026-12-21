@@ -53,6 +53,7 @@ require (
 	github.com/timshannon/badgerhold/v4 v4.0.2
 	github.com/urfave/cli/v2 v2.3.0
 	github.com/vulpemventures/go-elements v0.4.5
+	github.com/vulpemventures/go-secp256k1-zkp v1.1.5
 	go.etcd.io/bbolt v1.3.7 // indirect
 	go.uber.org/ratelimit v0.2.0
 	golang.org/x/net v0.17.0

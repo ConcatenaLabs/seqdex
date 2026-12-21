@@ -2,10 +2,13 @@ package grpc_handler
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
+	"strings"
 
 	pb "github.com/aejkcs50/seqdex/wallet/api-spec/protobuf/gen/go/ocean/v1"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/application"
+	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -219,13 +222,42 @@ func (t *transaction) SignPset(
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	inputsToSign, err := parseInputsToSign(req.GetInputsToSign())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 
-	signedPtx, err := t.appSvc.SignPset(ctx, ptx, req.GetSighashType())
+	// A caller that names its inputs gets exactly those signed; one that does
+	// not keeps the original behavior (every locked coin of the wallet).
+	var signedPtx string
+	if len(inputsToSign) > 0 {
+		signedPtx, err = t.appSvc.SignPsetInputs(
+			ctx, ptx, req.GetSighashType(), inputsToSign,
+		)
+	} else {
+		signedPtx, err = t.appSvc.SignPset(ctx, ptx, req.GetSighashType())
+	}
 	if err != nil {
 		return nil, err
 	}
 
 	return &pb.SignPsetResponse{Pset: signedPtx}, nil
+}
+
+// parseInputsToSign reads the outpoints of SignPsetRequest.inputs_to_sign.
+func parseInputsToSign(ins []*pb.Input) ([]domain.UtxoKey, error) {
+	keys := make([]domain.UtxoKey, 0, len(ins))
+	for i, in := range ins {
+		txid := strings.ToLower(in.GetTxid())
+		if err := validateTxid(txid); err != nil {
+			return nil, fmt.Errorf("input to sign %d: %s", i, err)
+		}
+		if _, err := hex.DecodeString(txid); err != nil {
+			return nil, fmt.Errorf("input to sign %d: invalid txid", i)
+		}
+		keys = append(keys, domain.UtxoKey{TxID: txid, VOut: in.GetIndex()})
+	}
+	return keys, nil
 }
 
 func (t *transaction) Mint(

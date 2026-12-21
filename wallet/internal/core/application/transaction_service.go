@@ -345,9 +345,35 @@ func (ts *TransactionService) BlindPset(
 	}
 
 	pset, _ := psetv2.NewPsetFromBase64(ptx)
-	for i, in := range extraUnblindedInputs {
-		psetIn := pset.Inputs[i]
+	revealed := make(map[uint32]bool, len(extraUnblindedInputs))
+	for _, in := range extraUnblindedInputs {
+		// The caller reveals inputs that are not the wallet's (a swap
+		// counterparty's), each by its own index in the pset. One that names a
+		// coin of the wallet, or is named twice, would replace what the wallet
+		// knows of its own coin with what the counterparty says of it.
+		if int(in.Index) >= len(pset.Inputs) {
+			return "", fmt.Errorf(
+				"extra unblinded input index %d out of range", in.Index,
+			)
+		}
+		if revealed[in.Index] {
+			return "", fmt.Errorf(
+				"extra unblinded input %d is revealed twice", in.Index,
+			)
+		}
+		revealed[in.Index] = true
+		if _, owned := walletInputs[in.Index]; owned {
+			return "", fmt.Errorf(
+				"extra unblinded input %d spends a coin of this wallet", in.Index,
+			)
+		}
+		psetIn := pset.Inputs[in.Index]
 		prevout := psetIn.GetUtxo()
+		if prevout == nil {
+			return "", fmt.Errorf(
+				"extra unblinded input %d has no prevout", in.Index,
+			)
+		}
 		// Blinders are serialized as transaction ids.
 		assetBlinder, _ := elementsutil.TxIDToBytes(in.AssetBlinder)
 		valueBlinder, _ := elementsutil.TxIDToBytes(in.AmountBlinder)
@@ -392,16 +418,126 @@ func (ts *TransactionService) SignPset(
 	if err != nil {
 		return "", err
 	}
-	derivationPaths := make(map[string]string)
-	for _, in := range walletInputs {
-		script := hex.EncodeToString(in.Script)
-		derivationPaths[script] = in.DerivationPath
+	// Sign the inputs found by their outpoint, at their index. Matching the
+	// prevout script the pset declares would also sign any other input whose
+	// author points it at a script of the wallet.
+	inputsToSign := make(map[uint32]string, len(walletInputs))
+	for index, in := range walletInputs {
+		inputsToSign[index] = in.DerivationPath
 	}
 
 	return w.SignPset(singlesig.SignPsetArgs{
-		PsetBase64:        ptx,
-		DerivationPathMap: derivationPaths,
-		SigHashType:       txscript.SigHashType(sighashType),
+		PsetBase64:   ptx,
+		InputsToSign: inputsToSign,
+		SigHashType:  txscript.SigHashType(sighashType),
+	})
+}
+
+// SignPsetInputs signs exactly the inputs of the pset that spend the given
+// coins, and nothing else. It refuses the whole request, signing nothing, when
+// one of those coins is not an input of the pset, is named twice, is not a
+// locked coin of the wallet, or is declared at another script than the
+// wallet's; and when the pset spends any other coin of the wallet, in any
+// account, locked or not: a counterparty who adds a coin of ours to a swap is
+// asking us to give it away.
+func (ts *TransactionService) SignPsetInputs(
+	ctx context.Context, ptx string, sighashType uint32,
+	inputsToSign []domain.UtxoKey,
+) (string, error) {
+	w, err := ts.getWallet(ctx)
+	if err != nil {
+		return "", err
+	}
+	if len(inputsToSign) == 0 {
+		return "", fmt.Errorf("no inputs to sign")
+	}
+
+	pset, err := psetv2.NewPsetFromBase64(ptx)
+	if err != nil {
+		return "", fmt.Errorf("invalid partial transaction: %s", err)
+	}
+	keys, err := utxoKeysFromPartialTx(ptx)
+	if err != nil {
+		return "", fmt.Errorf("invalid partial transaction: %s", err)
+	}
+	indexByKey := make(map[domain.UtxoKey]uint32, len(keys))
+	for i, key := range keys {
+		if _, ok := indexByKey[key]; ok {
+			return "", fmt.Errorf("pset spends %s twice", key)
+		}
+		indexByKey[key] = uint32(i)
+	}
+
+	authorized := make(map[domain.UtxoKey]bool, len(inputsToSign))
+	for _, key := range inputsToSign {
+		key = domain.UtxoKey{TxID: strings.ToLower(key.TxID), VOut: key.VOut}
+		if authorized[key] {
+			return "", fmt.Errorf("input to sign %s is named twice", key)
+		}
+		if _, ok := indexByKey[key]; !ok {
+			return "", fmt.Errorf("input to sign %s is not an input of the pset", key)
+		}
+		authorized[key] = true
+	}
+
+	utxos, err := ts.repoManager.UtxoRepository().GetUtxosByKey(ctx, keys)
+	if err != nil {
+		return "", err
+	}
+	owned := make(map[domain.UtxoKey]*domain.Utxo, len(utxos))
+	for _, u := range utxos {
+		if !authorized[u.Key()] {
+			return "", fmt.Errorf(
+				"pset input %d spends %s, a coin of this wallet (account %s) "+
+					"the caller did not name to sign",
+				indexByKey[u.Key()], u.Key(), u.AccountName,
+			)
+		}
+		owned[u.Key()] = u
+	}
+
+	wal, err := ts.repoManager.WalletRepository().GetWallet(ctx)
+	if err != nil {
+		return "", err
+	}
+	toSign := make(map[uint32]string, len(authorized))
+	for key := range authorized {
+		u, ok := owned[key]
+		if !ok {
+			return "", fmt.Errorf("input to sign %s is not a coin of this wallet", key)
+		}
+		if !u.IsLocked() {
+			return "", ErrForbiddenUnlockedInputs
+		}
+		if u.IsSpent() {
+			return "", fmt.Errorf("input to sign %s is already spent", key)
+		}
+		index := indexByKey[key]
+		prevout := pset.Inputs[index].GetUtxo()
+		if prevout == nil {
+			return "", fmt.Errorf("pset input %d (%s) has no prevout", index, key)
+		}
+		if !bytes.Equal(prevout.Script, u.Script) {
+			return "", fmt.Errorf(
+				"pset input %d (%s) declares script %x, the coin's is %x",
+				index, key, prevout.Script, u.Script,
+			)
+		}
+		account, err := wal.GetAccount(u.AccountName)
+		if err != nil {
+			return "", err
+		}
+		derivationPath := account.DerivationPathByScript[hex.EncodeToString(u.Script)]
+		if derivationPath == "" {
+			return "", fmt.Errorf("no derivation path for the script of %s", key)
+		}
+		toSign[index] = derivationPath
+	}
+
+	return w.SignPset(singlesig.SignPsetArgs{
+		PsetBase64:   ptx,
+		InputsToSign: toSign,
+		SigHashType:  txscript.SigHashType(sighashType),
 	})
 }
 
@@ -1100,6 +1236,15 @@ func (ts *TransactionService) findLockedInputs(
 		if err != nil {
 			return nil, fmt.Errorf("invalid partial transaction: %s", err)
 		}
+	}
+	// An outpoint spent twice makes the transaction invalid, and the index
+	// lookup below would find only its first input.
+	seen := make(map[domain.UtxoKey]bool, len(keys))
+	for _, key := range keys {
+		if seen[key] {
+			return nil, fmt.Errorf("transaction spends %s twice", key)
+		}
+		seen[key] = true
 	}
 
 	utxos, err := ts.repoManager.UtxoRepository().GetUtxosByKey(ctx, keys)
