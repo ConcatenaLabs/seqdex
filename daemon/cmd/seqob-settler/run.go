@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"io"
@@ -44,6 +46,9 @@ func runSettler(args []string) {
 	gapValue := fs.Uint64("gap-value", 10000, "atoms for each full-fill bitcoin gap output (settler-owned, returned to the settler)")
 	feeAtoms := fs.Uint64("fee", 5000, "explicit network fee per joint tx, in atoms of the fee asset (raise if the node rejects for low fee)")
 	feeAsset := fs.String("fee-asset", env("SEQOB_SETTLER_FEE_ASSET", ""), "asset the settler pays fees and gap outputs in (display hex; default: the chain's pegged bitcoin asset). Any asset the node accepts for fees; the native asset is not privileged")
+	feeBudget := fs.Uint64("fee-budget", 100000, "most atoms of the fee asset spent on network fees in any -fee-budget-window; crosses past it wait for the window (0: no cap)")
+	feeBudgetWindow := fs.Duration("fee-budget-window", time.Hour, "the window -fee-budget is counted over")
+	minCross := fs.Uint64("min-cross", 0, "least atoms of the fee asset a cross must move to be settled, when one of its two assets is the fee asset (0: the fee, so that no such cross costs more to settle than it moves)")
 	pollInterval := fs.Duration("poll-interval", 3*time.Second, "orderbook poll interval")
 	markets := fs.String("markets", env("SEQOB_SETTLER_MARKETS", ""), "comma-separated base/quote pairs to scope, e.g. gold/usdx,silvr/usdx (default: all relay markets)")
 	_ = fs.Parse(args)
@@ -80,19 +85,41 @@ func runSettler(args []string) {
 	if err != nil {
 		die("run: fee funder: %v", err)
 	}
+	// The settler pays every cross's fee and keeps nothing, so what it spends is
+	// bounded here, not by what crosses.
+	if *feeBudget != 0 && *feeBudget < settler.MaxFee(*feeAtoms) {
+		die("run: -fee-budget %d is under what one joint fill may pay at -fee %d (%d, with a dust change folded in): nothing would settle",
+			*feeBudget, *feeAtoms, settler.MaxFee(*feeAtoms))
+	}
+	if *feeBudget != 0 && *feeBudgetWindow <= 0 {
+		die("run: -fee-budget-window must be positive")
+	}
+	if *minCross == 0 {
+		*minCross = *feeAtoms
+	}
+	budget := &settler.FeeBudget{Limit: *feeBudget, Window: *feeBudgetWindow}
 
 	loop := &settlerLoop{
-		relay:   strings.TrimRight(*relay, "/"),
-		view:    view,
-		asm:     &settler.NodeAssembler{Bitcoin: peggedInternal, GapValue: *gapValue, Funder: funder},
-		bc:      settler.ChainBroadcaster{Chain: chain},
-		http:    &http.Client{Timeout: 15 * time.Second},
-		markets: parseMarkets(*markets),
-		settled: map[string]time.Time{},
+		relay:    strings.TrimRight(*relay, "/"),
+		view:     view,
+		asm:      &settler.NodeAssembler{Bitcoin: peggedInternal, GapValue: *gapValue, Funder: funder},
+		bc:       settler.BudgetBroadcaster{Next: settler.ChainBroadcaster{Chain: chain}, Budget: budget},
+		http:     &http.Client{Timeout: 15 * time.Second},
+		markets:  parseMarkets(*markets),
+		settled:  map[string]time.Time{},
+		budget:   budget,
+		fee:      settler.MaxFee(*feeAtoms),
+		feeAsset: hex.EncodeToString(peggedInternal[:]),
+		minCross: *minCross,
 	}
 
 	fmt.Printf("seqob-settler run: relay=%s node=%s wallet=%s gap=%d fee=%d poll=%s\n",
 		loop.relay, *nodeRPC, *feeWallet, *gapValue, *feeAtoms, *pollInterval)
+	if *feeBudget != 0 {
+		fmt.Printf("  fees capped at %d atoms per %s; crosses of the fee asset under %d atoms are left\n", *feeBudget, *feeBudgetWindow, *minCross)
+	} else {
+		fmt.Printf("  fees not capped (-fee-budget 0); crosses of the fee asset under %d atoms are left\n", *minCross)
+	}
 	if len(loop.markets) > 0 {
 		fmt.Printf("  scoped to %d market(s)\n", len(loop.markets))
 	} else {
@@ -119,6 +146,16 @@ type settlerLoop struct {
 	http    *http.Client
 	markets []pair
 	settled map[string]time.Time
+
+	// What bounds the settler's spend (it pays each cross's fee and keeps
+	// nothing): budget caps the fees of a window, and is what bc counts each
+	// broadcast against; fee is the most one joint fill pays; a cross that
+	// moves under minCross atoms of feeAsset (internal hex) is left.
+	budget   *settler.FeeBudget
+	fee      uint64
+	feeAsset string
+	minCross uint64
+	capped   bool // the budget was spent at the last look: said once, not every pass
 }
 
 // settledTTL is how long a pair stays skipped after a joint fill was broadcast:
@@ -174,12 +211,35 @@ func (l *settlerLoop) tick() (int, error) {
 			if at, ok := l.settled[c.key]; ok && time.Since(at) < settledTTL {
 				continue
 			}
+			if !l.affordable() {
+				return settledCount, nil
+			}
 			if l.handle(c) {
 				settledCount++
 			}
 		}
 	}
 	return settledCount, nil
+}
+
+// affordable reports whether the fee budget has room for the most one more
+// joint fill pays. When it has not, nothing is resolved, assembled or signed
+// until the window has room again.
+func (l *settlerLoop) affordable() bool {
+	left := l.budget.Left()
+	if left >= l.fee {
+		if l.capped {
+			fmt.Printf("settler: the fee budget has room again (%d atoms); settling\n", left)
+		}
+		l.capped = false
+		return true
+	}
+	if !l.capped {
+		fmt.Printf("settler: the fee budget of %d atoms per %s is spent (%d left, a joint fill pays up to %d); crosses wait for the window\n",
+			l.budget.Limit, l.budget.Window, left, l.fee)
+	}
+	l.capped = true
+	return false
 }
 
 // crossesForPair polls a market's public orderbook and returns every pair of
@@ -214,6 +274,11 @@ func (l *settlerLoop) crossesForPair(p pair) ([]candidate, error) {
 				continue
 			}
 			ca, cb := a.GetCovenant(), b.GetCovenant()
+			// One maker on both sides is credited both sides back: the cross
+			// moves nothing and would only spend the settler's fee.
+			if sameMaker(ca, cb) {
+				continue
+			}
 			key := outpointPairKey(ca, cb)
 			if seen[key] {
 				continue
@@ -246,6 +311,10 @@ func (l *settlerLoop) handle(c candidate) bool {
 		fmt.Printf("settler: %s: %v\n", c.key, err)
 		return false
 	}
+	if moved, small := belowMinCross(c.match, fillA, fillB, l.feeAsset, l.minCross); small {
+		fmt.Printf("settler: %s left: it moves %d atoms of the fee asset, under -min-cross %d\n", c.key, moved, l.minCross)
+		return false
+	}
 	txid, err := settler.Handle(c.match, lockedA, fillA, lockedB, fillB, l.asm, l.bc)
 	if err != nil {
 		fmt.Printf("settler: %s not settled: %v\n", c.key, err)
@@ -255,6 +324,29 @@ func (l *settlerLoop) handle(c candidate) bool {
 	fmt.Printf("settler: SETTLED joint cross %s -> tx %s (A %d/%d, B %d/%d)\n",
 		c.key, txid, fillA, lockedA, fillB, lockedB)
 	return true
+}
+
+// sameMaker reports two covenant orders of one maker: the same refund key, or
+// the same payout program.
+func sameMaker(a, b *seqobv1.CovenantTerms) bool {
+	return bytes.Equal(a.GetMakerX(), b.GetMakerX()) || bytes.Equal(a.GetMakerProg(), b.GetMakerProg())
+}
+
+// belowMinCross reports a cross that moves fewer than floor atoms of the fee
+// asset, and how many it moves. fillA is of the resting covenant's asset A and
+// fillB of the incoming one's. The settler's fee is in that asset, so there
+// the cross can be weighed against what it costs to settle; a cross of two
+// other assets cannot, and only the fee budget bounds those.
+func belowMinCross(m matcher.Match, fillA, fillB uint64, feeAsset string, floor uint64) (moved uint64, small bool) {
+	switch {
+	case strings.EqualFold(m.RestingCovenant.GetAssetA(), feeAsset):
+		moved = fillA
+	case strings.EqualFold(m.IncomingCovenant.GetAssetA(), feeAsset):
+		moved = fillB
+	default:
+		return 0, false
+	}
+	return moved, moved < floor
 }
 
 // computeFills picks the cross fills for two crossing covenants from their locked

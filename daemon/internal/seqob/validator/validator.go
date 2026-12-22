@@ -378,10 +378,10 @@ func checkSimplicityCovenant(o *seqobv1.Offer) error {
 // checkRoundOrder is checkSimplicityCovenant for an order under the template
 // seqdex/round-order: the terms well formed and of the template this relay
 // pins (offer.RoundOrderOf), tied to the assets the offer advertises, and the
-// offer's price its limit. It fills only in a round its clearer signs, at the
-// round's price, never below that limit; the chain probe then checks the
-// outpoint pays the program the terms make and holds between min_lot and
-// offer_amount.
+// offer's price its limit, and a min_lot worth an atom of what it is paid in.
+// It fills only in a round its clearer signs, at the round's price, never
+// below that limit; the chain probe then checks the outpoint pays the program
+// the terms make and holds between min_lot and offer_amount.
 func checkRoundOrder(o *seqobv1.Offer) error {
 	rt := o.GetRoundOrder()
 	if b, err := hex.DecodeString(rt.GetCovenantTxid()); err != nil || len(b) != 32 {
@@ -396,6 +396,14 @@ func checkRoundOrder(o *seqobv1.Offer) error {
 	}
 	if ro.MinLot > o.GetOfferAmount() {
 		return fmt.Errorf("round order min_lot %d exceeds the locked amount %d", ro.MinLot, o.GetOfferAmount())
+	}
+	// A round credits a fill the ceiling of what it sells: a whole atom of asset
+	// B, however little that fill is worth. A min_lot worth less than that atom
+	// at the order's own limit lets the order rest as a coin no round can fill
+	// for what it is credited, so the relay lists none.
+	if new(big.Int).Mul(new(big.Int).SetUint64(ro.MinLot), new(big.Int).SetUint64(ro.LimitNum)).Cmp(new(big.Int).SetUint64(ro.LimitDen)) < 0 {
+		return fmt.Errorf("round order min_lot %d is worth less than one atom of asset_b at its limit %d/%d: a round would credit a fill that small more than it sells",
+			ro.MinLot, ro.LimitNum, ro.LimitDen)
 	}
 	if !ratioEqual(ro.LimitNum, ro.LimitDen, o.GetWantAmount(), o.GetOfferAmount()) {
 		return fmt.Errorf("round order limit %d/%d does not equal the offer's want/offer %d/%d", ro.LimitNum, ro.LimitDen, o.GetWantAmount(), o.GetOfferAmount())

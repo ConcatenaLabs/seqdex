@@ -29,7 +29,10 @@ import (
 //	         "base_coin": COIN, "quote_coin": COIN}], "funding": [COIN],
 //	         "change_script", "fee_asset", "fee", "clearer_priv"}
 //	    Chooses the price (unless given) and the fills (Allocate), lays the round
-//	    out (BuildRound) and signs it as the clearer. Prints {hex, txid, price,
+//	    out (BuildRound) and signs it as the clearer. A round whose orders and
+//	    pools are paid more than they bring, by more than rounding, is refused
+//	    and nothing is signed: short_base and short_quote are what the funding
+//	    coins add, a few atoms of the cheaper asset. Prints {hex, txid, price,
 //	    digest, fills, moves, short_base, short_quote, coins}: the round
 //	    orders' and pools' inputs carry their witnesses, the funding inputs are
 //	    left for their wallet to sign.

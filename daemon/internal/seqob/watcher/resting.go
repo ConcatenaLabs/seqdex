@@ -305,11 +305,13 @@ func MatchesState(o *seqobv1.Offer, st RestingState) error {
 	return nil
 }
 
-// Probes is the relay's liveness probe: the chain for covenant orders, the
-// operator for orders resting in its tree; every other offer passes.
+// Probes is the relay's liveness probe: the chain (and, with Book set, the
+// book: see SubmitProbe) for covenant orders, the operator for orders resting
+// in its tree; every other offer passes.
 type Probes struct {
 	Chain   ChainView
 	Resting *RestingProbe
+	Book    Listings
 }
 
 // CheckOffer implements validator.LivenessProbe.
@@ -323,7 +325,7 @@ func (p Probes) CheckOffer(ctx context.Context, o *seqobv1.Offer) (uint64, error
 		}
 		return p.Resting.CheckOffer(ctx, o)
 	}
-	return ProbeCovenant(p.Chain, o)
+	return ProbeListing(p.Chain, p.Book, o)
 }
 
 // RestingBook is the part of the order book the follower moves.
