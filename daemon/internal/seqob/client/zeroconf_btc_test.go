@@ -2,21 +2,10 @@ package client
 
 import "testing"
 
-// A RAIL-CROSSING TAKE MUST NOT COST A BITCOIN BLOCK.
-//
-// Rail-blind matching means the best-priced offer wins whatever rail it rests on, and
-// the bridge absorbs the difference. It must not hand the block time back to the taker:
-// paying over Lightning against a best-priced ON-CHAIN maker should still be instant.
-//
-// The only thing making it slow was MinBTCConf, which every driver coerced:
-//
-//	if p.MinBTCConf <= 0 { p.MinBTCConf = 1 }
-//
-// so "accept from the mempool" was inexpressible and every crossing take waited ~10
-// minutes for a confirmation — while the taker's own Lightning payment was already held.
-//
-// btcLegConfirmedHeight is the gate; at minConf 0 it must return immediately for an
-// unconfirmed tx rather than erroring.
+// btcLegConfirmedHeight is the confirmation gate. minConf 0 accepts a mempool
+// leg and reports a height of tip+1. Cross-chain drivers refuse that count
+// unless the caller set AllowZeroConf; this helper still honors the count it
+// is given, including zero.
 type confOps struct {
 	confs int
 	tip   int64

@@ -69,6 +69,7 @@ type fakeChainState struct {
 	btcLegHeight   int64 // height at which the BTC HTLC confirmed (0 => btcTip)
 	btcLegGone     bool  // the BTC HTLC was double-spent / reorged out: VerifyBTCLeg now fails
 	seqBlockOrphan bool  // the block holding the asset leg is no longer on the active chain
+	seenMinConf    []int // every minConf passed to VerifyBTCLeg
 }
 
 // confirmBtcLegLocked models a BTC HTLC confirming AND the parent chain moving on
@@ -151,6 +152,7 @@ func (f *fakeOps) VerifyBTCLeg(hashH, makerClaimPub, takerRefundPub, providedScr
 		return nil, errors.New("btc redeemScript mismatch")
 	}
 	f.st.mu.Lock()
+	f.st.seenMinConf = append(f.st.seenMinConf, minConf)
 	confs := f.st.btcConfs[txid]
 	legHeight := f.st.btcLegHeightLocked()
 	gone := f.st.btcLegGone
@@ -387,17 +389,19 @@ func forwardFixture(t *testing.T) (st *fakeChainState, net *fakeXcNet, tp TakerF
 		ExpectAsset:     testAsset,
 		ExpectSeqAmount: 5_000_000,
 		ExpectBtcAmount: 25_000,
+		MinBTCConf:      1,
 		Timing:          XcTiming{Poll: 5 * time.Millisecond, TermsWait: 2 * time.Second, BtcConfWait: 2 * time.Second, SeqLockWait: 2 * time.Second, AnchorWait: 2 * time.Second, TermsReqWait: 2 * time.Second, BtcFundWait: 2 * time.Second},
 	}
 	mp = MakerForwardParams{
-		NewOps:    func(h []byte) (XcOps, error) { return &fakeOps{st: st, hashH: h}, nil },
-		Crypter:   mc,
-		BtcTip:    func() (int64, error) { st.mu.Lock(); defer st.mu.Unlock(); return st.btcTip, nil },
-		SeqTip:    func() (int64, error) { st.mu.Lock(); defer st.mu.Unlock(); return st.seqTip, nil },
-		AssetHex:  testAsset,
-		SeqAmount: 5_000_000,
-		BtcAmount: 25_000,
-		Timing:    tp.Timing,
+		NewOps:     func(h []byte) (XcOps, error) { return &fakeOps{st: st, hashH: h}, nil },
+		Crypter:    mc,
+		BtcTip:     func() (int64, error) { st.mu.Lock(); defer st.mu.Unlock(); return st.btcTip, nil },
+		SeqTip:     func() (int64, error) { st.mu.Lock(); defer st.mu.Unlock(); return st.seqTip, nil },
+		AssetHex:   testAsset,
+		SeqAmount:  5_000_000,
+		BtcAmount:  25_000,
+		MinBTCConf: 1,
+		Timing:     tp.Timing,
 	}
 	return st, net, tp, mp
 }
@@ -681,17 +685,19 @@ func reverseFixture(t *testing.T) (st *fakeChainState, net *fakeXcNet, tp TakerR
 		ExpectAsset:     testAsset,
 		ExpectSeqAmount: 5_000_000,
 		ExpectBtcAmount: 25_000,
+		MinBTCConf:      1,
 		Timing:          XcTiming{Poll: 5 * time.Millisecond, TermsWait: 2 * time.Second, BtcConfWait: 2 * time.Second, SeqLockWait: 2 * time.Second, AnchorWait: 2 * time.Second, TermsReqWait: 2 * time.Second, BtcFundWait: 2 * time.Second},
 	}
 	mp = MakerReverseParams{
-		NewOps:    makerReverseOps(st),
-		Crypter:   mc,
-		BtcTip:    func() (int64, error) { st.mu.Lock(); defer st.mu.Unlock(); return st.btcTip, nil },
-		SeqTip:    func() (int64, error) { st.mu.Lock(); defer st.mu.Unlock(); return st.seqTip, nil },
-		AssetHex:  testAsset,
-		SeqAmount: 5_000_000,
-		BtcAmount: 25_000,
-		Timing:    tp.Timing,
+		NewOps:     makerReverseOps(st),
+		Crypter:    mc,
+		BtcTip:     func() (int64, error) { st.mu.Lock(); defer st.mu.Unlock(); return st.btcTip, nil },
+		SeqTip:     func() (int64, error) { st.mu.Lock(); defer st.mu.Unlock(); return st.seqTip, nil },
+		AssetHex:   testAsset,
+		SeqAmount:  5_000_000,
+		BtcAmount:  25_000,
+		MinBTCConf: 1,
+		Timing:     tp.Timing,
 	}
 	tp.NewOps = func(hashH []byte) (XcOps, error) {
 		return &fakeOps{st: st, hashH: hashH}, nil

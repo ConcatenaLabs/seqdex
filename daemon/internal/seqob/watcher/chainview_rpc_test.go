@@ -2,8 +2,12 @@ package watcher
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -73,4 +77,75 @@ func TestFinalityLookback(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPeggedAssetDisplay(t *testing.T) {
+	const id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	hostPort := func(t *testing.T, h http.Handler) (string, int) {
+		t.Helper()
+		srv := httptest.NewServer(h)
+		t.Cleanup(srv.Close)
+		u, err := url.Parse(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		host, portStr, err := net.SplitHostPort(u.Host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return host, port
+	}
+
+	t.Run("lowercase 32-byte id", func(t *testing.T) {
+		host, port := hostPort(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			user, pass, ok := r.BasicAuth()
+			if !ok || user != "u" || pass != "p" {
+				http.Error(w, "auth", http.StatusUnauthorized)
+				return
+			}
+			var req struct{ Method string }
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+				return
+			}
+			if req.Method != "getsidechaininfo" {
+				t.Errorf("method %s", req.Method)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"result": map[string]string{"pegged_asset": "  " + strings.ToUpper(id) + "  "},
+				"error":  nil,
+			})
+		}))
+		got, err := PeggedAssetDisplay(host, port, "u", "p")
+		if err != nil || got != id {
+			t.Fatalf("got %q err %v", got, err)
+		}
+	})
+
+	t.Run("not an asset id", func(t *testing.T) {
+		host, port := hostPort(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"result": map[string]string{"pegged_asset": "BTC"},
+			})
+		}))
+		if _, err := PeggedAssetDisplay(host, port, "", ""); err == nil || !strings.Contains(err.Error(), "not 32-byte hex") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+
+	t.Run("rpc error", func(t *testing.T) {
+		host, port := hostPort(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"result": nil,
+				"error":  map[string]interface{}{"code": -1, "message": "down"},
+			})
+		}))
+		if _, err := PeggedAssetDisplay(host, port, "", ""); err == nil || !strings.Contains(err.Error(), "down") {
+			t.Fatalf("err = %v", err)
+		}
+	})
 }
