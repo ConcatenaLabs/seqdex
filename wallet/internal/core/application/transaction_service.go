@@ -961,9 +961,63 @@ func (ts *TransactionService) Transfer(
 	return txHex, nil
 }
 
+// schnorrSighashAllowed is the sighash types SignPsetWithSchnorrKey will
+// produce. DEFAULT and ALL commit to every input and output. NONE, SINGLE
+// and ANYONECANPAY do not, and no caller in this repo needs them.
+func schnorrSighashAllowed(sighashType uint32) bool {
+	switch txscript.SigHashType(sighashType) {
+	case txscript.SigHashDefault, txscript.SigHashAll:
+		return true
+	default:
+		return false
+	}
+}
+
+func accountXpubFingerprints(w *domain.Wallet) (map[uint32]struct{}, error) {
+	fps := make(map[uint32]struct{}, len(w.Accounts))
+	for name, account := range w.Accounts {
+		if account == nil || account.Xpub == "" {
+			continue
+		}
+		node, err := bip32.B58Deserialize(account.Xpub)
+		if err != nil {
+			return nil, fmt.Errorf("account %s: %s", name, err)
+		}
+		if len(node.FingerPrint) != 4 {
+			return nil, fmt.Errorf("account %s extended key has no fingerprint", name)
+		}
+		fps[binary.LittleEndian.Uint32(node.FingerPrint)] = struct{}{}
+	}
+	return fps, nil
+}
+
+func tapDerivationClaimsAccount(in *psetv2.Input, fps map[uint32]struct{}) bool {
+	for _, derivation := range in.TapBip32Derivation {
+		if _, ok := fps[derivation.MasterKeyFingerprint]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// SignPsetWithSchnorrKey signs the taproot inputs of tx that spend locked
+// coins of this wallet. The key is the one stored for that coin. The path
+// named on the partial transaction is ignored: its author can point any
+// input at any child of an account. Only SIGHASH_DEFAULT and SIGHASH_ALL
+// are signed. An input that names an account of this wallet and is not one
+// of its locked coins is refused, and so is a coin that is unlocked, spent
+// or declared at another script. A counterparty input that does not name an
+// account of this wallet is left unsigned.
 func (ts *TransactionService) SignPsetWithSchnorrKey(
 	ctx context.Context, tx string, sighashType uint32,
 ) (string, error) {
+	if !schnorrSighashAllowed(sighashType) {
+		return "", fmt.Errorf(
+			"sighash type %#x is not allowed; only SIGHASH_DEFAULT and SIGHASH_ALL are accepted",
+			sighashType,
+		)
+	}
+
 	wallet, err := ts.repoManager.WalletRepository().GetWallet(ctx)
 	if err != nil {
 		return "", err
@@ -982,63 +1036,90 @@ func (ts *TransactionService) SignPsetWithSchnorrKey(
 
 	ptx, err := psetv2.NewPsetFromBase64(tx)
 	if err != nil {
+		return "", fmt.Errorf("invalid partial transaction: %s", err)
+	}
+	keys, err := utxoKeysFromPartialTx(tx)
+	if err != nil {
+		return "", fmt.Errorf("invalid partial transaction: %s", err)
+	}
+	seen := make(map[domain.UtxoKey]bool, len(keys))
+	for _, key := range keys {
+		if seen[key] {
+			return "", fmt.Errorf("transaction spends %s twice", key)
+		}
+		seen[key] = true
+	}
+
+	utxos, err := ts.repoManager.UtxoRepository().GetUtxosByKey(ctx, keys)
+	if err != nil {
 		return "", err
 	}
-	if len(ptx.Global.Xpubs) < 1 {
-		return "", fmt.Errorf("missing pset global xpubs")
+	owned := make(map[domain.UtxoKey]*domain.Utxo, len(utxos))
+	for _, u := range utxos {
+		owned[u.Key()] = u
+	}
+	fingerprints, err := accountXpubFingerprints(wallet)
+	if err != nil {
+		return "", err
 	}
 
-	// For each global xpub, retrieve account info if it belongs to the wallet.
-	// Account info are required to know its derivation index, used later.
-	xpubsInfo := make([]struct {
-		account *domain.Account
-		xpub    *bip32.Key
-	}, 0, len(ptx.Global.Xpubs))
-	for _, xpub := range ptx.Global.Xpubs {
-		for _, account := range wallet.Accounts {
-			hdNode, err := bip32.B58Deserialize(account.Xpub)
+	toSign := make(map[uint32]string)
+	for i := range ptx.Inputs {
+		in := &ptx.Inputs[i]
+		key := keys[i]
+		if u := owned[key]; u != nil {
+			if !u.IsLocked() || u.LockExpiryTimestamp <= time.Now().Unix() {
+				return "", ErrForbiddenUnlockedInputs
+			}
+			if u.IsSpent() {
+				return "", fmt.Errorf("input to sign %s is already spent", key)
+			}
+			prevout := in.GetUtxo()
+			if prevout == nil {
+				return "", fmt.Errorf("pset input %d (%s) has no prevout", i, key)
+			}
+			if !bytes.Equal(prevout.Script, u.Script) {
+				return "", fmt.Errorf(
+					"pset input %d (%s) declares script %x, the coin's is %x",
+					i, key, prevout.Script, u.Script,
+				)
+			}
+			account, err := wallet.GetAccount(u.AccountName)
 			if err != nil {
 				return "", err
 			}
-			accountXpub, err := hdNode.Serialize()
-			if err != nil {
-				return "", err
+			derivationPath := account.DerivationPathByScript[hex.EncodeToString(u.Script)]
+			if derivationPath == "" {
+				return "", fmt.Errorf("no derivation path for the script of %s", key)
 			}
-
-			if bytes.Equal(xpub.ExtendedKey, accountXpub[:len(accountXpub)-4]) {
-				xpubsInfo = append(xpubsInfo, struct {
-					account *domain.Account
-					xpub    *bip32.Key
-				}{account, hdNode})
-				break
+			if len(in.TapBip32Derivation) == 0 {
+				continue
 			}
+			if in.SigHashType != 0 && !schnorrSighashAllowed(uint32(in.SigHashType)) {
+				return "", fmt.Errorf(
+					"pset input %d sighash type %#x is not allowed; only SIGHASH_DEFAULT and SIGHASH_ALL are accepted",
+					i, uint32(in.SigHashType),
+				)
+			}
+			toSign[uint32(i)] = derivationPath
+			continue
+		}
+		if tapDerivationClaimsAccount(in, fingerprints) {
+			return "", fmt.Errorf("pset input %d (%s) is not a coin of this wallet", i, key)
 		}
 	}
-
-	// For each input that has a taproot bip32 derivation field,
-	// construct the derivation path by attaching the bip32 derivation to the
-	// account's index. This derivation path format is needed by the signing wallet.
-	derivationPathMap := make(map[string]string)
-	for _, in := range ptx.Inputs {
-		for _, derivation := range in.TapBip32Derivation {
-			for _, info := range xpubsInfo {
-				if derivation.MasterKeyFingerprint == binary.LittleEndian.Uint32(info.xpub.FingerPrint) {
-					derivationPath := []string{fmt.Sprintf("%d'", info.account.Index)}
-					for _, step := range derivation.Bip32Path {
-						derivationPath = append(derivationPath, fmt.Sprintf("%d", step))
-					}
-					derivationPathMap[hex.EncodeToString(in.GetUtxo().Script)] = strings.Join(derivationPath, "/")
-					break
-				}
-			}
+	if len(toSign) == 0 {
+		if len(owned) == 0 {
+			return "", fmt.Errorf("no wallet utxos found in given transaction")
 		}
+		return "", fmt.Errorf("no taproot input of this wallet to sign")
 	}
 
 	return ssWallet.SignTaproot(singlesig.SignTaprootArgs{
-		PsetBase64:        tx,
-		DerivationPathMap: derivationPathMap,
-		GenesisBlockHash:  ts.network.GenesisBlockHash,
-		SighashType:       txscript.SigHashType(sighashType),
+		PsetBase64:       tx,
+		InputsToSign:     toSign,
+		GenesisBlockHash: ts.network.GenesisBlockHash,
+		SighashType:      txscript.SigHashType(sighashType),
 	})
 }
 

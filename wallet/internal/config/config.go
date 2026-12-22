@@ -8,10 +8,10 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/aejkcs50/seqdex/wallet/pkg/seqnet"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/spf13/viper"
 	"github.com/vulpemventures/go-elements/network"
-	"github.com/aejkcs50/seqdex/wallet/pkg/seqnet"
 )
 
 const (
@@ -88,8 +88,9 @@ const (
 	// StoreReadsParallelKey is how many reads of an account's coins or balance the badger
 	// store runs at once; more wait their turn, and leave when their caller does.
 	StoreReadsParallelKey = "STORE_READS_PARALLEL"
-	// ListenHostKey is the address the wallet's API listens on (default: every interface).
-	// Set it to 127.0.0.1 when every client runs on the same host.
+	// ListenHostKey is the address the wallet's API listens on.
+	// The default is the loopback interface. Set 0.0.0.0 when another
+	// host or container must dial this daemon.
 	ListenHostKey = "LISTEN_HOST"
 	// RequestsParallelKey is how many requests that read a whole account (a balance, a list of
 	// coins or addresses, a coin selection, a spend) run at once; more wait their turn.
@@ -133,6 +134,7 @@ var (
 	defaultUtxoExpiryDuration = 360 // 6 minutes (3 blocks)
 	defaultElectrumUrl        = "ssl://blockstream.info:995"
 	defaultDustAmount         = uint64(450)
+	defaultListenHost         = "127.0.0.1"
 
 	supportedNetworks = seqnet.All
 	coinTypeByNetwork = map[string]int{
@@ -179,7 +181,7 @@ func init() {
 	vip.SetDefault(ScanCatchUpParallelKey, 4)
 	vip.SetDefault(StoreReadsParallelKey, 8)
 	vip.SetDefault(RebuildAccountIndexKey, false)
-	vip.SetDefault(ListenHostKey, "")
+	vip.SetDefault(ListenHostKey, defaultListenHost)
 	vip.SetDefault(RequestsParallelKey, 16)
 	vip.SetDefault(RequestWaitSecondsKey, 30)
 

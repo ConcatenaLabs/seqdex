@@ -19,7 +19,7 @@ a counterparty's.
   cooperative atomic-swap completion (`CompleteSwap`) both DEX subsystems use.
   Blinding is per-call: Sequentia is transparent by default and confidential
   transactions are opt-in.
-- Serves the `ocean.v1` gRPC interface on `:18000` (wallet, account,
+- Serves the `ocean.v1` gRPC interface on `127.0.0.1:18000` by default (wallet, account,
   transaction, notification services). Client CLI: `cmd/ocean`.
 
 ## Sequentia changes relative to upstream Ocean
@@ -115,7 +115,7 @@ Env-only, prefix `OCEAN_` (full list in `internal/config/config.go`):
 | `OCEAN_BLOCKCHAIN_SCANNER_TYPE` | `elements` (node-RPC scanner) | `elements` |
 | `OCEAN_ESPLORA_URL` | optional Esplora endpoint (unset = node-RPC-only) | - |
 | `OCEAN_PORT` | gRPC listen port | `18000` |
-| `OCEAN_LISTEN_HOST` | the address the gRPC API listens on; `127.0.0.1` when every client runs on the same host | every interface |
+| `OCEAN_LISTEN_HOST` | the address the gRPC API listens on. A container another container dials sets `0.0.0.0` | `127.0.0.1` |
 | `OCEAN_DATADIR`, `OCEAN_DB_TYPE` | state directory, `badger`/`inmemory`/`postgres` | `~/.seqdex-wallet`, `badger` |
 | `OCEAN_NO_TLS` | disable TLS (dev) | `false` |
 | `OCEAN_SCAN_CATCHUP_PARALLEL` | how many accounts' scanners read blocks at once while more than six blocks behind the tip | `4` |

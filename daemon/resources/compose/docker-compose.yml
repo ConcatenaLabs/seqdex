@@ -9,6 +9,8 @@ services:
     environment:
       - OCEAN_LOG_LEVEL=5
       - OCEAN_NO_TLS=true
+      # tdexd dials oceand by container name, so the wallet listens beyond loopback.
+      - OCEAN_LISTEN_HOST=0.0.0.0
       - OCEAN_NO_PROFILER=true
       - OCEAN_ELECTRUM_URL=tcp://electrs-liquid:50001
       - OCEAN_NETWORK=regtest

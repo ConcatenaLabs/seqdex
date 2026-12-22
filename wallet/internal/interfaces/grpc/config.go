@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"strings"
 
 	"golang.org/x/net/http2"
 )
@@ -16,7 +17,8 @@ const (
 )
 
 type ServiceConfig struct {
-	// Host is the address the API listens on; empty means every interface.
+	// Host is the address the API listens on. Empty listens on every
+	// interface. The daemon default is 127.0.0.1.
 	Host         string
 	Port         int
 	NoTLS        bool
@@ -34,6 +36,20 @@ func (c ServiceConfig) validate() error {
 
 func (c ServiceConfig) insecure() bool {
 	return c.NoTLS
+}
+
+// loopbackOnly reports whether Host can be reached only from this machine.
+// An empty host, 0.0.0.0 and :: listen on every interface.
+func (c ServiceConfig) loopbackOnly() bool {
+	host := strings.TrimSpace(c.Host)
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (c ServiceConfig) address() string {
