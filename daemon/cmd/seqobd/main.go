@@ -124,6 +124,13 @@ func main() {
 		nodeHost, nodePort = h, p
 		// A covenant offer is admitted only if its outpoint is funded as advertised.
 		probe = watcher.SubmitProbe{Chain: watcher.NewRPCChain(nodeHost, nodePort, *nodeUser, *nodePass)}
+		pegged, perr := watcher.PeggedAssetDisplay(nodeHost, nodePort, *nodeUser, *nodePass)
+		if perr != nil {
+			logger.Printf("pegged bitcoin unknown (%v); covenant offers labelled BTC are refused", perr)
+		} else {
+			vcfg.PeggedBTC = pegged
+			logger.Printf("pegged bitcoin %s", pegged)
+		}
 	}
 	// The Arca operators the relay follows: an order resting in one's tree is
 	// admitted only when the operator's state view shows it at its locator.

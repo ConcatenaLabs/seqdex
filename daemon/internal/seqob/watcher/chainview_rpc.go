@@ -43,6 +43,30 @@ func NewRPCChain(host string, port int, user, pass string) ChainView {
 	}
 }
 
+// PeggedAssetDisplay asks the node for getsidechaininfo.pegged_asset and
+// returns it as lowercase 32-byte display hex. A missing or malformed id is an
+// error: the relay then refuses covenant offers that label a side BTC.
+func PeggedAssetDisplay(host string, port int, user, pass string) (string, error) {
+	c := &rpcChain{
+		url:  fmt.Sprintf("http://%s:%d", host, port),
+		user: user,
+		pass: pass,
+		http: &http.Client{Timeout: 10 * time.Second},
+	}
+	var info struct {
+		PeggedAsset string `json:"pegged_asset"`
+	}
+	if err := c.call(&info, "getsidechaininfo"); err != nil {
+		return "", err
+	}
+	id := strings.ToLower(strings.TrimSpace(info.PeggedAsset))
+	b, err := hex.DecodeString(id)
+	if err != nil || len(b) != 32 {
+		return "", fmt.Errorf("pegged_asset %q is not 32-byte hex", info.PeggedAsset)
+	}
+	return id, nil
+}
+
 func (c *rpcChain) call(out interface{}, method string, params ...interface{}) error {
 	if params == nil {
 		params = []interface{}{}

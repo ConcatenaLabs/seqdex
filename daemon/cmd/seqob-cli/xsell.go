@@ -71,7 +71,8 @@ func cmdXSell(args []string) {
 	btcChainName := fs.String("btc-chain", "testnet4", "parent chain params: testnet4 | regtest")
 	seqRPCURL := envString(fs, "seq-rpc", "SEQOB_SEQ_RPC", "Sequentia node RPC URL http://user:pass@host:port (required)")
 	seqWallet := fs.String("seq-wallet", "", "Sequentia node wallet funding the asset leg")
-	minBTCConf := fs.Int("min-btc-conf", 1, "confirmations required on the maker's BTC leg before we fund the asset")
+	minBTCConf := fs.Int("min-btc-conf", 1, "confirmations required on the maker's BTC leg before we fund the asset (0 is refused unless -allow-zero-conf)")
+	allowZeroConf := fs.Bool("allow-zero-conf", false, "accept a mempool BTC leg (min-btc-conf 0). Set only for a trusted counterparty that already holds the other leg")
 	takeAmount := fs.Uint64("amount", 0, "PARTIAL FILL: asset atoms to sell (<= the offer). 0 = the whole offer. The BTC you receive is the proportional price (floor, in the maker's favour); the maker re-rests the remainder.")
 	spendFee := fs.Uint64("spend-fee", 1000, "HTLC spend fee target in native sats (converted per-asset)")
 	btcFeeRate := fs.Float64("btc-fee-rate", 0, "the least sat/vB a BTC-side spend pays; it pays the live going rate, never under this (0: the chain's floor)")
@@ -254,6 +255,7 @@ func cmdXSell(args []string) {
 		TakeSeqAmount:   takeSeq, // the slice; the driver requires the proportional BTC for it
 		MaxFeeBtc:       *maxFeeBtc,
 		MinBTCConf:      *minBTCConf,
+		AllowZeroConf:   *allowZeroConf,
 		SpendFeeSats:    *spendFee,
 		Log:             func(format string, a ...interface{}) { fmt.Printf(format+"\n", a...) },
 		OnSeqLegFunded: func(r *client.TakerReverseResult) {

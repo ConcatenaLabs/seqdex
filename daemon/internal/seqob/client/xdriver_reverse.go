@@ -76,10 +76,15 @@ type TakerReverseParams struct {
 	// + BtcClaimMargin, under the same slow-SEQ / fast-BTC divisors the payer bridge uses.
 	MaxSeqLockDelta uint32
 
-	MinBTCConf   int    // confirmations required on the MAKER's BTC leg before we fund (default 1)
-	SpendFeeSats uint64 // fee target in native sats (default 1000)
-	Timing       XcTiming
-	Log          func(format string, args ...interface{})
+	// MinBTCConf is how many confirmations the maker's BTC leg needs before we
+	// fund the asset. 0 is refused unless AllowZeroConf is set.
+	MinBTCConf int
+	// AllowZeroConf opts in to MinBTCConf == 0. Set it only for a trusted
+	// counterparty: a mempool funding can be double-spent out from under the asset.
+	AllowZeroConf bool
+	SpendFeeSats  uint64 // fee target in native sats (default 1000)
+	Timing        XcTiming
+	Log           func(format string, args ...interface{})
 
 	// OnSeqLegFunded is invoked the moment our SEQ leg is funded, BEFORE any
 	// further wait: the caller must persist the result there so a crash never
@@ -146,24 +151,14 @@ func RunTakerReverse(p TakerReverseParams, send XcSend, recv XcRecv) (*TakerReve
 	if p.MaxSeqLockDelta == 0 {
 		p.MaxSeqLockDelta = 480
 	}
-	// 0 IS A REAL CHOICE — accept the counterparty's BTC HTLC straight from the
-	// mempool. It used to be coerced to 1, which made "instant" inexpressible and
-	// forced a Bitcoin confirmation into every rail-crossing take: a taker paying
-	// over Lightning against a best-priced on-chain maker waited ~10 minutes for a
-	// block, even though its own Lightning payment was already held.
-	//
-	// The user's price should never cost them latency. Rail-blind matching means the
-	// best-priced offer wins whatever rail it rests on, and the bridge is supposed to
-	// absorb the difference — not pass a block time back to the taker.
-	//
-	// The trade-off is explicit: at 0 the maker takes double-spend risk on the
-	// counterparty's funding tx. That is bounded here because the bridge counterparty
-	// is the LSP, which is already holding the taker's Lightning payment when it
-	// funds, so it gains nothing by double-spending itself. Raise this for a maker
-	// that faces anonymous takers or real value.
-	if p.MinBTCConf < 0 {
-		p.MinBTCConf = 0
+	// Zero-conf accepts the maker's BTC leg from the mempool. That holds only for
+	// a trusted counterparty, which this driver does not identify, so MinBTCConf
+	// 0 is refused unless AllowZeroConf is set. The default is one confirmation.
+	nConf, err := normalizeMinBTCConf(p.MinBTCConf, p.AllowZeroConf)
+	if err != nil {
+		return nil, err
 	}
+	p.MinBTCConf = nConf
 	if p.SpendFeeSats == 0 {
 		p.SpendFeeSats = 1000
 	}
@@ -585,7 +580,12 @@ type MakerReverseParams struct {
 	BtcLocktimeDelta uint32 // default 180 (our BTC refund if the taker vanishes; ~30h)
 	SeqLocktimeDelta uint32 // default 240 (the taker's refund horizon; ~4h at 60 s slots)
 
-	MinBTCConf     int    // confirmations we need on our OWN BTC leg before the anchor gate (default 1)
+	// MinBTCConf is how many confirmations our own BTC leg needs before the
+	// anchor gate. 0 is refused unless AllowZeroConf is set.
+	MinBTCConf int
+	// AllowZeroConf opts in to MinBTCConf == 0. Set it only for a trusted
+	// counterparty: proceeding on a mempool funding can be undone by a replacement.
+	AllowZeroConf  bool
 	SeqClaimMargin uint32 // never reveal the secret closer than this to T_seq (default 10)
 	SpendFeeSats   uint64
 	Timing         XcTiming
@@ -651,24 +651,14 @@ func RunMakerReverse(p MakerReverseParams, in <-chan []byte, send XcSend) (*Make
 	if p.SeqLocktimeDelta == 0 {
 		p.SeqLocktimeDelta = 240
 	}
-	// 0 IS A REAL CHOICE — accept the counterparty's BTC HTLC straight from the
-	// mempool. It used to be coerced to 1, which made "instant" inexpressible and
-	// forced a Bitcoin confirmation into every rail-crossing take: a taker paying
-	// over Lightning against a best-priced on-chain maker waited ~10 minutes for a
-	// block, even though its own Lightning payment was already held.
-	//
-	// The user's price should never cost them latency. Rail-blind matching means the
-	// best-priced offer wins whatever rail it rests on, and the bridge is supposed to
-	// absorb the difference — not pass a block time back to the taker.
-	//
-	// The trade-off is explicit: at 0 the maker takes double-spend risk on the
-	// counterparty's funding tx. That is bounded here because the bridge counterparty
-	// is the LSP, which is already holding the taker's Lightning payment when it
-	// funds, so it gains nothing by double-spending itself. Raise this for a maker
-	// that faces anonymous takers or real value.
-	if p.MinBTCConf < 0 {
-		p.MinBTCConf = 0
+	// Zero-conf accepts our BTC leg from the mempool. That holds only for a
+	// trusted counterparty, which this driver does not identify, so MinBTCConf
+	// 0 is refused unless AllowZeroConf is set. The default is one confirmation.
+	nConf, err := normalizeMinBTCConf(p.MinBTCConf, p.AllowZeroConf)
+	if err != nil {
+		return nil, err
 	}
+	p.MinBTCConf = nConf
 	if p.SeqClaimMargin == 0 {
 		p.SeqClaimMargin = 10
 	}
@@ -970,23 +960,11 @@ func ResumeMakerReverse(p MakerReverseResumeParams) (*MakerReverseResult, error)
 	if p.Ctx == nil {
 		p.Ctx = context.Background()
 	}
-	// 0 IS A REAL CHOICE — accept the counterparty's BTC HTLC straight from the
-	// mempool. It used to be coerced to 1, which made "instant" inexpressible and
-	// forced a Bitcoin confirmation into every rail-crossing take: a taker paying
-	// over Lightning against a best-priced on-chain maker waited ~10 minutes for a
-	// block, even though its own Lightning payment was already held.
-	//
-	// The user's price should never cost them latency. Rail-blind matching means the
-	// best-priced offer wins whatever rail it rests on, and the bridge is supposed to
-	// absorb the difference — not pass a block time back to the taker.
-	//
-	// The trade-off is explicit: at 0 the maker takes double-spend risk on the
-	// counterparty's funding tx. That is bounded here because the bridge counterparty
-	// is the LSP, which is already holding the taker's Lightning payment when it
-	// funds, so it gains nothing by double-spending itself. Raise this for a maker
-	// that faces anonymous takers or real value.
-	if p.MinBTCConf < 0 {
-		p.MinBTCConf = 0
+	// Resume has no opt-in of its own. An unset or zero count waits for one
+	// confirmation: accepting a mempool leg here would claim against funding
+	// that can still be replaced, and aborting would strand a refundable leg.
+	if p.MinBTCConf < 1 {
+		p.MinBTCConf = 1
 	}
 	if p.SpendFeeSats == 0 {
 		p.SpendFeeSats = 1000

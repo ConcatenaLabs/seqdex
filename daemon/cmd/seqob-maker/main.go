@@ -194,7 +194,8 @@ func main() {
 	xseqWallet := flag.String("xseq-wallet", "", "cross: Sequentia node wallet funding the asset leg")
 	btcDelta := flag.Uint("btc-locktime-delta", 180, "cross: T_btc = parent tip + this (longer leg in time; ~30h). 180 clears the LSP payer-bridge fund gate for T_seq=240 (B1 floor ~150, B3 ceiling ~192); see RunMakerForward's BtcLocktimeDelta comment")
 	seqDelta := flag.Uint("seq-locktime-delta", 240, "cross: T_seq = SEQ tip + this (shorter leg in time; ~2h — must cover the taker's real parent confirmation, or takers refuse the terms)")
-	minBTCConf := flag.Int("min-btc-conf", 0, "cross: confirmations required on the counterparty's BTC leg. 0 = accept from the mempool, which is what keeps a rail-crossing take INSTANT: a taker paying over Lightning against a best-priced on-chain maker must not wait a Bitcoin block, because the bridge (the LSP) is already holding that taker's Lightning payment when it funds and so gains nothing by double-spending itself. Raise it for a maker facing anonymous takers or real value.")
+	minBTCConf := flag.Int("min-btc-conf", 1, "confirmations required on a counterparty BTC leg (default 1). Cross-chain refuses 0 unless -allow-zero-conf. Sub-asset honors an explicit 0. Restricted floors anything below 2.")
+	allowZeroConf := flag.Bool("allow-zero-conf", false, "cross only: allow -min-btc-conf 0, accepting the counterparty BTC leg from the mempool. Set only for a trusted, configured LSP that already holds the other leg.")
 	spendFee := flag.Uint64("spend-fee", 1000, "cross: HTLC spend fee target in native sats (converted per-asset via the fee market)")
 	btcFeeRate := flag.Float64("btc-fee-rate", 0, "cross: the least sat/vB a BTC HTLC funding, claim or refund pays; it pays the live going rate, never under this (0: the chain's floor)")
 	xstateDir := flag.String("xstate-dir", "xmaker-sessions", "cross: directory for per-lift session state (keys/legs; the recovery material)")
@@ -366,7 +367,7 @@ func main() {
 			btcRPCURL: *btcRPCURL, btcWallet: *btcWallet, btcChainName: *btcChainName,
 			seqRPCURL: *xseqRPCURL, seqWallet: *xseqWallet,
 			btcDelta: uint32(*btcDelta), seqDelta: uint32(*seqDelta),
-			minBTCConf: *minBTCConf, spendFee: *spendFee, stateDir: *xstateDir,
+			minBTCConf: *minBTCConf, allowZeroConf: *allowZeroConf, spendFee: *spendFee, stateDir: *xstateDir,
 			btcFeeRate: *btcFeeRate,
 			requote:    *requote,
 		})
@@ -1337,28 +1338,29 @@ func writeWS(c *websocket.Conn, to *seqobv1.To) error {
 // --- Cross-chain (BTC<->asset) maker -----------------------------------------
 
 type crossMakerConfig struct {
-	relay        string
-	makerKey     *btcec.PrivateKey
-	makerPubHex  string
-	asset, side  string
-	assetAmt     uint64
-	btcAmt       uint64
-	feeAsset     string
-	expiry       time.Duration
-	minAnchor    uint32
-	offerID      string
-	btcRPCURL    string
-	btcWallet    string
-	btcChainName string
-	seqRPCURL    string
-	seqWallet    string
-	btcDelta     uint32
-	seqDelta     uint32
-	minBTCConf   int
-	spendFee     uint64
-	stateDir     string
-	btcFeeRate   float64
-	requote      bool
+	relay         string
+	makerKey      *btcec.PrivateKey
+	makerPubHex   string
+	asset, side   string
+	assetAmt      uint64
+	btcAmt        uint64
+	feeAsset      string
+	expiry        time.Duration
+	minAnchor     uint32
+	offerID       string
+	btcRPCURL     string
+	btcWallet     string
+	btcChainName  string
+	seqRPCURL     string
+	seqWallet     string
+	btcDelta      uint32
+	seqDelta      uint32
+	minBTCConf    int
+	allowZeroConf bool // cross only: MinBTCConf 0 is a mempool leg for a trusted counterparty
+	spendFee      uint64
+	stateDir      string
+	btcFeeRate    float64
+	requote       bool
 }
 
 // runCrossMaker posts a cross-chain offer and serves forward lifts with the
@@ -1800,7 +1802,7 @@ func serveCross(ws *crossWS, wsURL string, o *seqobv1.Offer, cfg crossMakerConfi
 						Crypter: cr, BtcTip: btcChain.BlockCount, SeqTip: seqChain.BlockCount,
 						AssetHex: o.GetPair().GetBaseAsset(), SeqAmount: sliceSeq, BtcAmount: sliceBtc,
 						BtcLocktimeDelta: cfg.btcDelta, SeqLocktimeDelta: cfg.seqDelta,
-						MinBTCConf: cfg.minBTCConf, SpendFeeSats: cfg.spendFee, Log: logf,
+						MinBTCConf: cfg.minBTCConf, AllowZeroConf: cfg.allowZeroConf, SpendFeeSats: cfg.spendFee, Log: logf,
 						OnUpdate: func(r *client.MakerReverseResult) { persistXSessionReverse(cfg.stateDir, sid, o.GetOfferId(), r) },
 					}
 					res, err := client.RunMakerReverse(p, in, send)
@@ -1824,7 +1826,7 @@ func serveCross(ws *crossWS, wsURL string, o *seqobv1.Offer, cfg crossMakerConfi
 					BtcTip: btcChain.BlockCount, SeqTip: seqChain.BlockCount,
 					AssetHex: o.GetPair().GetBaseAsset(), SeqAmount: sliceSeq, BtcAmount: sliceBtc,
 					BtcLocktimeDelta: cfg.btcDelta, SeqLocktimeDelta: cfg.seqDelta,
-					MinBTCConf: cfg.minBTCConf, SpendFeeSats: cfg.spendFee, Log: logf,
+					MinBTCConf: cfg.minBTCConf, AllowZeroConf: cfg.allowZeroConf, SpendFeeSats: cfg.spendFee, Log: logf,
 					OnUpdate: func(r *client.MakerForwardResult) { persistXSession(cfg.stateDir, sid, o.GetOfferId(), r) },
 				}
 				res, err := client.RunMakerForward(p, in, send)

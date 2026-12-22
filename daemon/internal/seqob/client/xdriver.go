@@ -462,12 +462,30 @@ func claimantBtcLegHeight(ours, theirs int64) int64 {
 // parent block arriving mid-derivation silently inflates the height by one, and
 // the claimant then demands an anchor the funder was never told to reach.
 // btcConfReader is the narrow slice of XcOps this needs: how deep a tx is and where
-// the tip is. Named so the confirmation rule — including minConf 0, which accepts a
-// mempool leg and is what keeps a rail-crossing take instant — can be tested without
-// standing up a chain.
+// the tip is. Named so the confirmation rule, including minConf 0 which accepts a
+// mempool leg, can be tested without standing up a chain. Cross-chain drivers pass
+// 0 only when the caller set AllowZeroConf.
 type btcConfReader interface {
 	BtcConfirmations(txid string) (int, error)
 	BtcTip() (int64, error)
+}
+
+// ErrZeroConfBTC is returned when a cross-chain driver is asked to accept a
+// Bitcoin leg from the mempool without AllowZeroConf. Zero-conf is safe only
+// when the counterparty is a trusted party that already holds the other leg,
+// and the driver does not check that itself.
+var ErrZeroConfBTC = errors.New("zero-conf BTC legs require AllowZeroConf for a trusted counterparty")
+
+// normalizeMinBTCConf returns the confirmation count a cross-chain driver waits
+// for. 0 is kept only when allowZero is set. A negative count is not a depth.
+func normalizeMinBTCConf(min int, allowZero bool) (int, error) {
+	if min < 0 {
+		return 0, fmt.Errorf("min btc confirmations %d is negative", min)
+	}
+	if min == 0 && !allowZero {
+		return 0, ErrZeroConfBTC
+	}
+	return min, nil
 }
 
 func btcLegConfirmedHeight(ops btcConfReader, txid string, minConf int) (height int64, confs int, err error) {
@@ -735,10 +753,17 @@ type TakerForwardParams struct {
 	MinSeqClaimWindow uint32 // default 120 SEQ blocks at terms time
 	SeqClaimMargin    uint32 // default 10 SEQ blocks: refuse to claim closer than this to T_seq
 
-	MinBTCConf   int    // confirmations before announcing our BTC leg (default 1)
-	SpendFeeSats uint64 // fee target in native sats (default 1000)
-	Timing       XcTiming
-	Log          func(format string, args ...interface{})
+	// MinBTCConf is how many confirmations our BTC leg needs before we announce
+	// it. 0 is refused unless AllowZeroConf is set; a negative count is an error.
+	// One confirmation is the safe count.
+	MinBTCConf int
+	// AllowZeroConf opts in to MinBTCConf == 0. Set it only when the counterparty
+	// is a trusted, configured LSP that already holds the other leg: this driver
+	// does not check that, and a mempool leg can be double-spent.
+	AllowZeroConf bool
+	SpendFeeSats  uint64 // fee target in native sats (default 1000)
+	Timing        XcTiming
+	Log           func(format string, args ...interface{})
 
 	// OnBtcLegFunded is invoked the moment the BTC leg is funded, BEFORE the
 	// confirmation wait: the caller must persist the result's leg, locktime,
@@ -791,24 +816,15 @@ func RunTakerForward(p TakerForwardParams, send XcSend, recv XcRecv) (*TakerForw
 	if p.SeqClaimMargin == 0 {
 		p.SeqClaimMargin = 10
 	}
-	// 0 IS A REAL CHOICE — accept the counterparty's BTC HTLC straight from the
-	// mempool. It used to be coerced to 1, which made "instant" inexpressible and
-	// forced a Bitcoin confirmation into every rail-crossing take: a taker paying
-	// over Lightning against a best-priced on-chain maker waited ~10 minutes for a
-	// block, even though its own Lightning payment was already held.
-	//
-	// The user's price should never cost them latency. Rail-blind matching means the
-	// best-priced offer wins whatever rail it rests on, and the bridge is supposed to
-	// absorb the difference — not pass a block time back to the taker.
-	//
-	// The trade-off is explicit: at 0 the maker takes double-spend risk on the
-	// counterparty's funding tx. That is bounded here because the bridge counterparty
-	// is the LSP, which is already holding the taker's Lightning payment when it
-	// funds, so it gains nothing by double-spending itself. Raise this for a maker
-	// that faces anonymous takers or real value.
-	if p.MinBTCConf < 0 {
-		p.MinBTCConf = 0
+	// Zero-conf accepts the counterparty's BTC leg from the mempool. That holds
+	// only for a trusted counterparty, which this driver does not identify, so
+	// MinBTCConf 0 is refused unless AllowZeroConf is set. The default is one
+	// confirmation.
+	nConf, err := normalizeMinBTCConf(p.MinBTCConf, p.AllowZeroConf)
+	if err != nil {
+		return nil, err
 	}
+	p.MinBTCConf = nConf
 	if p.SpendFeeSats == 0 {
 		p.SpendFeeSats = 1000
 	}
@@ -1162,8 +1178,14 @@ type MakerForwardParams struct {
 	BtcLocktimeDelta uint32 // default 180 (payer-bridge safe window [~150,~192] for T_seq=240)
 	SeqLocktimeDelta uint32 // default 240
 
-	MinBTCConf   int    // confirmations required on the taker's BTC leg (default 1; testnet-grade — depth, not anchoring, protects the maker's BTC side)
-	SpendFeeSats uint64 // fee target in native sats (default 1000)
+	// MinBTCConf is how many confirmations the taker's BTC leg needs before we
+	// lock the asset. Below 1 is refused unless AllowZeroConf is set.
+	MinBTCConf int
+	// AllowZeroConf opts in to MinBTCConf == 0. Set it only for a trusted,
+	// configured counterparty: a mempool funding can be double-spent out from
+	// under the asset leg.
+	AllowZeroConf bool
+	SpendFeeSats  uint64 // fee target in native sats (default 1000)
 
 	// MinSeqClaimWindow is the PROTOCOL bound on the anchor precondition below:
 	// we will wait for our anchor to catch up for as long as T_seq still leaves
@@ -1235,24 +1257,14 @@ func RunMakerForward(p MakerForwardParams, in <-chan []byte, send XcSend) (*Make
 	if p.SeqLocktimeDelta == 0 {
 		p.SeqLocktimeDelta = 240
 	}
-	// 0 IS A REAL CHOICE — accept the counterparty's BTC HTLC straight from the
-	// mempool. It used to be coerced to 1, which made "instant" inexpressible and
-	// forced a Bitcoin confirmation into every rail-crossing take: a taker paying
-	// over Lightning against a best-priced on-chain maker waited ~10 minutes for a
-	// block, even though its own Lightning payment was already held.
-	//
-	// The user's price should never cost them latency. Rail-blind matching means the
-	// best-priced offer wins whatever rail it rests on, and the bridge is supposed to
-	// absorb the difference — not pass a block time back to the taker.
-	//
-	// The trade-off is explicit: at 0 the maker takes double-spend risk on the
-	// counterparty's funding tx. That is bounded here because the bridge counterparty
-	// is the LSP, which is already holding the taker's Lightning payment when it
-	// funds, so it gains nothing by double-spending itself. Raise this for a maker
-	// that faces anonymous takers or real value.
-	if p.MinBTCConf < 0 {
-		p.MinBTCConf = 0
+	// Zero-conf accepts the taker's BTC leg from the mempool. That holds only for
+	// a trusted counterparty, which this driver does not identify, so MinBTCConf
+	// 0 is refused unless AllowZeroConf is set. The default is one confirmation.
+	nConf, err := normalizeMinBTCConf(p.MinBTCConf, p.AllowZeroConf)
+	if err != nil {
+		return nil, err
 	}
+	p.MinBTCConf = nConf
 	if p.SpendFeeSats == 0 {
 		p.SpendFeeSats = 1000
 	}

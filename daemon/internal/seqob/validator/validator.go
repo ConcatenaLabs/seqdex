@@ -84,6 +84,12 @@ type Config struct {
 	// KnownAssets, if non-empty, restricts offers to these asset ids (hex). Empty
 	// = accept any asset (registry wiring is deferred).
 	KnownAssets map[string]bool
+	// PeggedBTC is the network's pegged bitcoin asset id in display hex. A
+	// covenant offer may use the BTC sentinel for a side only when that side's
+	// covenant asset is this id. Empty means the relay cannot verify the label,
+	// so a covenant offer that uses it is refused. Cross-chain offers are
+	// unaffected: their BTC leg is a parent-chain HTLC, not a covenant output.
+	PeggedBTC string
 	// MinExpiry / MaxExpiry bound how soon / far an offer may expire from now.
 	// Expiry is mandatory: an offer with no future expiry is rejected.
 	MinExpiry time.Duration
@@ -302,7 +308,7 @@ func (v *Validator) checkTerms(o *seqobv1.Offer) error {
 		return v.checkLightning(o)
 	}
 	if o.GetCovenant() != nil {
-		return checkCovenant(o)
+		return checkCovenant(o, v.cfg.PeggedBTC)
 	}
 	if o.GetGatedOrder() != nil {
 		return checkGatedOrder(o)
@@ -455,10 +461,13 @@ func ratioEqual(a, b, c, d uint64) bool {
 // arithmetic overflows the leaf's signed 64-bit OP_MUL64 can never be filled at
 // all (the locked asset waits for REFUND). The relay refuses both up front.
 //
-// Asset A is the offer_asset and asset B the want_asset, in internal byte order;
-// that pairing is checked only when both sides are real 32-byte ids (fixtures use
-// placeholder names).
-func checkCovenant(o *seqobv1.Offer) error {
+// Asset A is the offer_asset and asset B the want_asset, in internal byte order.
+// A real 32-byte covenant asset must be the asset the offer advertises. The BTC
+// sentinel binds only to peggedBTC, the network's pegged bitcoin in display hex;
+// any other non-32-byte label on a real covenant asset is unverified and refused.
+// Fixture placeholders (covenant assets that are not 32 bytes, offer names that
+// are not the BTC sentinel) stay unbound.
+func checkCovenant(o *seqobv1.Offer, peggedBTC string) error {
 	ct := o.GetCovenant()
 	// Structural bounds first, so a malformed covenant never reaches the chain
 	// watcher (which would spend a pass of RPCs on it every interval).
@@ -523,17 +532,49 @@ func checkCovenant(o *seqobv1.Offer) error {
 	if err := order.CheckArithmetic(o.GetOfferAmount()); err != nil {
 		return fmt.Errorf("covenant: %w", err)
 	}
-	if a, ok := internalToDisplay(ct.GetAssetA()); ok {
-		if off, ok := asset32(o.GetOfferAsset()); ok && a != off {
-			return fmt.Errorf("covenant asset_a %s is not the offer_asset %s", a, off)
-		}
+	if err := bindCovenantAsset("asset_a", "offer_asset", ct.GetAssetA(), o.GetOfferAsset(), peggedBTC); err != nil {
+		return err
 	}
-	if b, ok := internalToDisplay(ct.GetAssetB()); ok {
-		if want, ok := asset32(o.GetWantAsset()); ok && b != want {
-			return fmt.Errorf("covenant asset_b %s is not the want_asset %s", b, want)
-		}
+	if err := bindCovenantAsset("asset_b", "want_asset", ct.GetAssetB(), o.GetWantAsset(), peggedBTC); err != nil {
+		return err
 	}
 	return nil
+}
+
+// bindCovenantAsset ties one covenant asset (internal hex) to the asset id the
+// offer advertises. A 32-byte offer id must match the covenant asset in display
+// order. The BTC sentinel matches only when peggedBTC is set and the covenant
+// asset is that pegged bitcoin. A real covenant asset with any other label is
+// refused: the relay would otherwise list an asset the covenant does not lock.
+func bindCovenantAsset(covName, sideName, covenantAsset, offerAsset, peggedBTC string) error {
+	disp, real := internalToDisplay(covenantAsset)
+	if !real {
+		if isBTCLabel(offerAsset) {
+			return fmt.Errorf("covenant %s does not bind unverified BTC label %s %q to the pegged bitcoin", covName, sideName, offerAsset)
+		}
+		return nil
+	}
+	if off, ok := asset32(offerAsset); ok {
+		if disp != off {
+			return fmt.Errorf("covenant %s %s is not the %s %s", covName, disp, sideName, off)
+		}
+		return nil
+	}
+	if isBTCLabel(offerAsset) {
+		pegged, ok := asset32(peggedBTC)
+		if ok && disp == pegged {
+			return nil
+		}
+		return fmt.Errorf("covenant %s %s is not the pegged bitcoin bound to %s %s", covName, disp, sideName, offer.BTCSentinel)
+	}
+	return fmt.Errorf("covenant %s %s is not bound to unverified asset label %s %q", covName, disp, sideName, offerAsset)
+}
+
+// isBTCLabel reports the BTC sentinel, ignoring case and surrounding space.
+// Cross-chain offers still require the exact sentinel; this is only the
+// covenant-side alias for the pegged bitcoin.
+func isBTCLabel(s string) bool {
+	return strings.EqualFold(strings.TrimSpace(s), offer.BTCSentinel)
 }
 
 // checkGatedOrder is checkCovenant for a restricted asset's gated order: the
