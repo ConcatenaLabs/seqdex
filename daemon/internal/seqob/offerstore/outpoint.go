@@ -20,7 +20,10 @@ import (
 //   - an offer from the same maker created later than the one listed at the
 //     outpoint replaces it (the listed one leaves the book, CANCELLED); one
 //     created at the same time or earlier is refused;
-//   - an offer from another maker for a listed outpoint is refused.
+//   - an offer from another maker for a listed outpoint is refused;
+//   - an order the chain watcher followed to an outpoint is the coin's order,
+//     and another maker's offer listed there leaves the book for it
+//     (followLocked).
 
 // ErrOutpointListed refuses a covenant offer for an outpoint another offer
 // already lists.
@@ -83,8 +86,29 @@ func (s *Store) claimLocked(k Key, o *seqobv1.Offer) (*Key, error) {
 	return &k2, nil
 }
 
-// evicted is an offer that left the book for a later one at its outpoint, to
-// be announced once the lock is released.
+// followLocked is claimLocked for an order the chain watcher followed to its
+// outpoint: there from the outpoint it was listed at, by a spend it read in a
+// block, or back to that outpoint when the spend left the chain. The coin is
+// that order's, so another maker's offer listed at it is not the order, and
+// its key is returned to leave the book. Were the listed offer to stand
+// instead, the order would leave the book for it: an outpoint is outside an
+// offer's signed bytes and an order's terms are public, so any key can sign an
+// offer over them and name the order's next outpoint before the watcher reads
+// the fill. Between two offers of one maker claimLocked's rule holds. The
+// caller holds s.mu.
+func (s *Store) followLocked(k Key, o *seqobv1.Offer) (*Key, error) {
+	if op, ok := outpointOf(o); ok {
+		if k2, ok := s.covAt[op]; ok && k2.MakerPubkey != k.MakerPubkey {
+			if _, ok := s.entries[k2]; ok {
+				return &k2, nil
+			}
+		}
+	}
+	return s.claimLocked(k, o)
+}
+
+// evicted is an offer that left the book for another at its outpoint, to be
+// announced once the lock is released.
 type evicted struct {
 	pair *seqobv1.AssetPair
 	conf bool
@@ -92,8 +116,9 @@ type evicted struct {
 	key  Key
 }
 
-// evictLocked removes the offer at k, replaced by its maker's later offer for
-// the same outpoint. The caller holds s.mu and announces the result.
+// evictLocked removes the offer at k, replaced at its outpoint by its maker's
+// later offer or by the order the watcher followed there. The caller holds
+// s.mu and announces the result.
 func (s *Store) evictLocked(k Key) *evicted {
 	e, ok := s.entries[k]
 	if !ok {
@@ -125,6 +150,22 @@ func (s *Store) unindexLocked(k Key, o *seqobv1.Offer) {
 	if op, ok := outpointOf(o); ok && s.covAt[op] == k {
 		delete(s.covAt, op)
 	}
+}
+
+// OfferAt is the offer listed at a covenant outpoint, if any. It is the entry's
+// own offer, which the store replaces and never changes: read only.
+func (s *Store) OfferAt(txid string, vout uint32) (*seqobv1.Offer, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	k, ok := s.covAt[fmt.Sprintf("%s:%d", strings.ToLower(txid), vout)]
+	if !ok {
+		return nil, false
+	}
+	e, ok := s.entries[k]
+	if !ok {
+		return nil, false
+	}
+	return e.Offer, true
 }
 
 // ListedAt is the key of the offer listed at a covenant outpoint, if any.

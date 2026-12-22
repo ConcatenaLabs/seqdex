@@ -20,6 +20,15 @@ import (
 // into the fee rather than emitted as a (potentially dust) change output.
 const dustFold = 1000
 
+// MaxFee is the most a joint fill funded by a NodeFunder pays when it is set
+// to pay fee: a change under dustFold is folded into it.
+func MaxFee(fee uint64) uint64 {
+	if fee > math.MaxUint64-(dustFold-1) {
+		return math.MaxUint64
+	}
+	return fee + dustFold - 1
+}
+
 // NodeFunder is the production FeeFunder: it funds the settler's bitcoin fee/gap
 // from a node wallet (listunspent) and signs the bitcoin input(s) via
 // signrawtransactionwithwallet. It touches ONLY the settler's own bitcoin — never

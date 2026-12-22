@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"math/big"
+	"math/bits"
 	"sort"
 
 	"github.com/vulpemventures/go-elements/elementsutil"
@@ -225,16 +227,102 @@ type Fill struct {
 	Got  uint64
 }
 
+// roundingAtoms bounds what rounding may give one side of a round. A side is
+// credited the ceiling of what it sells at the round's price, so it gains under
+// one atom of the asset it is credited, and whoever funds the round pays that.
+// Where one such atom is worth many atoms of the asset the side sells, a fill
+// of less than an atom's worth would be credited a whole atom all the same. So
+// a fill must also gain under roundingAtoms atoms of the asset it sells: two,
+// which every fill does at a price under two to one, and which at any other
+// price holds a fill to within two atoms of what its credit is worth.
+const roundingAtoms = 2
+
+// overpays reports whether got is worth roundingAtoms atoms or more above sold,
+// at n of the asset got per d of the asset sold: got*d >= (sold+roundingAtoms)*n.
+func overpays(sold, got, n, d uint64) bool {
+	gh, gl := mul64(got, d)
+	sh, sl := mul64(sold, n)
+	lo, borrow := bits.Sub64(gl, sl, 0)
+	hi, borrow := bits.Sub64(gh, sh, borrow)
+	if borrow != 0 {
+		return false // worth less than it sells
+	}
+	mh, ml := mul64(roundingAtoms, n)
+	return hi > mh || (hi == mh && lo >= ml)
+}
+
+// checkShortfall refuses a shortfall that rounding does not explain: one worth,
+// at p and in the cheaper of the two assets, more than roundingAtoms atoms for
+// each side of the round.
+func (p Price) checkShortfall(shortBase, shortQuote uint64, sides int) error {
+	n, d := new(big.Int).SetUint64(p.N), new(big.Int).SetUint64(p.D)
+	// shortBase*N + shortQuote*D is the shortfall in Quote times D, and in Base
+	// times N.
+	short := new(big.Int).Mul(new(big.Int).SetUint64(shortBase), n)
+	short.Add(short, new(big.Int).Mul(new(big.Int).SetUint64(shortQuote), d))
+	atom := d
+	if n.Cmp(d) < 0 {
+		atom = n
+	}
+	most := new(big.Int).Mul(big.NewInt(int64(roundingAtoms)*int64(sides)), atom)
+	if short.Cmp(most) > 0 {
+		return fmt.Errorf("the round is short %d of base and %d of quote at %d/%d: more than the %d atoms of the cheaper asset that rounding gives each of its %d sides",
+			shortBase, shortQuote, p.N, p.D, roundingAtoms, sides)
+	}
+	return nil
+}
+
 // Allocate fills the sides that accept p. The short side fills whole; the long
-// side fills in price, then Seq, priority up to the short side's Base, the last
-// in part where its minimum lots allow, a side that cannot take a legal part
-// skipped. It returns the fills and the round's shortfall in each asset: what
-// the participants are credited beyond what they sell, under one atom per
-// participant, which the clearer adds.
+// side fills in price, then Seq, priority up to the short side's volume, the
+// last in part where its minimum lots allow, a side that cannot take a legal
+// part skipped. No fill gains more from rounding than roundingAtoms allows: a
+// side whose fill would is filled in the largest part that does not, and
+// skipped when it has none, so a side selling less than an atom's worth of the
+// other asset takes no part in the round. It returns the fills and the round's
+// shortfall in each asset: what the sides are credited beyond what they sell,
+// under roundingAtoms atoms of the cheaper asset per side, which the clearer
+// adds.
 func Allocate(sides []Side, p Price) (fills []Fill, shortBase, shortQuote uint64, err error) {
 	if p.N == 0 || p.D == 0 {
 		return nil, 0, 0, fmt.Errorf("price %d/%d", p.N, p.D)
 	}
+	for _, s := range sides {
+		if s.Limit == nil || s.Limit.Sign() <= 0 {
+			return nil, 0, 0, fmt.Errorf("side %s has no positive limit", s.ID)
+		}
+	}
+	// Volume is counted in Base and matched atom for atom, and Quote takes the
+	// rounding. Where an atom of Quote is worth two of Base or more, that would
+	// round in the dearer asset, so the market is read the other way round.
+	if p.D/2 >= p.N {
+		turned := make([]Side, len(sides))
+		for i, s := range sides {
+			s.Ask, s.Limit = !s.Ask, new(big.Rat).Inv(s.Limit)
+			turned[i] = s
+		}
+		fills, shortQuote, shortBase, err = allocate(turned, Price{Base: p.Quote, Quote: p.Base, N: p.D, D: p.N}, true)
+		for i := range fills {
+			fills[i].Ask = !fills[i].Ask
+		}
+	} else {
+		fills, shortBase, shortQuote, err = allocate(sides, p, false)
+	}
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("%w at %d/%d", err, p.N, p.D)
+	}
+	if err := p.checkShortfall(shortBase, shortQuote, len(fills)); err != nil {
+		return nil, 0, 0, err
+	}
+	return fills, shortBase, shortQuote, nil
+}
+
+// maxRounds bounds the passes allocate makes to find a volume both sides fill.
+const maxRounds = 32
+
+// allocate is Allocate with volume counted in p's Base. turned says the market
+// was turned round for it: a pool's min_lot, which floors the Base of the
+// pool's own market, then floors what moves of p's Quote.
+func allocate(sides []Side, p Price, turned bool) (fills []Fill, shortBase, shortQuote uint64, err error) {
 	pr := p.Rat()
 	var asks, bids []Side
 	for _, s := range sides {
@@ -244,6 +332,9 @@ func Allocate(sides []Side, p Price) (fills []Fill, shortBase, shortQuote uint64
 		if !s.Ask && s.Limit.Cmp(pr) >= 0 {
 			bids = append(bids, s)
 		}
+	}
+	if len(asks) == 0 || len(bids) == 0 {
+		return nil, 0, 0, fmt.Errorf("nothing crosses")
 	}
 	sort.SliceStable(asks, func(i, j int) bool {
 		if c := asks[i].Limit.Cmp(asks[j].Limit); c != 0 {
@@ -257,44 +348,17 @@ func Allocate(sides []Side, p Price) (fills []Fill, shortBase, shortQuote uint64
 		}
 		return bids[i].Seq < bids[j].Seq
 	})
-	// Base a bid of g quote is credited (or a pool's bid takes for g).
-	bidBase := func(s Side, g uint64) (uint64, error) {
-		if s.Pool {
-			// The most Base whose floor(db*N/D) is at most g.
-			return floorMulDiv(g, p.D, p.N)
-		}
-		return ceilMulDiv(g, p.D, p.N)
-	}
-	var supply, demand uint64
-	for _, s := range asks {
-		supply += s.Size
-	}
-	for _, s := range bids {
-		b, err := bidBase(s, s.Size)
-		if err != nil {
-			return nil, 0, 0, err
-		}
-		demand += b
-	}
-	volume := supply
-	if demand < volume {
-		volume = demand
-	}
-	if volume == 0 {
-		return nil, 0, 0, fmt.Errorf("nothing crosses at %d/%d", p.N, p.D)
-	}
+	// legal is the most an order may sell of at most take, never under min_lot:
+	// all it holds, or a part that leaves min_lot or more.
 	legal := func(s Side, take uint64) uint64 {
+		if s.Size < s.MinLot {
+			return 0
+		}
 		if take >= s.Size {
 			return s.Size
 		}
-		if s.Pool {
-			if take < s.MinLot {
-				return 0
-			}
-			return take
-		}
 		if s.Size-take < s.MinLot {
-			if s.Size < 2*s.MinLot {
+			if s.Size-s.MinLot < s.MinLot {
 				return 0
 			}
 			take = s.Size - s.MinLot
@@ -304,108 +368,168 @@ func Allocate(sides []Side, p Price) (fills []Fill, shortBase, shortQuote uint64
 		}
 		return take
 	}
-	for round := 0; round < 4; round++ {
+	// lot reports whether a pool's fill of base for quote moves its min_lot.
+	lot := func(s Side, base, quote uint64) bool {
+		if turned {
+			return quote >= s.MinLot
+		}
+		return base >= s.MinLot
+	}
+	// ask is what an ask sells of at most left Base, and the Quote it is
+	// credited: the ceiling, under an atom of Quote above what it sells.
+	ask := func(s Side, left uint64) (sold, got uint64, err error) {
+		if s.Pool {
+			if sold = s.Size; sold > left {
+				sold = left
+			}
+		} else {
+			sold = legal(s, left)
+		}
+		if sold == 0 {
+			return 0, 0, nil
+		}
+		if got, err = ceilMulDiv(sold, p.N, p.D); err != nil {
+			return 0, 0, err
+		}
+		if s.Pool && !lot(s, sold, got) {
+			return 0, 0, nil
+		}
+		return sold, got, nil
+	}
+	// bid is the Quote a bid sells for at most left Base, and the Base it takes.
+	// A pool pays the floor of what its Base is worth. An order is credited the
+	// ceiling of what it sells, a whole atom of Base however little that is, so
+	// it sells all that left allows only when its credit does not overpay it,
+	// and else the most a smaller credit is worth.
+	bid := func(s Side, left uint64) (sold, got uint64, err error) {
+		if s.Pool {
+			if got, err = floorMulDiv(s.Size, p.D, p.N); err != nil {
+				return 0, 0, err
+			}
+			if got > left {
+				got = left
+			}
+			if got == 0 {
+				return 0, 0, nil
+			}
+			if sold, err = floorMulDiv(got, p.N, p.D); err != nil {
+				return 0, 0, err
+			}
+			if !lot(s, got, sold) {
+				return 0, 0, nil
+			}
+			return sold, got, nil
+		}
+		full, err := ceilMulDiv(s.Size, p.D, p.N)
+		if err != nil {
+			return 0, 0, err
+		}
+		most := s.Size
+		if full > left {
+			if most, err = floorMulDiv(left, p.N, p.D); err != nil {
+				return 0, 0, err
+			}
+		}
+		for sold = legal(s, most); sold > 0; sold = legal(s, most) {
+			if got, err = ceilMulDiv(sold, p.D, p.N); err != nil {
+				return 0, 0, err
+			}
+			if !overpays(sold, got, p.D, p.N) {
+				return sold, got, nil
+			}
+			if most, err = floorMulDiv(got-1, p.N, p.D); err != nil {
+				return 0, 0, err
+			}
+		}
+		return 0, 0, nil
+	}
+	var supply, demand uint64
+	for _, s := range asks {
+		sold, _, err := ask(s, math.MaxUint64)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		if supply += sold; supply < sold {
+			supply = math.MaxUint64
+		}
+	}
+	for _, s := range bids {
+		_, got, err := bid(s, math.MaxUint64)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		if demand += got; demand < got {
+			demand = math.MaxUint64
+		}
+	}
+	volume := supply
+	if demand < volume {
+		volume = demand
+	}
+	// Each pass fills both sides up to volume, then lowers volume to the lesser
+	// of what they filled, until they fill the same.
+	var askBase, bidBase uint64
+	for round := 0; ; round++ {
+		if volume == 0 {
+			return nil, 0, 0, fmt.Errorf("no legal fill on one side")
+		}
+		if round == maxRounds {
+			return nil, 0, 0, fmt.Errorf("the two sides fill no common volume")
+		}
 		fills = fills[:0]
-		var askBase, bidGot uint64
+		askBase, bidBase = 0, 0
 		left := volume
 		for _, s := range asks {
-			t := legal(s, left)
-			if t == 0 {
-				continue
-			}
-			got, err := ceilMulDiv(t, p.N, p.D)
+			sold, got, err := ask(s, left)
 			if err != nil {
 				return nil, 0, 0, err
 			}
-			fills = append(fills, Fill{ID: s.ID, Ask: true, Pool: s.Pool, Sold: t, Got: got})
-			askBase += t
-			left -= t
-			if left == 0 {
+			if sold == 0 {
+				continue
+			}
+			fills = append(fills, Fill{ID: s.ID, Ask: true, Pool: s.Pool, Sold: sold, Got: got})
+			askBase += sold
+			if left -= sold; left == 0 {
 				break
 			}
 		}
 		left = volume
 		for _, s := range bids {
-			full, err := bidBase(s, s.Size)
+			sold, got, err := bid(s, left)
 			if err != nil {
 				return nil, 0, 0, err
 			}
-			var g, b uint64
-			if full <= left {
-				g, b = s.Size, full
-			} else {
-				if s.Pool {
-					b = left
-					if g, err = floorMulDiv(b, p.N, p.D); err != nil {
-						return nil, 0, 0, err
-					}
-				} else {
-					want, err := floorMulDiv(left, p.N, p.D)
-					if err != nil {
-						return nil, 0, 0, err
-					}
-					g = legal(s, want)
-					for g > 0 {
-						if b, err = ceilMulDiv(g, p.D, p.N); err != nil {
-							return nil, 0, 0, err
-						}
-						if b <= left {
-							break
-						}
-						g = legal(s, g-1)
-					}
-				}
-				if s.Pool && b < s.MinLot {
-					g, b = 0, 0
-				}
-			}
-			if g == 0 && b == 0 {
+			if got == 0 {
 				continue
 			}
-			if s.Pool {
-				// The pool sells g of Quote and takes b of Base.
-				fills = append(fills, Fill{ID: s.ID, Pool: true, Sold: g, Got: b})
-			} else {
-				fills = append(fills, Fill{ID: s.ID, Sold: g, Got: b})
-			}
-			bidGot += b
-			left -= b
-			if left == 0 {
+			fills = append(fills, Fill{ID: s.ID, Pool: s.Pool, Sold: sold, Got: got})
+			bidBase += got
+			if left -= got; left == 0 {
 				break
 			}
 		}
-		if askBase == bidGot || askBase == 0 || bidGot == 0 {
-			if askBase == 0 || bidGot == 0 {
-				return nil, 0, 0, fmt.Errorf("no legal fill on one side at %d/%d", p.N, p.D)
-			}
+		if askBase == bidBase {
 			break
 		}
-		next := askBase
-		if bidGot < next {
-			next = bidGot
+		if volume = askBase; bidBase < volume {
+			volume = bidBase
 		}
-		if next == volume {
-			break
-		}
-		volume = next
 	}
-	var baseIn, baseOut, quoteIn, quoteOut uint64
+	if askBase == 0 {
+		return nil, 0, 0, fmt.Errorf("no legal fill on one side")
+	}
+	var quoteIn, quoteOut uint64
 	for _, f := range fills {
 		if f.Ask {
-			baseIn += f.Sold
 			quoteOut += f.Got
 		} else {
 			quoteIn += f.Sold
-			baseOut += f.Got
 		}
-	}
-	if baseOut > baseIn {
-		shortBase = baseOut - baseIn
 	}
 	if quoteOut > quoteIn {
 		shortQuote = quoteOut - quoteIn
 	}
-	return fills, shortBase, shortQuote, nil
+	return fills, 0, shortQuote, nil
 }
 
 // RoundCoin is a coin a round spends: its outpoint (display txid) and what the
@@ -471,7 +595,9 @@ type Laid struct {
 // coins last. Its change fills the free slots (a whole fill's 2k+1, a pool's
 // 2j+2 and 2j+3), then the fee; a free slot left over holds a bare OP_RETURN of
 // nothing. The clearing output is last. Every order and pool is judged over the
-// result (CheckFill), so a layout the chain would refuse is an error here.
+// result (CheckFill), so a layout the chain would refuse is an error here; so
+// is a round whose orders and pools are paid more than they bring by more than
+// rounding (roundingAtoms), which the clearer's coins would have to cover.
 func BuildRound(r Round, genesis [32]byte) (*Laid, error) {
 	if len(r.Orders) == 0 {
 		return nil, fmt.Errorf("a round without a round order needs no clearer")
@@ -525,6 +651,9 @@ func BuildRound(r Round, genesis [32]byte) (*Laid, error) {
 	}
 	for i, pl := range r.Pools {
 		j := len(r.Orders) + 2*i
+		if pl.Pool.Base != r.Price.Base || pl.Pool.Quote != r.Price.Quote {
+			return nil, fmt.Errorf("pool %d is not of the round's market", i)
+		}
 		spk, err := pl.Pool.Script()
 		if err != nil {
 			return nil, err
@@ -546,6 +675,18 @@ func BuildRound(r Round, genesis [32]byte) (*Laid, error) {
 		add(pl.Pool.Base, x1, -1)
 		add(pl.Pool.Quote, y1, -1)
 		ins = append(ins, pl.BaseCoin, pl.QuoteCoin)
+	}
+	// What the orders and pools are paid beyond what they bring, the clearer
+	// adds, and it adds no more than rounding: a round short by more would pay
+	// its sides out of the clearer's coins.
+	short := func(a [32]byte) uint64 {
+		if v := balance[a]; v < 0 {
+			return uint64(-v)
+		}
+		return 0
+	}
+	if err := r.Price.checkShortfall(short(r.Price.Base), short(r.Price.Quote), len(r.Orders)+len(r.Pools)); err != nil {
+		return nil, err
 	}
 	for _, c := range r.Funding {
 		add(c.Asset, c.Value, 1)

@@ -2,6 +2,7 @@ package watcher
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
@@ -146,23 +147,39 @@ func (b *fakeBook) entry(id string) (CovEntry, bool) {
 // --- a fake chain ---------------------------------------------------------------
 
 // fakeChain returns a canned CovState per outpoint and a canned status per
-// transaction; Anchor answers anchor.
+// transaction; Anchor answers anchor. inputs names, per "txid:input", the
+// outpoint that input spends.
 type fakeChain struct {
 	hash   string
 	height int64
 	states map[string]CovState
 	txs    map[string]TxStatus
+	inputs map[string]string
+	errs   map[string]error // outpoints the node cannot be asked about
 	anchor AnchorTip
 }
 
 func newFakeChain() *fakeChain {
-	return &fakeChain{hash: "tip1", height: 100, states: map[string]CovState{}, txs: map[string]TxStatus{},
+	return &fakeChain{hash: "tip1", height: 100, states: map[string]CovState{}, txs: map[string]TxStatus{}, inputs: map[string]string{},
 		anchor: AnchorTip{Anchored: true, Height: 100, Status: "ok"}}
+}
+
+func (f *fakeChain) InputOutpoint(txid string, input uint32) (string, uint32, error) {
+	var prev string
+	var vout uint32
+	if _, err := fmt.Sscanf(strings.Replace(f.inputs[fmt.Sprintf("%s:%d", txid, input)], ":", " ", 1), "%s %d", &prev, &vout); err != nil {
+		return "", 0, fmt.Errorf("transaction %s input %d is not known", txid, input)
+	}
+	return prev, vout, nil
 }
 
 func (f *fakeChain) Tip() (string, int64, error) { return f.hash, f.height, nil }
 func (f *fakeChain) Inspect(txid string, vout uint32, _, _ string) (CovState, error) {
-	return f.states[fmt.Sprintf("%s:%d", txid, vout)], nil
+	op := fmt.Sprintf("%s:%d", txid, vout)
+	if err := f.errs[op]; err != nil {
+		return CovState{}, err
+	}
+	return f.states[op], nil
 }
 func (f *fakeChain) TxStatus(txid string) (TxStatus, error) { return f.txs[txid], nil }
 func (f *fakeChain) Anchor() (AnchorTip, error)             { return f.anchor, nil }
@@ -208,6 +225,7 @@ func (f *fakeChain) spend(t *testing.T, ins []spent, txid string, h int64, block
 			st.Remainder = RemainderOut{Present: true, Vout: uint32(2*k + 1), Value: in.locked - in.filled}
 		}
 		f.states[fmt.Sprintf("%s:%d", in.txid, in.vout)] = st
+		f.inputs[fmt.Sprintf("%s:%d", txid, k)] = fmt.Sprintf("%s:%d", in.txid, in.vout)
 	}
 	f.txs[txid] = TxStatus{InChain: true, Block: "blk_" + txid, Height: h, Confirmations: 1, BlockAnchor: blockAnchor, CertPresent: true, Certified: true}
 	return outs

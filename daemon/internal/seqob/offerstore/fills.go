@@ -212,8 +212,9 @@ func (s *Store) CovenantFills(pair *seqobv1.AssetPair, limit int) []CovenantFill
 // holding `size` atoms: where a partial fill rested it again (reRested true),
 // or, when a fill is undone, back where it rested before (reRested as it was
 // then). The order's terms, and so its signed bytes, are unchanged: the
-// covenant outpoint is outside them. Records no trade. No-op for a missing or
-// non-covenant entry.
+// covenant outpoint is outside them. Another maker's offer listed at that
+// outpoint leaves the book for it (followLocked). Records no trade. No-op for
+// a missing or non-covenant entry.
 func (s *Store) RepointCovenant(k Key, txid string, vout uint32, size uint64, reRested bool) error {
 	s.mu.Lock()
 	e, ok := s.entries[k]
@@ -224,8 +225,9 @@ func (s *Store) RepointCovenant(k Key, txid string, vout uint32, size uint64, re
 	no := proto.Clone(e.Offer).(*seqobv1.Offer)
 	offer.SetCovenantOutpoint(no, txid, vout)
 	// One order per outpoint: if another offer already lists the remainder, the
-	// rule decides which stands (outpoint.go).
-	gone, err := s.claimLocked(k, no)
+	// rule decides which stands (outpoint.go). The watcher followed this order
+	// here, so only its own maker's later offer stands against it.
+	gone, err := s.followLocked(k, no)
 	if err != nil {
 		ev := s.evictLocked(k)
 		s.mu.Unlock()

@@ -21,6 +21,14 @@
 // operator's choice on this testnet. A settler-change output at the surplus
 // would let a settler recoup; it is not built.
 //
+// A cross costs its makers nothing, so the cost per cross bounds nothing by
+// itself: one party posting both sides of many small crosses would be credited
+// both sides back and spend the settler's wallet. The run loop therefore
+// bounds what it spends: a FeeBudget caps the fees of any window
+// (BudgetBroadcaster counts each broadcast against it), a cross of one maker
+// with itself is not settled, and neither is one that moves less of the fee
+// asset than a floor (cmd/seqob-settler).
+//
 // Trust model (non-custodial). The settler never holds user funds and cannot
 // alter a payout. Every maker-facing output — asset, scriptPubKey, minimum value
 // — is fixed by that maker's own FILL leaf and re-checked by the script

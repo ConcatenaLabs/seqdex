@@ -226,6 +226,19 @@ func (c *rpcChain) Inspect(txid string, vout uint32, orderSPKHex, assetADisplay 
 	return st, nil
 }
 
+// InputOutpoint is the outpoint that input of txid spends, the transaction in a
+// block or in the mempool.
+func (c *rpcChain) InputOutpoint(txid string, input uint32) (string, uint32, error) {
+	var tx rawtx
+	if err := c.call(&tx, "getrawtransaction", txid, true); err != nil {
+		return "", 0, fmt.Errorf("getrawtransaction %s: %w", txid, err)
+	}
+	if uint64(input) >= uint64(len(tx.Vin)) || tx.Vin[input].TxID == "" {
+		return "", 0, fmt.Errorf("transaction %s has no input %d spending an output", txid, input)
+	}
+	return tx.Vin[input].TxID, tx.Vin[input].Vout, nil
+}
+
 // outputOf reads a decoded output as a FILL leaf reads it: an asset and value
 // the node shows are explicit, a missing one is a commitment.
 func outputOf(assetDisplay string, value json.Number, spkHex string) covenant.Output {

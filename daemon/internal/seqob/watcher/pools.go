@@ -25,6 +25,15 @@ import (
 // withdrawal holds them at 0 until it is final, then delists them. Every move
 // is kept, and when its transaction leaves the active chain (a Bitcoin-driven
 // reorg) the pool returns to the coins it rested at before it.
+//
+// The pool's program pairs a base coin with any quote coin at the pool's
+// script, and anyone can pay a coin to that script. So a fill of one listed
+// coin need not spend the other: the base coin may be filled beside a quote
+// coin the pool does not list, and the listed quote coin beside such a base
+// coin. Each listed coin is therefore followed by its own spend: the base coin
+// at input j to output 2j, the quote coin at input j+1 to output 2j+1, and a
+// coin the fill did not spend stays where it is. Neither a coin left unspent
+// nor a coin a stranger paid in takes the listing off the pool's own coins.
 
 // PoolBook is the part of the order book the pool follower moves.
 type PoolBook interface {
@@ -184,14 +193,23 @@ func (w *Watcher) reconcilePools(pb PoolBook, a AnchorTip, anchorKnown bool, st 
 		switch {
 		case xs.Unspent:
 			ys, err := readCoin(w.chain, s.coins.quoteTxid, s.coins.quoteVout, s.spk, s.pool.Quote)
-			if err != nil || !ys.Unspent {
-				// The quote coin is spent without the base coin: only the maker's
-				// withdrawal does that. Nothing can fill the pool now.
+			switch {
+			case err != nil:
 				pb.ReconcilePool(e.Key, 0)
-				continue
+			case ys.Unspent:
+				st.Live++
+				pb.ReconcilePool(e.Key, s.depth(xs.Value, ys.Value, e.Offer))
+			case ys.SpenderTxid != "" && !ys.SpenderConfirmed:
+				st.Pending++
+				pb.ReconcilePool(e.Key, 0)
+			case ys.Spender != nil:
+				// The quote coin is spent and the base coin is not: a fill beside
+				// another base coin at the pool's script, or the maker's withdrawal.
+				w.recordQuoteSpend(pb, e, s, xs.Value, ys.Spender, a, anchorKnown, st)
+			default:
+				st.Ghost++
+				pb.ReconcilePool(e.Key, 0)
 			}
-			st.Live++
-			pb.ReconcilePool(e.Key, s.depth(xs.Value, ys.Value, e.Offer))
 		case xs.SpenderTxid != "" && !xs.SpenderConfirmed:
 			st.Pending++
 			pb.ReconcilePool(e.Key, 0)
@@ -263,9 +281,33 @@ func (w *Watcher) recheckPool(pb PoolBook, e offerstore.PoolEntry, s poolSide, a
 	return true
 }
 
+// poolAgain reads output i of a spend as the pool resting again in asset: an
+// explicit output of it at the pool's script, without a nonce.
+func (s poolSide) poolAgain(outs []covenant.Output, i uint64, asset [32]byte) (uint64, bool) {
+	if i >= uint64(len(outs)) {
+		return 0, false
+	}
+	o := outs[i]
+	ok := o.AssetExplicit && o.ValueExplicit && o.Asset == asset && !o.HasNonce && string(o.Script) == string(s.spk)
+	return o.Value, ok
+}
+
+// roundPrice is the price of the clearing round outs belong to, if any.
+func roundPrice(outs []covenant.Output) *offerstore.RoundPrice {
+	if len(outs) > 0 {
+		if p, ok := covenant.ReadClearing(outs[len(outs)-1].Script); ok {
+			return &offerstore.RoundPrice{Base: displayOf(p.Base), Quote: displayOf(p.Quote), N: p.N, D: p.D}
+		}
+	}
+	return nil
+}
+
 // recordPoolSpend records a confirmed spend of a side's base coin: a fill that
-// re-creates the pool at 2j and 2j+1 (both offers move there), or anything
-// else, the maker's withdrawal (held at 0, delisted once final).
+// re-creates the pool at 2j and 2j+1, or anything else, the maker's withdrawal
+// (held at 0, delisted once final). A fill moves the base coin to 2j. It moves
+// the quote coin to 2j+1 only when the coin it spent at input j+1 is the one
+// this side lists; beside any other quote coin at the pool's script, the
+// listed quote coin is where it was.
 func (w *Watcher) recordPoolSpend(pb PoolBook, e offerstore.PoolEntry, s poolSide, sp *SpenderTx, a AnchorTip, anchorKnown bool, st *Stats) {
 	ts, err := w.chain.TxStatus(sp.Txid)
 	if err != nil || !ts.InChain {
@@ -274,17 +316,9 @@ func (w *Watcher) recordPoolSpend(pb PoolBook, e offerstore.PoolEntry, s poolSid
 	}
 	j := uint64(sp.Input)
 	outs := sp.Outputs
-	at := func(i uint64, asset [32]byte) (uint64, bool) {
-		if i >= uint64(len(outs)) {
-			return 0, false
-		}
-		o := outs[i]
-		ok := o.AssetExplicit && o.ValueExplicit && o.Asset == asset && !o.HasNonce && string(o.Script) == string(s.spk)
-		return o.Value, ok
-	}
 	path := covenant.PoolPath(sp.Witness)
-	x1, okx := at(2*j, s.pool.Base)
-	y1, oky := at(2*j+1, s.pool.Quote)
+	x1, okx := s.poolAgain(outs, 2*j, s.pool.Base)
+	y1, oky := s.poolAgain(outs, 2*j+1, s.pool.Quote)
 	step := &poolStep{prev: s.coins, spender: sp.Txid, required: w.required(e.Offer)}
 	m := offerstore.PoolMove{Pool: s.key, Txid: sp.Txid, Input: sp.Input, Block: ts.Block, Height: ts.Height,
 		State: offerstore.FillConfirmed}
@@ -294,26 +328,38 @@ func (w *Watcher) recordPoolSpend(pb PoolBook, e offerstore.PoolEntry, s poolSid
 		m.State = offerstore.FillFinal
 	}
 	if (path == "sell" || path == "buy") && okx && oky {
+		ys, err := readCoin(w.chain, s.coins.quoteTxid, s.coins.quoteVout, s.spk, s.pool.Quote)
+		if err != nil {
+			// Which quote coin the fill spent cannot be told now: the next pass asks again.
+			st.Errors++
+			pb.ReconcilePool(e.Key, 0)
+			return
+		}
+		quoteTxid, quoteVout, y, active := sp.Txid, uint32(2*j+1), y1, s.depth(x1, y1, e.Offer)
+		if paired := !ys.Unspent && ys.SpenderTxid == sp.Txid && ys.Spender != nil && uint64(ys.Spender.Input) == j+1; !paired {
+			// The fill took another quote coin: the listed one is as the chain
+			// shows it, and a later pass follows it if it was spent elsewhere.
+			quoteTxid, quoteVout, y, active = s.coins.quoteTxid, s.coins.quoteVout, 0, 0
+			if ys.Unspent {
+				y, active = ys.Value, s.depth(x1, ys.Value, e.Offer)
+			}
+		}
 		x0 := sp.PrevValue
-		m.Sell, m.X1, m.Y1 = path == "sell", x1, y1
+		m.Sell, m.X1, m.Y1 = path == "sell", x1, y
 		if m.Sell && x0 >= x1 {
 			m.Base = x0 - x1
 		} else if !m.Sell && x1 >= x0 {
 			m.Base = x1 - x0
 		}
-		if len(outs) > 0 {
-			if p, ok := covenant.ReadClearing(outs[len(outs)-1].Script); ok {
-				m.Price = &offerstore.RoundPrice{Base: displayOf(p.Base), Quote: displayOf(p.Quote), N: p.N, D: p.D}
-			}
-		}
+		m.Price = roundPrice(outs)
 		step.move = m
 		step.final = final
 		w.poolTracks[e.Key] = append(w.poolTracks[e.Key], step)
 		pb.RecordPoolMove(m)
 		st.PartialFill++
 		w.log.Printf("watcher: pool %s/%s FILL %s (%s %d base): rests again at %s:%d and %s:%d, %d base and %d quote",
-			e.Key.MakerPubkey, e.Key.OfferID, short(sp.Txid), path, m.Base, short(sp.Txid), 2*j, short(sp.Txid), 2*j+1, x1, y1)
-		pb.RepointPool(e.Key, sp.Txid, uint32(2*j), sp.Txid, uint32(2*j+1), s.depth(x1, y1, e.Offer))
+			e.Key.MakerPubkey, e.Key.OfferID, short(sp.Txid), path, m.Base, short(sp.Txid), 2*j, short(quoteTxid), quoteVout, x1, y)
+		pb.RepointPool(e.Key, sp.Txid, uint32(2*j), quoteTxid, quoteVout, active)
 		return
 	}
 	m.Withdrawn = true
@@ -328,4 +374,47 @@ func (w *Watcher) recordPoolSpend(pb PoolBook, e offerstore.PoolEntry, s poolSid
 			st.Errors++
 		}
 	}
+}
+
+// recordQuoteSpend records a confirmed spend of a side's quote coin while its
+// base coin, holding x, is unspent. The quote coin leaves only beside a base
+// coin at the input before it; when that is another base coin at the pool's
+// script and the spend re-creates the pool at that coin's 2j and 2j+1, it is a
+// fill: the quote coin rests again at 2j+1 and the listed base coin where it
+// was. Anything else is the maker's withdrawal of the quote coin, and the side
+// is held at 0.
+func (w *Watcher) recordQuoteSpend(pb PoolBook, e offerstore.PoolEntry, s poolSide, x uint64, sp *SpenderTx, a AnchorTip, anchorKnown bool, st *Stats) {
+	ts, err := w.chain.TxStatus(sp.Txid)
+	if err != nil || !ts.InChain || sp.Input == 0 || covenant.PoolPath(sp.Witness) != "pair" {
+		pb.ReconcilePool(e.Key, 0)
+		return
+	}
+	j := uint64(sp.Input) - 1
+	_, okx := s.poolAgain(sp.Outputs, 2*j, s.pool.Base)
+	y1, oky := s.poolAgain(sp.Outputs, 2*j+1, s.pool.Quote)
+	if !okx || !oky {
+		pb.ReconcilePool(e.Key, 0)
+		return
+	}
+	step := &poolStep{prev: s.coins, spender: sp.Txid, required: w.required(e.Offer)}
+	// A sell takes quote in and a buy pays it out; the base that moved did so on
+	// a coin this side does not list.
+	y0 := sp.PrevValue
+	m := offerstore.PoolMove{Pool: s.key, Txid: sp.Txid, Input: uint32(j), Block: ts.Block, Height: ts.Height,
+		Sell: y1 > y0, X1: x, Y1: y1, Price: roundPrice(sp.Outputs), State: offerstore.FillConfirmed}
+	if m.Quote = y0 - y1; m.Sell {
+		m.Quote = y1 - y0
+	}
+	depth, _, final := finality(ts, a, anchorKnown, step.required)
+	m.AnchorDepth = depth
+	if final {
+		m.State = offerstore.FillFinal
+	}
+	step.move, step.final = m, final
+	w.poolTracks[e.Key] = append(w.poolTracks[e.Key], step)
+	pb.RecordPoolMove(m)
+	st.PartialFill++
+	w.log.Printf("watcher: pool %s/%s FILL %s beside another base coin (%d quote): its quote coin rests again at %s:%d with %d, its base coin where it was",
+		e.Key.MakerPubkey, e.Key.OfferID, short(sp.Txid), m.Quote, short(sp.Txid), 2*j+1, y1)
+	pb.RepointPool(e.Key, s.coins.baseTxid, s.coins.baseVout, sp.Txid, uint32(2*j+1), s.depth(x, y1, e.Offer))
 }

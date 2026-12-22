@@ -122,8 +122,9 @@ func main() {
 			logger.Fatalf("bad -node-rpc %q: %v", *nodeRPC, err)
 		}
 		nodeHost, nodePort = h, p
-		// A covenant offer is admitted only if its outpoint is funded as advertised.
-		probe = watcher.SubmitProbe{Chain: watcher.NewRPCChain(nodeHost, nodePort, *nodeUser, *nodePass)}
+		// A covenant offer is admitted only if its outpoint is funded as advertised,
+		// and is not a listed order's remainder named by another key.
+		probe = watcher.SubmitProbe{Chain: watcher.NewRPCChain(nodeHost, nodePort, *nodeUser, *nodePass), Book: store}
 		pegged, perr := watcher.PeggedAssetDisplay(nodeHost, nodePort, *nodeUser, *nodePass)
 		if perr != nil {
 			logger.Printf("pegged bitcoin unknown (%v); covenant offers labelled BTC are refused", perr)
@@ -146,7 +147,7 @@ func main() {
 		}
 		arcaOps = watcher.NewArcaRounds(strings.Split(ops, ","), genesis)
 		vcfg.ListResting = true
-		probe = watcher.Probes{Chain: chain, Resting: &watcher.RestingProbe{Ops: arcaOps, Chain: chain}}
+		probe = watcher.Probes{Chain: chain, Resting: &watcher.RestingProbe{Ops: arcaOps, Chain: chain}, Book: store}
 	}
 	v := validator.New(vcfg, probe)
 

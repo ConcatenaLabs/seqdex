@@ -721,7 +721,9 @@ func (s *Store) Reopen(o *seqobv1.Offer, restoreActive uint64) error {
 		s.mu.Unlock()
 		return fmt.Errorf("offer %s/%s was cancelled by its maker; not reopened", k.MakerPubkey, k.OfferID)
 	}
-	gone, err := s.claimLocked(k, o)
+	// A covenant order comes back at the outpoint the watcher followed it from:
+	// another maker's offer listed there since is not the order (followLocked).
+	gone, err := s.followLocked(k, o)
 	if err != nil {
 		s.mu.Unlock()
 		return fmt.Errorf("offer %s/%s not reopened: %w", k.MakerPubkey, k.OfferID, err)
