@@ -100,6 +100,13 @@ func (s *service) start() (*grpc.Server, error) {
 		grpcConfig = append(grpcConfig, grpc.Creds(creds))
 	}
 
+	if s.config.insecure() && !s.config.loopbackOnly() {
+		log.Warnf(
+			"service: listening on %s without TLS; the wallet API has no authentication",
+			s.config.address(),
+		)
+	}
+
 	grpcServer := grpc.NewServer(grpcConfig...)
 
 	walletHandler := grpc_handler.NewWalletHandler(s.appConfig.WalletService())

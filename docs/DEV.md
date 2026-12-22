@@ -159,7 +159,7 @@ OCEAN_DATADIR=<datadir> \
 - Leave `OCEAN_ESPLORA_URL` unset for node-RPC-only operation; the elements
   scanner polls the node tip every ~2s.
 - Networks: `sequentia` | `sequentia-testnet` (default) | `sequentia-regtest`.
-- Default gRPC port: `18000`.
+- Default gRPC listen address: `127.0.0.1:18000`. Set `OCEAN_LISTEN_HOST=0.0.0.0` when another container dials this process. With TLS off, a bind that is not loopback logs a warning: the API has no authentication.
 
 Verified flow: GenSeed -> CreateWallet -> Unlock -> CreateAccount ->
 DeriveAddresses -> fund the derived `bcrt1...` address from the node -> the

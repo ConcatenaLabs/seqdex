@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/aejkcs50/seqdex/wallet/pkg/wallet"
+	path "github.com/aejkcs50/seqdex/wallet/pkg/wallet/derivation-path"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
@@ -15,8 +17,6 @@ import (
 	"github.com/vulpemventures/go-elements/psetv2"
 	"github.com/vulpemventures/go-elements/taproot"
 	"github.com/vulpemventures/go-elements/transaction"
-	"github.com/aejkcs50/seqdex/wallet/pkg/wallet"
-	path "github.com/aejkcs50/seqdex/wallet/pkg/wallet/derivation-path"
 )
 
 type SignTransactionArgs struct {
@@ -206,8 +206,11 @@ func (w *Wallet) SignPset(args SignPsetArgs) (string, error) {
 type SignTaprootArgs struct {
 	PsetBase64        string
 	DerivationPathMap map[string]string
-	GenesisBlockHash  string
-	SighashType       txscript.SigHashType
+	// InputsToSign, when set, names the only inputs to sign, by index, each
+	// with the derivation path of its signing key. DerivationPathMap is ignored.
+	InputsToSign     map[uint32]string
+	GenesisBlockHash string
+	SighashType      txscript.SigHashType
 }
 
 func (a SignTaprootArgs) validate() error {
@@ -222,9 +225,6 @@ func (a SignTaprootArgs) validate() error {
 		}
 	}
 
-	if len(a.DerivationPathMap) <= 0 {
-		return ErrMissingDerivationPaths
-	}
 	if len(a.GenesisBlockHash) <= 0 {
 		return fmt.Errorf("missing genesis block hash")
 	}
@@ -232,23 +232,45 @@ func (a SignTaprootArgs) validate() error {
 		return fmt.Errorf("invalid genesis block hash: %s", err)
 	}
 
-	for script, pathStr := range a.DerivationPathMap {
-		derivationPath, err := path.ParseDerivationPath(pathStr)
-		if err != nil {
-			return fmt.Errorf(
-				"invalid derivation path '%s' for script '%s': %v",
-				pathStr, script, err,
-			)
+	// InputsToSign names the only inputs to sign, by index. The script map
+	// would also sign any other input whose prevout script the author copied
+	// from a coin of the wallet.
+	if len(a.InputsToSign) > 0 {
+		for index, pathStr := range a.InputsToSign {
+			if int(index) >= len(ptx.Inputs) {
+				return fmt.Errorf("input index %d out of range", index)
+			}
+			if err := validateTaprootPath(pathStr, fmt.Sprintf("input %d", index)); err != nil {
+				return err
+			}
 		}
-		err = checkDerivationPath(derivationPath)
-		if err != nil {
-			return fmt.Errorf(
-				"invalid derivation path '%s' for script '%s': %v",
-				pathStr, script, err,
-			)
+		return nil
+	}
+	if len(a.DerivationPathMap) <= 0 {
+		return ErrMissingDerivationPaths
+	}
+
+	for script, pathStr := range a.DerivationPathMap {
+		if err := validateTaprootPath(pathStr, fmt.Sprintf("script '%s'", script)); err != nil {
+			return err
 		}
 	}
 
+	return nil
+}
+
+func validateTaprootPath(pathStr, what string) error {
+	derivationPath, err := path.ParseDerivationPath(pathStr)
+	if err != nil {
+		return fmt.Errorf(
+			"invalid derivation path '%s' for %s: %v", pathStr, what, err,
+		)
+	}
+	if err := checkDerivationPath(derivationPath); err != nil {
+		return fmt.Errorf(
+			"invalid derivation path '%s' for %s: %v", pathStr, what, err,
+		)
+	}
 	return nil
 }
 
@@ -266,6 +288,23 @@ func (w *Wallet) SignTaproot(args SignTaprootArgs) (string, error) {
 	}
 
 	ptx, _ := psetv2.NewPsetFromBase64(args.PsetBase64)
+	if len(args.InputsToSign) > 0 {
+		indexes := make([]int, 0, len(args.InputsToSign))
+		for index := range args.InputsToSign {
+			indexes = append(indexes, int(index))
+		}
+		sort.Ints(indexes)
+		for _, i := range indexes {
+			err := w.signTaprootInput(
+				ptx, i, args.InputsToSign[uint32(i)], args.SighashType, args.genesisBlockHash(),
+			)
+			if err != nil {
+				return "", err
+			}
+		}
+		return ptx.ToBase64()
+	}
+
 	for i, in := range ptx.Inputs {
 		path, ok := args.DerivationPathMap[hex.EncodeToString(in.GetUtxo().Script)]
 		if ok {
