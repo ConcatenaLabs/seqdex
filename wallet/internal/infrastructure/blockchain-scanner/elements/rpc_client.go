@@ -128,6 +128,9 @@ func (c *rpcClient) handleRPCRequest(
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		// Drop pooled idle keep-alive sockets after a timeout or transport error so the
+		// next retry dials a fresh connection rather than reusing a half-open one.
+		c.httpClient.CloseIdleConnections()
 		if ctx.Err() != nil {
 			err = fmt.Errorf("method %s: request timed out after %ds", method, c.timeout)
 		}
@@ -137,6 +140,10 @@ func (c *rpcClient) handleRPCRequest(
 
 	data, err := ioutil.ReadAll(resp.Body)
 	if err != nil {
+		c.httpClient.CloseIdleConnections()
+		if ctx.Err() != nil {
+			err = fmt.Errorf("method %s: request timed out after %ds", method, c.timeout)
+		}
 		return
 	}
 	if resp.StatusCode != http.StatusOK {

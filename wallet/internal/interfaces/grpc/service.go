@@ -15,6 +15,7 @@ import (
 	log "github.com/sirupsen/logrus"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
 
 var (
@@ -124,6 +125,7 @@ func (s *service) start() (*grpc.Server, error) {
 	pb.RegisterTransactionServiceServer(grpcServer, txHandler)
 	pb.RegisterRecoveryServiceServer(grpcServer, grpc_handler.NewRecoveryHandler(s.appConfig.TransactionService()))
 	pb.RegisterNotificationServiceServer(grpcServer, notifyHandler)
+	healthpb.RegisterHealthServer(grpcServer, newHealthServer(s.appConfig.BlockchainScanner(), s.chCloseStreamConnections))
 	s.log("registered account handler on public interface")
 	s.log("registered transaction handler on public interface")
 	s.log("registered notification handler on public interface")

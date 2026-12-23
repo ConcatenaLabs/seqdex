@@ -1,6 +1,7 @@
 package elements_scanner
 
 import (
+	"fmt"
 	"sync"
 	"time"
 )
@@ -85,7 +86,7 @@ func (c *boundedCache[K, V]) len() int {
 // getOrLoad answers from the cache, or calls load once for every caller that
 // asks for k while it runs, and keeps what it gives unless it fails or keep says
 // no (an answer that may still change, such as a block not found yet).
-func (c *boundedCache[K, V]) getOrLoad(k K, load func() (V, error), keep func(V) bool) (V, error) {
+func (c *boundedCache[K, V]) getOrLoad(k K, load func() (V, error), keep func(V) bool) (res V, retErr error) {
 	if v, ok := c.get(k); ok {
 		return v, nil
 	}
@@ -100,6 +101,17 @@ func (c *boundedCache[K, V]) getOrLoad(k K, load func() (V, error), keep func(V)
 	gen := c.gen
 	c.mu.Unlock()
 
+	defer func() {
+		if r := recover(); r != nil {
+			l.err = fmt.Errorf("cache load panic: %v", r)
+			retErr = l.err
+		}
+		c.mu.Lock()
+		delete(c.loading, k)
+		c.mu.Unlock()
+		close(l.done)
+	}()
+
 	l.v, l.err = load()
 	c.mu.Lock()
 	stale := c.gen != gen
@@ -107,9 +119,5 @@ func (c *boundedCache[K, V]) getOrLoad(k K, load func() (V, error), keep func(V)
 	if l.err == nil && !stale && (keep == nil || keep(l.v)) {
 		c.put(k, l.v)
 	}
-	c.mu.Lock()
-	delete(c.loading, k)
-	c.mu.Unlock()
-	close(l.done)
 	return l.v, l.err
 }

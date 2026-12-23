@@ -125,7 +125,11 @@ func (r *headersRepo) LatestBlockLocator(
 	if err != nil {
 		return nil, err
 	}
-	tipHash, err := chainhash.NewHashFromStr(resp.(string))
+	hashStr, ok := resp.(string)
+	if !ok {
+		return nil, fmt.Errorf("getbestblockhash gave %T", resp)
+	}
+	tipHash, err := chainhash.NewHashFromStr(hashStr)
 	if err != nil {
 		return nil, err
 	}
@@ -239,7 +243,10 @@ func (r *headersRepo) loadHashByHeight(
 		return nil, err
 	}
 
-	hash := resp.(string)
+	hash, ok := resp.(string)
+	if !ok {
+		return nil, fmt.Errorf("getblockhash %d gave %T", height, resp)
+	}
 	return chainhash.NewHashFromStr(hash)
 }
 
@@ -377,7 +384,10 @@ func (r *headersRepo) chainTipHash() (*chainhash.Hash, uint32, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	hashStr := resp.(string)
+	hashStr, ok := resp.(string)
+	if !ok {
+		return nil, 0, fmt.Errorf("getbestblockhash gave %T", resp)
+	}
 	ch, err := chainhash.NewHashFromStr(hashStr)
 	if err != nil {
 		return nil, 0, err

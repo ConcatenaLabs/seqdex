@@ -429,11 +429,23 @@ func (ws *WalletService) RestoreWallet(
 	})
 }
 
+type scannerHealthChecker interface {
+	ScannerHealth() (bool, string)
+}
+
 func (ws *WalletService) GetStatus(_ context.Context) WalletStatus {
+	synced := ws.isSynced()
+	if synced {
+		if hc, ok := ws.bcScanner.(scannerHealthChecker); ok {
+			if healthy, _ := hc.ScannerHealth(); !healthy {
+				synced = false
+			}
+		}
+	}
 	return WalletStatus{
 		IsInitialized: ws.isInitialized(),
 		IsUnlocked:    ws.isUnlocked(),
-		IsSynced:      ws.isSynced(),
+		IsSynced:      synced,
 	}
 }
 

@@ -36,7 +36,10 @@ type service struct {
 	// tip, when set, gives the node's tip height in place of the headers repository (tests)
 	tip func() (uint32, error)
 	// checkpoints: each account's scanned height as the last run saved it (CheckpointFile)
-	checkpoints map[string]uint32
+	checkpoints      map[string]uint32
+	startedAt        time.Time
+	healthStallAfter time.Duration
+	clock            func() time.Time
 }
 
 type ServiceArgs struct {
@@ -117,6 +120,7 @@ func NewElementsScanner(args ServiceArgs) (ports.BlockchainScanner, error) {
 		headersRepo: headersDb,
 		lock:        lock,
 		quit:        make(chan struct{}),
+		startedAt:   time.Now(),
 	}, nil
 }
 
@@ -374,7 +378,10 @@ func (s *service) BroadcastTransaction(txHex string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	txid := resp.(string)
+	txid, ok := resp.(string)
+	if !ok {
+		return "", fmt.Errorf("sendrawtransaction gave %T", resp)
+	}
 	return txid, nil
 }
 

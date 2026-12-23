@@ -6,22 +6,21 @@ import (
 
 type scanRequestQueue struct {
 	requests []*ScanRequest
-	locker   sync.Locker
-	cond     sync.Cond
+	mu       sync.Mutex
+	cond     *sync.Cond
 }
 
 func newScanRequestQueue() *scanRequestQueue {
-
-	return &scanRequestQueue{
+	q := &scanRequestQueue{
 		requests: make([]*ScanRequest, 0),
-		locker:   new(sync.Mutex),
-		cond:     sync.Cond{L: &sync.Mutex{}},
 	}
+	q.cond = sync.NewCond(&q.mu)
+	return q
 }
 
 func (queue *scanRequestQueue) dequeueAtHeight(height uint32) []*ScanRequest {
-	queue.locker.Lock()
-	defer queue.locker.Unlock()
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
 
 	var selected []*ScanRequest // requests starting at hash
 	var remain []*ScanRequest   // remaining requests
@@ -38,16 +37,42 @@ func (queue *scanRequestQueue) dequeueAtHeight(height uint32) []*ScanRequest {
 }
 
 func (queue *scanRequestQueue) enqueue(req *ScanRequest) {
-	queue.locker.Lock()
-	defer queue.locker.Unlock()
-	defer queue.cond.Signal()
-
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
 	queue.requests = append(queue.requests, req)
+	queue.cond.Signal()
+}
+
+func (queue *scanRequestQueue) broadcast() {
+	queue.mu.Lock()
+	queue.cond.Broadcast()
+	queue.mu.Unlock()
+}
+
+// waitUntilReady blocks until the queue has at least one request or quit is closed.
+// Returns false when quit is closed.
+func (queue *scanRequestQueue) waitUntilReady(quit <-chan struct{}) bool {
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
+	for len(queue.requests) == 0 {
+		select {
+		case <-quit:
+			return false
+		default:
+		}
+		queue.cond.Wait()
+	}
+	select {
+	case <-quit:
+		return false
+	default:
+		return true
+	}
 }
 
 func (queue *scanRequestQueue) peek() *ScanRequest {
-	queue.locker.Lock()
-	defer queue.locker.Unlock()
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
 
 	// the request with the lowest start height, so a pass takes every request
 	// at or above it as it reaches their heights
@@ -61,14 +86,14 @@ func (queue *scanRequestQueue) peek() *ScanRequest {
 }
 
 func (queue *scanRequestQueue) len() int {
-	queue.locker.Lock()
-	defer queue.locker.Unlock()
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
 	return len(queue.requests)
 }
 
 func (queue *scanRequestQueue) isEmpty() bool {
-	queue.locker.Lock()
-	defer queue.locker.Unlock()
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
 
 	return len(queue.requests) == 0
 }
@@ -76,8 +101,8 @@ func (queue *scanRequestQueue) isEmpty() bool {
 // lowestHeight returns a value while holding the queue lock. Unlike peek, it
 // does not expose a request that a worker can subsequently dequeue and mutate.
 func (queue *scanRequestQueue) lowestHeight() (uint32, bool) {
-	queue.locker.Lock()
-	defer queue.locker.Unlock()
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
 	var lowest uint32
 	for i, r := range queue.requests {
 		if i == 0 || r.StartHeight < lowest {
