@@ -282,6 +282,9 @@ func (e *Executor) legCommand(n *NormOrder, take uint64) (args []string, stateFi
 		} else {
 			// The two keys reach seqob-cli in its environment (childEnv), never on its command line.
 		}
+		if c.StateDir != "" {
+			args = append(args, "-broadcast-log", filepath.Join(c.StateDir, "broadcasts.json"))
+		}
 		resume = "same-chain lift is a single co-signed tx: nothing to refund on failure"
 
 	default:

@@ -7,14 +7,14 @@ import (
 	"sort"
 	"sync"
 
-	log "github.com/sirupsen/logrus"
-	"github.com/vulpemventures/go-elements/elementsutil"
-	"github.com/vulpemventures/go-elements/network"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/ports"
 	path "github.com/aejkcs50/seqdex/wallet/pkg/wallet/derivation-path"
 	"github.com/aejkcs50/seqdex/wallet/pkg/wallet/mnemonic"
 	singlesig "github.com/aejkcs50/seqdex/wallet/pkg/wallet/single-sig"
+	log "github.com/sirupsen/logrus"
+	"github.com/vulpemventures/go-elements/elementsutil"
+	"github.com/vulpemventures/go-elements/network"
 )
 
 const (

@@ -27,6 +27,7 @@ import (
 	seqobv1 "github.com/aejkcs50/seqdex/daemon/api-spec/protobuf/gen/seqob/v1"
 	"github.com/aejkcs50/seqdex/daemon/internal/seqob/client"
 	"github.com/aejkcs50/seqdex/daemon/internal/seqob/offer"
+	"github.com/aejkcs50/seqdex/daemon/internal/seqob/reorg"
 	"github.com/aejkcs50/seqdex/daemon/pkg/covenant"
 	"github.com/aejkcs50/seqdex/daemon/pkg/explorer/esplora"
 	"github.com/aejkcs50/seqdex/daemon/pkg/seqnet"
@@ -303,6 +304,7 @@ func cmdLift(args []string) {
 	takerPriv := envString(fs, "taker-priv", "SEQOB_TAKER_PRIV", "taker on-chain signing key (32-byte hex)")
 	takerBlinding := envString(fs, "taker-blinding", "SEQOB_TAKER_BLINDING", "taker on-chain blinding key (32-byte hex)")
 	takerKeyFile := fs.String("taker-key-file", "", "a file holding the taker's two keys (taker-key makes one): kept off the command line")
+	broadcastLog := fs.String("broadcast-log", "", "optional JSON file where broadcast lift txs are recorded for reorg rebroadcasting")
 	confidential := fs.Bool("confidential", false, "build a confidential (blinded) taker half; default explicit")
 	timeout := fs.Duration("timeout", 90*time.Second, "how long to await the maker co-sign")
 	_ = fs.Parse(args)
@@ -349,7 +351,7 @@ func cmdLift(args []string) {
 		}
 		*takerPriv, *takerBlinding = p, b
 	}
-	liftWallet := buildTakerWallet(*esploraURL, *netName, *takerPriv, *takerBlinding, *confidential)
+	liftWallet := buildTakerWallet(*esploraURL, *netName, *takerPriv, *takerBlinding, *confidential, *broadcastLog, *offerID)
 
 	takerKey := loadOrGenKey(*priv) // ephemeral E2E session key (distinct from the on-chain key)
 
@@ -428,7 +430,7 @@ func cmdLift(args []string) {
 
 // buildTakerWallet returns a real LiveWallet (over esplora) when the on-chain
 // flags are provided, else the in-memory StubWallet demo.
-func buildTakerWallet(esploraURL, netName, takerPriv, takerBlinding string, confidential bool) client.Wallet {
+func buildTakerWallet(esploraURL, netName, takerPriv, takerBlinding string, confidential bool, broadcastLog, offerID string) client.Wallet {
 	if esploraURL == "" || takerPriv == "" || takerBlinding == "" {
 		fmt.Println("(demo mode: in-memory StubWallet; pass -esplora -taker-priv -taker-blinding for a REAL lift)")
 		return &client.StubWallet{Name: "taker"}
@@ -441,6 +443,14 @@ func buildTakerWallet(esploraURL, netName, takerPriv, takerBlinding string, conf
 	rb := client.NewRealBackend(net, mustHex32(takerPriv, "taker-priv"), mustHex32(takerBlinding, "taker-blinding"))
 	rb.FetchUtxos = svc.GetUnspents
 	rb.BroadcastFn = svc.BroadcastTransaction
+	rb.UnconfirmedAncestorSet = client.EsploraUnconfirmedAncestorSet(svc)
+	if broadcastLog != "" {
+		rb.OnBroadcast = func(txid, txHex string) {
+			if err := reorg.AppendBroadcastFile(broadcastLog, txid, txHex, "lift:"+offerID); err != nil {
+				fmt.Printf("warning: record broadcast tx %s in %s: %v\n", txid, broadcastLog, err)
+			}
+		}
+	}
 	rb.RejectedTxSink = func(txHex string) {
 		path := filepath.Join(os.TempDir(), fmt.Sprintf("seqob-rejected-%d.hex", time.Now().UnixNano()))
 		if err := os.WriteFile(path, []byte(txHex+"\n"), 0o600); err == nil {
