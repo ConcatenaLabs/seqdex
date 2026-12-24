@@ -18,6 +18,9 @@ type walletInmemoryStore struct {
 }
 
 type walletRepository struct {
+	done             chan struct{}
+	closeOnce        sync.Once
+	closed           bool
 	store            *walletInmemoryStore
 	chEvents         chan domain.WalletEvent
 	externalChEvents chan domain.WalletEvent
@@ -30,6 +33,7 @@ func NewWalletRepository() domain.WalletRepository {
 
 func newWalletRepository() *walletRepository {
 	return &walletRepository{
+		done: make(chan struct{}),
 		store: &walletInmemoryStore{
 			lock: &sync.RWMutex{},
 		},
@@ -251,7 +255,19 @@ func (r *walletRepository) publishEvent(event domain.WalletEvent) {
 	r.chLock.Lock()
 	defer r.chLock.Unlock()
 
-	r.chEvents <- event
+	if r.closed {
+		return
+	}
+	select {
+	case <-r.done:
+		return
+	default:
+	}
+	select {
+	case <-r.done:
+		return
+	case r.chEvents <- event:
+	}
 	// send over channel without blocking in case nobody is listening.
 	select {
 	case r.externalChEvents <- event:
@@ -267,6 +283,12 @@ func (r *walletRepository) reset() {
 }
 
 func (r *walletRepository) close() {
-	close(r.chEvents)
-	close(r.externalChEvents)
+	r.closeOnce.Do(func() {
+		close(r.done)
+		r.chLock.Lock()
+		r.closed = true
+		close(r.chEvents)
+		close(r.externalChEvents)
+		r.chLock.Unlock()
+	})
 }

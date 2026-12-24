@@ -15,6 +15,9 @@ type txInmemoryStore struct {
 }
 
 type txRepository struct {
+	done             chan struct{}
+	closeOnce        sync.Once
+	closed           bool
 	store            *txInmemoryStore
 	chEvents         chan domain.TransactionEvent
 	externalChEvents chan domain.TransactionEvent
@@ -27,6 +30,7 @@ func NewTransactionRepository() domain.TransactionRepository {
 
 func newTransactionRepository() *txRepository {
 	return &txRepository{
+		done: make(chan struct{}),
 		store: &txInmemoryStore{
 			txs:  make(map[string]*domain.Transaction),
 			lock: &sync.RWMutex{},
@@ -146,7 +150,19 @@ func (r *txRepository) publishEvent(event domain.TransactionEvent) {
 	r.chLock.Lock()
 	defer r.chLock.Unlock()
 
-	r.chEvents <- event
+	if r.closed {
+		return
+	}
+	select {
+	case <-r.done:
+		return
+	default:
+	}
+	select {
+	case <-r.done:
+		return
+	case r.chEvents <- event:
+	}
 	// send over channel without blocking in case nobody is listening.
 	select {
 	case r.externalChEvents <- event:
@@ -162,8 +178,14 @@ func (r *txRepository) reset() {
 }
 
 func (r *txRepository) close() {
-	close(r.chEvents)
-	close(r.externalChEvents)
+	r.closeOnce.Do(func() {
+		close(r.done)
+		r.chLock.Lock()
+		r.closed = true
+		close(r.chEvents)
+		close(r.externalChEvents)
+		r.chLock.Unlock()
+	})
 }
 
 func (r *txRepository) ListTransactions(ctx context.Context, filters ...domain.TransactionFilter) ([]*domain.Transaction, error) {

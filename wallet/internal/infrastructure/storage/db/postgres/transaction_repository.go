@@ -17,6 +17,9 @@ var (
 )
 
 type txRepositoryPg struct {
+	done             chan struct{}
+	closeOnce        sync.Once
+	closed           bool
 	pgxPool          *pgxpool.Pool
 	querier          *queries.Queries
 	chLock           *sync.Mutex
@@ -32,6 +35,7 @@ func NewTxRepositoryPgImpl(
 
 func newTxRepositoryPgImpl(pgxPool *pgxpool.Pool) *txRepositoryPg {
 	return &txRepositoryPg{
+		done:             make(chan struct{}),
 		pgxPool:          pgxPool,
 		querier:          queries.New(pgxPool),
 		chLock:           &sync.Mutex{},
@@ -156,7 +160,19 @@ func (t *txRepositoryPg) publishEvent(event domain.TransactionEvent) {
 	t.chLock.Lock()
 	defer t.chLock.Unlock()
 
-	t.chEvents <- event
+	if t.closed {
+		return
+	}
+	select {
+	case <-t.done:
+		return
+	default:
+	}
+	select {
+	case <-t.done:
+		return
+	case t.chEvents <- event:
+	}
 	// send over channel without blocking in case nobody is listening.
 	select {
 	case t.externalChEvents <- event:
@@ -165,8 +181,14 @@ func (t *txRepositoryPg) publishEvent(event domain.TransactionEvent) {
 }
 
 func (t *txRepositoryPg) close() {
-	close(t.chEvents)
-	close(t.externalChEvents)
+	t.closeOnce.Do(func() {
+		close(t.done)
+		t.chLock.Lock()
+		t.closed = true
+		close(t.chEvents)
+		close(t.externalChEvents)
+		t.chLock.Unlock()
+	})
 }
 
 func (t *txRepositoryPg) updateTx(

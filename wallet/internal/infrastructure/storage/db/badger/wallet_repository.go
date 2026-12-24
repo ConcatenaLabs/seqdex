@@ -56,7 +56,9 @@ type walletRepository struct {
 	// beforeWrite, when set, is called before committing a write to Badger (tests).
 	beforeWrite func() error
 
-	closed bool // set by close, under lock
+	done      chan struct{}
+	closeOnce sync.Once
+	closed    bool // set by close, under lock
 
 	log func(format string, a ...interface{})
 }
@@ -75,7 +77,7 @@ func newWalletRepository(store *badgerhold.Store, stateFile string) *walletRepos
 	}
 	return &walletRepository{
 		store: store, stateFile: stateFile, chEvents: chEvents, externalChEvents: externalChEvents, lock: lock,
-		writeLock: make(chan struct{}, 1), log: logFn,
+		writeLock: make(chan struct{}, 1), done: make(chan struct{}), log: logFn,
 	}
 }
 
@@ -543,9 +545,18 @@ func (r *walletRepository) publishEvent(event domain.WalletEvent) {
 	if r.closed {
 		return
 	}
+	select {
+	case <-r.done:
+		return
+	default:
+	}
 
 	r.log("publish event %s", event.EventType)
-	r.chEvents <- event
+	select {
+	case <-r.done:
+		return
+	case r.chEvents <- event:
+	}
 
 	// send over channel without blocking in case nobody is listening.
 	select {
@@ -572,11 +583,17 @@ func (r *walletRepository) reset() {
 }
 
 func (r *walletRepository) close() {
-	r.store.Close()
-	// after any event being published now, and before any published later
-	r.lock.Lock()
-	r.closed = true
-	close(r.chEvents)
-	close(r.externalChEvents)
-	r.lock.Unlock()
+	r.closeOnce.Do(func() {
+		// Release a blocked publisher before taking its lock, then close channels
+		// while no publisher can send. Late publications observe done/closed and leave.
+		close(r.done)
+		r.lock.Lock()
+		r.closed = true
+		close(r.chEvents)
+		close(r.externalChEvents)
+		r.lock.Unlock()
+		if r.store != nil {
+			_ = r.store.Close()
+		}
+	})
 }

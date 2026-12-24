@@ -18,6 +18,9 @@ const (
 )
 
 type utxoRepositoryPg struct {
+	done             chan struct{}
+	closeOnce        sync.Once
+	closed           bool
 	pgxPool          *pgxpool.Pool
 	querier          *queries.Queries
 	chLock           *sync.Mutex
@@ -31,6 +34,7 @@ func NewUtxoRepositoryPgImpl(pgxPool *pgxpool.Pool) domain.UtxoRepository {
 
 func newUtxoRepositoryPgImpl(pgxPool *pgxpool.Pool) *utxoRepositoryPg {
 	return &utxoRepositoryPg{
+		done:             make(chan struct{}),
 		pgxPool:          pgxPool,
 		querier:          queries.New(pgxPool),
 		chLock:           &sync.Mutex{},
@@ -470,7 +474,19 @@ func (u *utxoRepositoryPg) publishEvent(event domain.UtxoEvent) {
 	u.chLock.Lock()
 	defer u.chLock.Unlock()
 
-	u.chEvents <- event
+	if u.closed {
+		return
+	}
+	select {
+	case <-u.done:
+		return
+	default:
+	}
+	select {
+	case <-u.done:
+		return
+	case u.chEvents <- event:
+	}
 	// send over channel without blocking in case nobody is listening.
 	select {
 	case u.externalChEvents <- event:
@@ -479,8 +495,14 @@ func (u *utxoRepositoryPg) publishEvent(event domain.UtxoEvent) {
 }
 
 func (u *utxoRepositoryPg) close() {
-	close(u.chEvents)
-	close(u.externalChEvents)
+	u.closeOnce.Do(func() {
+		close(u.done)
+		u.chLock.Lock()
+		u.closed = true
+		close(u.chEvents)
+		close(u.externalChEvents)
+		u.chLock.Unlock()
+	})
 }
 
 func (u *utxoRepositoryPg) spendUtxos(
