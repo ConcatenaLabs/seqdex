@@ -45,37 +45,62 @@ func SetHeavyRequestBound(n int, wait time.Duration) {
 	heavySlots = make(chan struct{}, n)
 }
 
+func callOrShutdownErr(ctx, shutdownCtx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if shutdownCtx != nil {
+		return shutdownCtx.Err()
+	}
+	return nil
+}
+
 // boundHeavy runs a heavy request once one of the slots is free. A request waits while its
 // caller is there, at most heavyWait; then it is refused, never left hanging.
 func boundHeavy(
 	ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler,
 ) (interface{}, error) {
-	if !heavyMethods[info.FullMethod] {
-		return handler(ctx, req)
+	return boundHeavyWithShutdown(nil)(ctx, req, info, handler)
+}
+
+func boundHeavyWithShutdown(shutdownCtx context.Context) grpc.UnaryServerInterceptor {
+	var shutdownDone <-chan struct{}
+	if shutdownCtx != nil {
+		shutdownDone = shutdownCtx.Done()
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, status.FromContextError(err).Err()
-	}
-	slots := heavySlots
-	select {
-	case slots <- struct{}{}:
-	default:
-		t := time.NewTimer(heavyWait)
+	return func(
+		ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler,
+	) (interface{}, error) {
+		if !heavyMethods[info.FullMethod] {
+			return handler(ctx, req)
+		}
+		if err := callOrShutdownErr(ctx, shutdownCtx); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+		slots := heavySlots
 		select {
 		case slots <- struct{}{}:
-			t.Stop()
-		case <-ctx.Done():
-			t.Stop()
-			return nil, status.FromContextError(ctx.Err()).Err()
-		case <-t.C:
-			return nil, status.Error(codes.ResourceExhausted, fmt.Sprintf(
-				"the wallet is busy: %d requests that read an account are running and this one waited %s; try again",
-				cap(slots), heavyWait))
+		default:
+			t := time.NewTimer(heavyWait)
+			select {
+			case slots <- struct{}{}:
+				t.Stop()
+			case <-ctx.Done():
+				t.Stop()
+				return nil, status.FromContextError(ctx.Err()).Err()
+			case <-shutdownDone:
+				t.Stop()
+				return nil, status.FromContextError(shutdownCtx.Err()).Err()
+			case <-t.C:
+				return nil, status.Error(codes.ResourceExhausted, fmt.Sprintf(
+					"the wallet is busy: %d requests that read an account are running and this one waited %s; try again",
+					cap(slots), heavyWait))
+			}
 		}
+		defer func() { <-slots }()
+		if err := callOrShutdownErr(ctx, shutdownCtx); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+		return handler(ctx, req)
 	}
-	defer func() { <-slots }()
-	if err := ctx.Err(); err != nil {
-		return nil, status.FromContextError(err).Err()
-	}
-	return handler(ctx, req)
 }
