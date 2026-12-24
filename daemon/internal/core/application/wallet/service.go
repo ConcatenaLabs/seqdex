@@ -754,6 +754,14 @@ func (s *Service) CompleteSwap(
 // Without a key here a maker refused every swap such a coin was selected for ("spends a
 // confidential coin but derives no blinding key"), and re-posted the offer to fail again.
 // Nil when the account's master blinding key is not known.
+// OwnBlindingKey returns the compressed SLIP-77 blinding pubkey for script in
+// account, preferring given when non-empty.
+func (s *Service) OwnBlindingKey(
+	ctx context.Context, account string, script, given []byte,
+) []byte {
+	return s.ownBlindingKey(ctx, account, script, given)
+}
+
 func (s *Service) ownBlindingKey(
 	ctx context.Context, account string, script, given []byte,
 ) []byte {

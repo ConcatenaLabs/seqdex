@@ -183,6 +183,9 @@ func main() {
 	levels := flag.Int("levels", 1, "samechain: ladder depth — quote this many price levels on this side from ONE process/account (level 0 = the configured price/size; each deeper level rests further from the touch and larger). Every level is a real co-signable offer of this maker")
 	levelBps := flag.Int("level-bps", 40, "samechain ladder: extra distance from the touch per level, in basis points of the quote amount")
 	levelGrowth := flag.Float64("level-growth", 1.12, "samechain ladder: size multiplier per level (deeper levels rest larger)")
+	mergeThreshold := flag.Int("merge-threshold", defaultMergeThreshold, "samechain: merge confirmed unlocked coins of an asset when their count exceeds this (0 disables)")
+	mergeBatch := flag.Int("merge-batch", defaultMergeBatch, "samechain: maximum coins merged into one consolidation transaction (2..100)")
+	mergeInterval := flag.Duration("merge-interval", defaultMergeInterval, "samechain: interval between change-coin consolidation passes")
 	mode := flag.String("mode", "samechain", "settlement mode: samechain | cross | restricted | gated | lightning | pureln | subasset | subasset-sell (cross = BTC<->asset on-chain HTLC; restricted = a restricted (OpenAMP) asset<->BTC through its policy server's swap HTLC, base the asset, -quote-amount the sats; gated = place a restricted asset in a gated order (a resting sell for -quote-asset, filled through its policy server with the maker away) and post it; lightning = asset<->BTC-over-LN submarine swap; pureln = BOTH legs over Lightning; subasset = the submarine's MIRROR: asset over Lightning + BTC on-chain HTLC, taker pays BTC on-chain and receives the asset over LN; subasset-sell = the same rails in the other direction, taker pays the asset over LN and receives BTC on-chain; base is the asset, quote is the BTC sentinel)")
 	// Cross-mode settlement wiring (pkg/xchain, no Ocean needed): the SEQ leg is
 	// funded from the Sequentia NODE wallet and the BTC leg is claimed into the
@@ -384,6 +387,18 @@ func main() {
 		return
 	}
 
+	if *mergeThreshold < 0 {
+		fatal("-merge-threshold must be >= 0")
+	}
+	if *mergeThreshold > 0 {
+		if *mergeBatch < 2 || *mergeBatch > maxMergeBatch {
+			fatal("-merge-batch must be between 2 and %d", maxMergeBatch)
+		}
+		if *mergeInterval <= 0 {
+			fatal("-merge-interval must be > 0")
+		}
+	}
+
 	// Reuse the proven Ocean settlement exactly like the daemon.
 	w, err := oceanwallet.NewService(*ocean)
 	if err != nil {
@@ -467,9 +482,14 @@ func main() {
 	rb := client.NewRealBackend(&net, makerKey.Serialize(), makerKey.Serialize())
 	// Every co-sign goes through the spent-coin guard: coins our own swaps spend are
 	// locked again first, so the wallet never hands one back while it still lists it.
+	// walletMu serializes coin locking between swap co-signs and background change-coin
+	// consolidation so they can never select or lock overlapping UTXOs.
 	guard := newSpentGuard()
+	var walletMu sync.Mutex
 	coinSpent := nodeCoinSpent(*nodeRPC)
 	rb.CompleteSwapFn = func(req *seqdexv1.SwapRequest, blind bool) (string, []swap.UnblindedInput, error) {
+		walletMu.Lock()
+		defer walletMu.Unlock()
 		signedPSET, utxos, err := guardedCompleteSwap(guard,
 			func(ctx context.Context, us []ports.Utxo) error {
 				return svc.Transaction().LockUtxos(ctx, *account, us)
@@ -526,22 +546,43 @@ func main() {
 		o.GetPair().GetBaseAsset(), o.GetPair().GetQuoteAsset(), o.GetOfferAmount(), o.GetOfferAsset(), o.GetWantAmount(), o.GetWantAsset(), *confidential, *msats)
 	fmt.Printf("  taker lifts with: -offer-id %s -maker-pubkey %s\n", o.GetOfferId(), makerPubHex)
 
-	serve(conn, makers, ladder, makerKey, wsURL, *expiry, guard)
+	mergeCfg := consolidateConfig{
+		Account:      *account,
+		FeeAsset:     *feeAsset,
+		Confidential: *confidential,
+		MsatsPerByte: *msats,
+		Threshold:    *mergeThreshold,
+		BatchSize:    *mergeBatch,
+		Interval:     *mergeInterval,
+	}
+	serve(conn, makers, ladder, makerKey, wsURL, *expiry, guard, svc, &walletMu, coinSpent, mergeCfg)
 }
 
 // serve is the maker's single-goroutine event loop: derive a per-lift E2E key on
 // lift_requested, then on the taker's couriered SwapRequest run the responder and
 // courier back the SwapAccept. A later swap_msg for the same session is the
 // taker's SwapComplete (the swap settled).
-func serve(conn *websocket.Conn, makers map[string]*client.Maker, ladder []*seqobv1.Offer, makerKey *btcec.PrivateKey, wsURL string, expiry time.Duration, guard *spentGuard) {
+func serve(
+	conn *websocket.Conn,
+	makers map[string]*client.Maker,
+	ladder []*seqobv1.Offer,
+	makerKey *btcec.PrivateKey,
+	wsURL string,
+	expiry time.Duration,
+	guard *spentGuard,
+	svc application.WalletService,
+	walletMu *sync.Mutex,
+	coinSpent func(ports.Utxo) (bool, error),
+	mergeCfg consolidateConfig,
+) {
 	crypters := make(map[string]*client.Crypter)
 	sessionCoins := make(map[string][]ports.Utxo) // session -> the coins its co-sign spends
 	accepted := make(map[string]bool)
-	// What "busy" means for this loop: a lift we have accepted and not yet settled.
+	// What "busy" means for this loop: a lift we have accepted and not yet settled,
+	// plus any active change-coin consolidation transaction.
 	// The shutdown drain reads this rather than guessing from log silence — a maker
 	// waiting on its counterparty is silent precisely when it must NOT be killed.
 	var serveMu sync.Mutex
-	setBusyFn(func() int { serveMu.Lock(); defer serveMu.Unlock(); return len(accepted) })
 	takes := make(map[string]uint64)               // session -> take_amount, for the settle-ack fill_base (B-1)
 	sessionMaker := make(map[string]*client.Maker) // session -> the ladder level it lifted
 	o := ladder[0]                                 // every level shares one expiry window; level 0 represents it
@@ -549,7 +590,38 @@ func serve(conn *websocket.Conn, makers map[string]*client.Maker, ladder []*seqo
 	// minutes is treated as abandoned (taker vanished after SwapAccept) so a
 	// stuck session can never pin a stale quote on the book forever.
 	var liveSessions, lastAccept atomic.Int64
+
+	var consolidator *coinConsolidator
+	if mergeCfg.Threshold > 0 && svc != nil {
+		mergeCtx, mergeCancel := context.WithCancel(context.Background())
+		defer mergeCancel()
+		setExitHook(mergeCancel)
+		consolidator = newCoinConsolidator(
+			mergeCfg,
+			svc,
+			guard,
+			walletMu,
+			func() bool {
+				return isDraining() || (liveSessions.Load() > 0 && time.Since(time.Unix(lastAccept.Load(), 0)) <= 10*time.Minute)
+			},
+			coinSpent,
+		)
+		go consolidator.Run(mergeCtx)
+	}
+
+	setBusyFn(func() int {
+		serveMu.Lock()
+		n := len(accepted)
+		serveMu.Unlock()
+		if consolidator != nil {
+			n += consolidator.inFlight()
+		}
+		return n
+	})
 	idle := func() bool {
+		if consolidator != nil && consolidator.inFlight() > 0 {
+			return false
+		}
 		return liveSessions.Load() == 0 || time.Since(time.Unix(lastAccept.Load(), 0)) > 10*time.Minute
 	}
 	armRequoteExit(o, idle)
