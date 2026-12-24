@@ -69,8 +69,14 @@ func utxoKeyOfIndexKey(k, prefix []byte) (domain.UtxoKey, bool) {
 }
 
 // indexUtxo writes or removes `utxo`'s index key as its state now is. `was` is the record
-// it replaces, if any, whose key is removed when it named another account.
+// it replaces, if any, whose key is removed when `utxo` is nil (deletion) or names another account.
 func indexUtxo(tx *badger.Txn, was, utxo *domain.Utxo) error {
+	if utxo == nil {
+		if was == nil || was.IsSpent() {
+			return nil
+		}
+		return tx.Delete(accountIndexKey(was.AccountName, was.Key()))
+	}
 	if was != nil && was.AccountName != utxo.AccountName {
 		if err := tx.Delete(accountIndexKey(was.AccountName, was.Key())); err != nil {
 			return err
@@ -125,7 +131,8 @@ func (s readSlots) take(ctx context.Context) (func(), error) {
 }
 
 // ensureAccountIndex indexes a store that has no index, or all of one when asked to: one pass
-// over its coins, before anything reads or writes them.
+// over its coins, before anything reads or writes them. It builds both the unspent-coin index
+// and the materialized per-account balances in the same pass.
 func (r *utxoRepository) ensureAccountIndex(rebuild bool) error {
 	db := r.store.Badger()
 	if !rebuild {
@@ -142,11 +149,27 @@ func (r *utxoRepository) ensureAccountIndex(rebuild bool) error {
 	}
 	start := time.Now()
 	log.Infof("utxo repository: indexing each account's unspent coins, once for this store")
-	if err := db.DropPrefix(accountIndexMarker, accountIndexPrefix); err != nil {
+	// Delete both completion markers durably before dropping prefix data so a crash
+	// mid-drop can never leave a surviving marker over partially dropped entries.
+	if err := db.Update(func(tx *badger.Txn) error {
+		if err := tx.Delete(accountIndexMarker); err != nil {
+			return err
+		}
+		return tx.Delete(accountBalanceMarker)
+	}); err != nil {
+		return err
+	}
+	if !db.Opts().InMemory {
+		if err := db.Sync(); err != nil {
+			return err
+		}
+	}
+	if err := db.DropPrefix(accountIndexPrefix, accountBalancePrefix); err != nil {
 		return err
 	}
 	batch := db.NewWriteBatch()
 	defer batch.Cancel()
+	balances := make(map[accountAssetKey]accountAssetBalance)
 	var records, unspent int
 	err := r.store.ForEach(nil, func(u *domain.Utxo) error {
 		records++
@@ -158,16 +181,34 @@ func (r *utxoRepository) ensureAccountIndex(rebuild bool) error {
 			return nil
 		}
 		unspent++
+		accumulateBalance(balances, u)
 		return batch.Set(accountIndexKey(u.AccountName, u.Key()), []byte{})
 	})
 	if err != nil {
 		return err
 	}
+	for k, entry := range balances {
+		if entry.count == 0 {
+			continue
+		}
+		if err := batch.Set(accountBalanceKey(k.account, k.asset), entry.encode()); err != nil {
+			return err
+		}
+	}
 	if err := batch.Flush(); err != nil {
 		return err
 	}
+	if !db.Opts().InMemory {
+		if err := db.Sync(); err != nil {
+			return err
+		}
+	}
+	now := []byte(time.Now().UTC().Format(time.RFC3339))
 	if err := db.Update(func(tx *badger.Txn) error {
-		return tx.Set(accountIndexMarker, []byte(time.Now().UTC().Format(time.RFC3339)))
+		if err := tx.Set(accountIndexMarker, now); err != nil {
+			return err
+		}
+		return tx.Set(accountBalanceMarker, now)
 	}); err != nil {
 		return err
 	}
@@ -315,14 +356,64 @@ func (r *utxoRepository) accountUtxos(
 	return utxos, nil
 }
 
-// write runs `fn` in the caller's transaction, or in one of its own, retried when it meets a
-// concurrent write of the same keys.
+// deleteKeysWithPrefix removes every key with `prefix` inside `tx`.
+func deleteKeysWithPrefix(tx *badger.Txn, prefix []byte) error {
+	opts := badger.DefaultIteratorOptions
+	opts.PrefetchValues = false
+	opts.Prefix = prefix
+	it := tx.NewIterator(opts)
+	var keys [][]byte
+	for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+		keys = append(keys, it.Item().KeyCopy(nil))
+	}
+	it.Close()
+	for _, k := range keys {
+		if err := tx.Delete(k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// takeWrite acquires the standalone write semaphore, respecting context cancellation.
+func (r *utxoRepository) takeWrite(ctx context.Context) (func(), error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		select {
+		case r.writeSem <- struct{}{}:
+			return func() { <-r.writeSem }, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	r.writeSem <- struct{}{}
+	return func() { <-r.writeSem }, nil
+}
+
+// write runs `fn` in the caller's transaction, or in one of its own, serialized across
+// standalone repository writes so concurrent updates to the same account's balance keys
+// do not collide, and retried if an external transaction conflicts on the same keys.
 func (r *utxoRepository) write(ctx context.Context, fn func(tx *badger.Txn) error) error {
+	if r.initErr != nil {
+		return r.initErr
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if tx, ok := ctx.Value("tx").(*badger.Txn); ok {
 		return fn(tx)
 	}
-	var err error
-	for attempt := 0; attempt < 5; attempt++ {
+	release, err := r.takeWrite(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	for attempt := 0; attempt < 10; attempt++ {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		err = r.store.Badger().Update(fn)
 		if !errors.Is(err, badger.ErrConflict) {
 			return err

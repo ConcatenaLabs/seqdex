@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
 	"github.com/dgraph-io/badger/v4"
@@ -20,13 +21,28 @@ type utxoRepository struct {
 	chEvents         chan domain.UtxoEvent
 	externalChEvents chan domain.UtxoEvent
 	lock             *sync.Mutex
+	writeSem         chan struct{}
 	reads            readSlots
+	initErr          error
 
 	log func(format string, a ...interface{})
 }
 
+// utxoWriteBatchSize caps the number of UTXOs mutated per BadgerDB write transaction
+// during batch operations so commits stay well below Badger's transaction size limit
+// while amortizing balance key updates.
+const utxoWriteBatchSize = 256
+
 func NewUtxoRepository(store *badgerhold.Store) domain.UtxoRepository {
-	return newUtxoRepository(store)
+	r := newUtxoRepository(store)
+	if err := r.ensureAccountIndex(rebuildAccountIndex); err != nil {
+		r.initErr = fmt.Errorf("utxo repository: initializing account index: %w", err)
+		log.WithError(err).Error("utxo repository: failed to initialize account index")
+	} else if err := r.ensureAccountBalances(); err != nil {
+		r.initErr = fmt.Errorf("utxo repository: initializing account balances: %w", err)
+		log.WithError(err).Error("utxo repository: failed to initialize account balances")
+	}
+	return r
 }
 
 func newUtxoRepository(store *badgerhold.Store) *utxoRepository {
@@ -37,7 +53,16 @@ func newUtxoRepository(store *badgerhold.Store) *utxoRepository {
 		format = fmt.Sprintf("utxo repository: %s", format)
 		log.Debugf(format, a...)
 	}
-	return &utxoRepository{store: store, chEvents: chEvents, externalChEvents: externalChEvents, lock: lock, reads: newReadSlots(), log: logFn, done: make(chan struct{})}
+	return &utxoRepository{
+		store:            store,
+		chEvents:         chEvents,
+		externalChEvents: externalChEvents,
+		lock:             lock,
+		writeSem:         make(chan struct{}, 1),
+		reads:            newReadSlots(),
+		log:              logFn,
+		done:             make(chan struct{}),
+	}
 }
 
 func (r *utxoRepository) AddUtxos(
@@ -122,19 +147,7 @@ func hasScript(u *domain.Utxo, scripts [][]byte) bool {
 func (r *utxoRepository) GetBalanceForAccount(
 	ctx context.Context, accountName string,
 ) (map[string]*domain.Balance, error) {
-	// summed as the coins are read: a balance holds no list of them
-	balance := make(map[string]*domain.Balance)
-	if err := r.eachAccountCoin(ctx, accountName, func(u *domain.Utxo) {
-		b, ok := balance[u.Asset]
-		if !ok {
-			b = &domain.Balance{}
-			balance[u.Asset] = b
-		}
-		b.AddUtxo(u)
-	}); err != nil {
-		return nil, err
-	}
-	return balance, nil
+	return r.readAccountBalance(ctx, accountName)
 }
 
 func (r *utxoRepository) SpendUtxos(
@@ -169,35 +182,71 @@ func (r *utxoRepository) UnlockUtxos(
 }
 
 // DeleteUtxosForAccount deletes every coin of the account, spent ones included, with its
-// index keys, in one transaction.
+// index and materialized balance keys. Standalone calls delete in bounded chunks so accounts
+// with many historical spent coins never exceed Badger's transaction limit, keeping index and
+// balance keys consistent after every committed chunk.
 func (r *utxoRepository) DeleteUtxosForAccount(
 	ctx context.Context, accountName string,
 ) error {
-	if err := ctx.Err(); err != nil {
-		return err
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
 	}
-	return r.write(ctx, func(tx *badger.Txn) error {
-		query := badgerhold.Where("AccountName").Eq(accountName)
-		if err := r.store.TxDeleteMatching(tx, &domain.Utxo{}, query); err != nil {
-			return err
-		}
-		prefix := accountIndexPrefixOf(accountName)
-		opts := badger.DefaultIteratorOptions
-		opts.PrefetchValues = false
-		opts.Prefix = prefix
-		it := tx.NewIterator(opts)
-		var keys [][]byte
-		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
-			keys = append(keys, it.Item().KeyCopy(nil))
-		}
-		it.Close()
-		for _, k := range keys {
-			if err := tx.Delete(k); err != nil {
+	if ctx != nil && ctx.Value("tx") != nil {
+		return r.write(ctx, func(tx *badger.Txn) error {
+			query := badgerhold.Where("AccountName").Eq(accountName)
+			if err := r.store.TxDeleteMatching(tx, &domain.Utxo{}, query); err != nil {
 				return err
 			}
+			if err := deleteKeysWithPrefix(tx, accountIndexPrefixOf(accountName)); err != nil {
+				return err
+			}
+			return deleteKeysWithPrefix(tx, accountBalancePrefixOf(accountName))
+		})
+	}
+
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
 		}
-		return nil
-	})
+		var done bool
+		if err := r.write(ctx, func(tx *badger.Txn) error {
+			done = false
+			query := badgerhold.Where("AccountName").Eq(accountName).Limit(utxoWriteBatchSize)
+			var batch []*domain.Utxo
+			if err := r.store.TxFind(tx, &batch, query); err != nil {
+				return err
+			}
+			if len(batch) > 0 {
+				if err := r.store.TxDeleteMatching(tx, &domain.Utxo{}, query); err != nil {
+					return err
+				}
+			}
+			if len(batch) < utxoWriteBatchSize {
+				if err := deleteKeysWithPrefix(tx, accountIndexPrefixOf(accountName)); err != nil {
+					return err
+				}
+				if err := deleteKeysWithPrefix(tx, accountBalancePrefixOf(accountName)); err != nil {
+					return err
+				}
+				done = true
+				return nil
+			}
+			for _, u := range batch {
+				if err := indexUtxo(tx, u, nil); err != nil {
+					return err
+				}
+				if err := balanceUtxo(tx, u, nil); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if done {
+			return nil
+		}
+	}
 }
 
 func (r *utxoRepository) GetEventChannel() chan domain.UtxoEvent {
@@ -207,287 +256,322 @@ func (r *utxoRepository) GetEventChannel() chan domain.UtxoEvent {
 func (r *utxoRepository) addUtxos(
 	ctx context.Context, utxos []*domain.Utxo,
 ) (int, error) {
-	count := 0
-	utxosInfo := make([]domain.UtxoInfo, 0)
-	for _, u := range utxos {
-		done, err := r.insertUtxo(ctx, u)
+	if len(utxos) == 0 {
+		return 0, nil
+	}
+	callerTx := ctx != nil && ctx.Value("tx") != nil
+	batchSize := utxoWriteBatchSize
+	if callerTx {
+		batchSize = len(utxos)
+	}
+	utxosInfo := make([]domain.UtxoInfo, 0, len(utxos))
+	publishCommitted := func() {
+		if len(utxosInfo) > 0 {
+			go r.publishEvent(domain.UtxoEvent{
+				EventType: domain.UtxoAdded,
+				Utxos:     utxosInfo,
+			})
+		}
+	}
+
+	for start := 0; start < len(utxos); start += batchSize {
+		if ctx != nil && ctx.Err() != nil {
+			if !callerTx {
+				publishCommitted()
+			}
+			return -1, ctx.Err()
+		}
+		end := start + batchSize
+		if end > len(utxos) {
+			end = len(utxos)
+		}
+		chunk := utxos[start:end]
+		added, err := r.insertUtxoChunk(ctx, chunk)
+		if !callerTx && errors.Is(err, badger.ErrTxnTooBig) && len(chunk) > 1 {
+			for _, u := range chunk {
+				done, singleErr := r.insertUtxo(ctx, u)
+				if singleErr != nil {
+					publishCommitted()
+					return -1, singleErr
+				}
+				if done {
+					utxosInfo = append(utxosInfo, u.Info())
+				}
+			}
+			continue
+		}
 		if err != nil {
+			if !callerTx {
+				publishCommitted()
+			}
 			return -1, err
 		}
-		if done {
-			count++
-			utxosInfo = append(utxosInfo, u.Info())
+		utxosInfo = append(utxosInfo, added...)
+	}
+
+	publishCommitted()
+	return len(utxosInfo), nil
+}
+
+func (r *utxoRepository) insertUtxoChunk(
+	ctx context.Context, chunk []*domain.Utxo,
+) ([]domain.UtxoInfo, error) {
+	var added []domain.UtxoInfo
+	err := r.write(ctx, func(tx *badger.Txn) error {
+		added = make([]domain.UtxoInfo, 0, len(chunk))
+		for _, u := range chunk {
+			if err := r.store.TxInsert(tx, u.Key().Hash(), *u); err != nil {
+				if errors.Is(err, badgerhold.ErrKeyExists) {
+					continue
+				}
+				return err
+			}
+			if err := indexUtxo(tx, nil, u); err != nil {
+				return err
+			}
+			if err := balanceUtxo(tx, nil, u); err != nil {
+				return err
+			}
+			added = append(added, u.Info())
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-
-	if count > 0 {
-		go r.publishEvent(domain.UtxoEvent{
-			EventType: domain.UtxoAdded,
-			Utxos:     utxosInfo,
-		})
-	}
-
-	return count, nil
+	return added, nil
 }
 
 func (r *utxoRepository) spendUtxos(
 	ctx context.Context, utxoKeys []domain.UtxoKey, txid string,
 ) (int, error) {
-	count := 0
-	utxosInfo := make([]domain.UtxoInfo, 0)
-	for _, key := range utxoKeys {
-		done, info, err := r.spendUtxo(ctx, key, txid)
-		if err != nil {
-			return -1, err
+	return r.mutateUtxos(ctx, utxoKeys, domain.UtxoSpent, func(u *domain.Utxo) (bool, error) {
+		if u.IsSpent() {
+			return false, nil
 		}
-		if done {
-			count++
-			utxosInfo = append(utxosInfo, *info)
+		if err := u.Spend(txid); err != nil {
+			return false, err
 		}
-	}
-	if count > 0 {
-		go r.publishEvent(domain.UtxoEvent{
-			EventType: domain.UtxoSpent,
-			Utxos:     utxosInfo,
-		})
-	}
-
-	return count, nil
+		return true, nil
+	})
 }
 
 func (r *utxoRepository) confirmSpendUtxos(
 	ctx context.Context, utxoKeys []domain.UtxoKey, status domain.UtxoStatus,
 ) (int, error) {
-	count := 0
-	utxosInfo := make([]domain.UtxoInfo, 0)
-	for _, key := range utxoKeys {
-		done, info, err := r.confirmSpendUtxo(ctx, key, status)
-		if err != nil {
-			return -1, err
+	return r.mutateUtxos(ctx, utxoKeys, domain.UtxoConfirmedSpend, func(u *domain.Utxo) (bool, error) {
+		if u.IsConfirmedSpent() {
+			return false, nil
 		}
-		if done {
-			count++
-			utxosInfo = append(utxosInfo, *info)
+		if err := u.ConfirmSpend(status); err != nil {
+			return false, err
 		}
-	}
-	if count > 0 {
-		go r.publishEvent(domain.UtxoEvent{
-			EventType: domain.UtxoConfirmedSpend,
-			Utxos:     utxosInfo,
-		})
-	}
-
-	return count, nil
+		return true, nil
+	})
 }
 
 func (r *utxoRepository) confirmUtxos(
 	ctx context.Context, utxoKeys []domain.UtxoKey, status domain.UtxoStatus,
 ) (int, error) {
-	count := 0
-	utxosInfo := make([]domain.UtxoInfo, 0)
-	for _, key := range utxoKeys {
-		done, info, err := r.confirmUtxo(ctx, key, status)
-		if err != nil {
-			return -1, err
+	return r.mutateUtxos(ctx, utxoKeys, domain.UtxoConfirmed, func(u *domain.Utxo) (bool, error) {
+		if u.IsConfirmed() {
+			return false, nil
 		}
-		if done {
-			count++
-			utxosInfo = append(utxosInfo, *info)
+		if err := u.Confirm(status); err != nil {
+			return false, err
 		}
-	}
-
-	if count > 0 {
-		go r.publishEvent(domain.UtxoEvent{
-			EventType: domain.UtxoConfirmed,
-			Utxos:     utxosInfo,
-		})
-	}
-
-	return count, nil
+		return true, nil
+	})
 }
 
 func (r *utxoRepository) lockUtxos(
 	ctx context.Context,
 	utxoKeys []domain.UtxoKey, timestamp, expiryTimestamp int64,
 ) (int, error) {
-	count := 0
-	utxosInfo := make([]domain.UtxoInfo, 0)
-	for _, key := range utxoKeys {
-		done, info, err := r.lockUtxo(ctx, key, timestamp, expiryTimestamp)
-		if err != nil {
-			return -1, err
+	return r.mutateUtxos(ctx, utxoKeys, domain.UtxoLocked, func(u *domain.Utxo) (bool, error) {
+		if u.IsLocked() {
+			return false, nil
 		}
-		if done {
-			count++
-			utxosInfo = append(utxosInfo, *info)
-		}
-	}
-
-	if count > 0 {
-		go r.publishEvent(domain.UtxoEvent{
-			EventType: domain.UtxoLocked,
-			Utxos:     utxosInfo,
-		})
-	}
-
-	return count, nil
+		u.Lock(timestamp, expiryTimestamp)
+		return true, nil
+	})
 }
 
 func (r *utxoRepository) unlockUtxos(
 	ctx context.Context, utxoKeys []domain.UtxoKey,
 ) (int, error) {
-	count := 0
-	utxosInfo := make([]domain.UtxoInfo, 0)
-	for _, key := range utxoKeys {
-		done, info, err := r.unlockUtxo(ctx, key)
+	return r.mutateUtxos(ctx, utxoKeys, domain.UtxoUnlocked, func(u *domain.Utxo) (bool, error) {
+		if !u.IsLocked() {
+			return false, nil
+		}
+		u.Unlock()
+		return true, nil
+	})
+}
+
+func (r *utxoRepository) mutateUtxos(
+	ctx context.Context,
+	utxoKeys []domain.UtxoKey,
+	eventType domain.UtxoEventType,
+	mutate func(u *domain.Utxo) (bool, error),
+) (int, error) {
+	if len(utxoKeys) == 0 {
+		return 0, nil
+	}
+	callerTx := ctx != nil && ctx.Value("tx") != nil
+	batchSize := utxoWriteBatchSize
+	if callerTx {
+		batchSize = len(utxoKeys)
+	}
+	utxosInfo := make([]domain.UtxoInfo, 0, len(utxoKeys))
+	publishCommitted := func() {
+		if len(utxosInfo) > 0 {
+			go r.publishEvent(domain.UtxoEvent{
+				EventType: eventType,
+				Utxos:     utxosInfo,
+			})
+		}
+	}
+
+	for start := 0; start < len(utxoKeys); start += batchSize {
+		if ctx != nil && ctx.Err() != nil {
+			if !callerTx {
+				publishCommitted()
+			}
+			return -1, ctx.Err()
+		}
+		end := start + batchSize
+		if end > len(utxoKeys) {
+			end = len(utxoKeys)
+		}
+		chunk := utxoKeys[start:end]
+		changed, err := r.mutateUtxoChunk(ctx, chunk, mutate)
+		if !callerTx && errors.Is(err, badger.ErrTxnTooBig) && len(chunk) > 1 {
+			for _, key := range chunk {
+				single, singleErr := r.mutateUtxoChunk(ctx, []domain.UtxoKey{key}, mutate)
+				if singleErr != nil {
+					publishCommitted()
+					return -1, singleErr
+				}
+				utxosInfo = append(utxosInfo, single...)
+			}
+			continue
+		}
 		if err != nil {
+			if !callerTx {
+				publishCommitted()
+			}
 			return -1, err
 		}
-		if done {
-			count++
-			utxosInfo = append(utxosInfo, *info)
+		utxosInfo = append(utxosInfo, changed...)
+	}
+
+	publishCommitted()
+	return len(utxosInfo), nil
+}
+
+func (r *utxoRepository) mutateUtxoChunk(
+	ctx context.Context,
+	chunk []domain.UtxoKey,
+	mutate func(u *domain.Utxo) (bool, error),
+) ([]domain.UtxoInfo, error) {
+	var changed []domain.UtxoInfo
+	err := r.write(ctx, func(tx *badger.Txn) error {
+		changed = make([]domain.UtxoInfo, 0, len(chunk))
+		for _, key := range chunk {
+			done, info, err := r.mutateUtxoTx(ctx, tx, key, mutate)
+			if err != nil {
+				return err
+			}
+			if done {
+				changed = append(changed, *info)
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-
-	if count > 0 {
-		go r.publishEvent(domain.UtxoEvent{
-			EventType: domain.UtxoUnlocked,
-			Utxos:     utxosInfo,
-		})
-	}
-
-	return count, nil
+	return changed, nil
 }
 
-func (r *utxoRepository) spendUtxo(
-	ctx context.Context, key domain.UtxoKey, txid string,
+// mutateUtxoTx reads `key`, applies `mutate`, and persists the updated UTXO together with
+// its account index and materialized balance keys inside `tx`.
+func (r *utxoRepository) mutateUtxoTx(
+	ctx context.Context,
+	tx *badger.Txn,
+	key domain.UtxoKey,
+	mutate func(u *domain.Utxo) (bool, error),
 ) (bool, *domain.UtxoInfo, error) {
-	utxo, err := r.utxoAt(ctx, key)
+	txCtx := context.WithValue(ctx, "tx", tx)
+	found, held, err := r.storedAt(txCtx, key)
 	if err != nil {
 		return false, nil, err
 	}
-
-	if utxo == nil {
+	if found != nil {
+		prev := *found
+		next := *found
+		ok, err := mutate(&next)
+		if err != nil || !ok {
+			return false, nil, err
+		}
+		if err := r.store.TxUpdate(tx, key.Hash(), next); err != nil {
+			return false, nil, err
+		}
+		if err := indexUtxo(tx, &prev, &next); err != nil {
+			return false, nil, err
+		}
+		if err := balanceUtxo(tx, &prev, &next); err != nil {
+			return false, nil, err
+		}
+		info := next.Info()
+		return true, &info, nil
+	}
+	if !held {
 		return false, nil, nil
 	}
 
-	if utxo.IsSpent() {
+	var was *domain.Utxo
+	var updated domain.Utxo
+	var didChange bool
+	var mutateErr error
+	query := badgerhold.Where("TxID").Eq(key.TxID).And("VOut").Eq(key.VOut)
+	if err := r.store.TxUpdateMatching(
+		tx, domain.Utxo{}, query, func(record interface{}) error {
+			u := record.(*domain.Utxo)
+			prev := *u
+			next := *u
+			ok, err := mutate(&next)
+			if err != nil {
+				mutateErr = err
+				return err
+			}
+			if !ok {
+				return nil
+			}
+			was = &prev
+			updated = next
+			didChange = true
+			*u = next
+			return nil
+		},
+	); err != nil {
+		if mutateErr != nil {
+			return false, nil, mutateErr
+		}
+		return false, nil, err
+	}
+	if !didChange || was == nil {
 		return false, nil, nil
 	}
-
-	if err := utxo.Spend(txid); err != nil {
+	if err := indexUtxo(tx, was, &updated); err != nil {
 		return false, nil, err
 	}
-	if err := r.updateUtxo(ctx, utxo); err != nil {
+	if err := balanceUtxo(tx, was, &updated); err != nil {
 		return false, nil, err
 	}
-
-	utxoInfo := utxo.Info()
-	return true, &utxoInfo, nil
-}
-
-func (r *utxoRepository) confirmSpendUtxo(
-	ctx context.Context, key domain.UtxoKey, status domain.UtxoStatus,
-) (bool, *domain.UtxoInfo, error) {
-	utxo, err := r.utxoAt(ctx, key)
-	if err != nil {
-		return false, nil, err
-	}
-
-	if utxo == nil {
-		return false, nil, nil
-	}
-
-	if utxo.IsConfirmedSpent() {
-		return false, nil, nil
-	}
-
-	if err := utxo.ConfirmSpend(status); err != nil {
-		return false, nil, err
-	}
-	if err := r.updateUtxo(ctx, utxo); err != nil {
-		return false, nil, err
-	}
-
-	utxoInfo := utxo.Info()
-	return true, &utxoInfo, nil
-}
-
-func (r *utxoRepository) confirmUtxo(
-	ctx context.Context, key domain.UtxoKey, status domain.UtxoStatus,
-) (bool, *domain.UtxoInfo, error) {
-	utxo, err := r.utxoAt(ctx, key)
-	if err != nil {
-		return false, nil, err
-	}
-
-	if utxo == nil {
-		return false, nil, nil
-	}
-
-	if utxo.IsConfirmed() {
-		return false, nil, nil
-	}
-
-	if err := utxo.Confirm(status); err != nil {
-		return false, nil, err
-	}
-	if err := r.updateUtxo(ctx, utxo); err != nil {
-		return false, nil, err
-	}
-
-	utxoInfo := utxo.Info()
-	return true, &utxoInfo, nil
-}
-
-func (r *utxoRepository) lockUtxo(
-	ctx context.Context, key domain.UtxoKey, timestamp, expiryTimestamp int64,
-) (bool, *domain.UtxoInfo, error) {
-	utxo, err := r.utxoAt(ctx, key)
-	if err != nil {
-		return false, nil, err
-	}
-
-	if utxo == nil {
-		return false, nil, nil
-	}
-
-	if utxo.IsLocked() {
-		return false, nil, nil
-	}
-
-	utxo.Lock(timestamp, expiryTimestamp)
-	if err := r.updateUtxo(ctx, utxo); err != nil {
-		return false, nil, err
-	}
-
-	utxoInfo := utxo.Info()
-	return true, &utxoInfo, nil
-}
-
-func (r *utxoRepository) unlockUtxo(
-	ctx context.Context, key domain.UtxoKey,
-) (bool, *domain.UtxoInfo, error) {
-	utxo, err := r.utxoAt(ctx, key)
-	if err != nil {
-		return false, nil, err
-	}
-
-	if utxo == nil {
-		return false, nil, nil
-	}
-
-	if !utxo.IsLocked() {
-		return false, nil, nil
-	}
-
-	utxo.Unlock()
-	if err := r.updateUtxo(ctx, utxo); err != nil {
-		return false, nil, err
-	}
-
-	utxoInfo := utxo.Info()
-	return true, &utxoInfo, nil
+	info := updated.Info()
+	return true, &info, nil
 }
 
 // scanUtxos runs a query over the whole store, in a read slot, and stops once its caller has
@@ -579,7 +663,8 @@ func (r *utxoRepository) storedAt(ctx context.Context, key domain.UtxoKey) (*dom
 	return &utxo, true, nil
 }
 
-// updateUtxo replaces the stored record of `utxo` and its index key, in one transaction.
+// updateUtxo replaces the stored record of `utxo`, its index key, and its materialized
+// balance, in one transaction.
 func (r *utxoRepository) updateUtxo(
 	ctx context.Context, utxo *domain.Utxo,
 ) error {
@@ -595,7 +680,10 @@ func (r *utxoRepository) updateUtxo(
 			if err := r.store.TxUpdate(tx, key.Hash(), *utxo); err != nil {
 				return err
 			}
-			return indexUtxo(tx, found, utxo)
+			if err := indexUtxo(tx, found, utxo); err != nil {
+				return err
+			}
+			return balanceUtxo(tx, found, utxo)
 		}
 		if !held {
 			return nil
@@ -616,7 +704,10 @@ func (r *utxoRepository) updateUtxo(
 		if was == nil {
 			return nil
 		}
-		return indexUtxo(tx, was, utxo)
+		if err := indexUtxo(tx, was, utxo); err != nil {
+			return err
+		}
+		return balanceUtxo(tx, was, utxo)
 	})
 }
 
@@ -627,7 +718,10 @@ func (r *utxoRepository) insertUtxo(
 		if err := r.store.TxInsert(tx, utxo.Key().Hash(), *utxo); err != nil {
 			return err
 		}
-		return indexUtxo(tx, nil, utxo)
+		if err := indexUtxo(tx, nil, utxo); err != nil {
+			return err
+		}
+		return balanceUtxo(tx, nil, utxo)
 	})
 	if err != nil {
 		if errors.Is(err, badgerhold.ErrKeyExists) {
@@ -662,7 +756,21 @@ func (r *utxoRepository) publishEvent(event domain.UtxoEvent) {
 }
 
 func (r *utxoRepository) reset() {
-	r.store.Badger().DropAll()
+	release, _ := r.takeWrite(nil)
+	defer release()
+	if err := r.store.Badger().DropAll(); err != nil {
+		log.WithError(err).Warn("utxo repository: reset DropAll failed")
+		return
+	}
+	now := []byte(time.Now().UTC().Format(time.RFC3339))
+	if err := r.store.Badger().Update(func(tx *badger.Txn) error {
+		if err := tx.Set(accountIndexMarker, now); err != nil {
+			return err
+		}
+		return tx.Set(accountBalanceMarker, now)
+	}); err != nil {
+		log.WithError(err).Warn("utxo repository: reset marker write failed")
+	}
 }
 
 func (r *utxoRepository) close() {

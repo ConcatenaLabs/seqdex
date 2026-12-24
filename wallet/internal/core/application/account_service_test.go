@@ -69,9 +69,13 @@ func TestAccountService(t *testing.T) {
 	_, err = repoManager.UtxoRepository().SpendUtxos(ctx, utxos.Spendable.Keys(), txid)
 	require.NoError(t, err)
 
-	// Now deleting the account should work without errors.
+	// Now deleting the account should work without errors and remove its UTXOs under namespace.
 	err = svc.DeleteAccount(ctx, accountName)
 	require.NoError(t, err)
+
+	remaining, err := repoManager.UtxoRepository().GetAllUtxosForAccount(ctx, accountNamespace)
+	require.NoError(t, err)
+	require.Empty(t, remaining)
 }
 
 func newRepoManagerForAccountService() (ports.RepoManager, error) {

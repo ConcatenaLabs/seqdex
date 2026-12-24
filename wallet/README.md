@@ -76,19 +76,22 @@ Elements code, untouched. What changed:
   file or single-key wallet record migrates once at open and archives the file as
   `wallet.state.migrated`. Every five minutes the daemon also collects the badger
   value logs, file after file while each has half its bytes discarded.
-- **An account's reads cost its own coins**: the badger store keeps an index of
-  each account's unspent coins, written in the same transaction as every coin,
-  so a balance, spendable-coin or locked-coin read walks that account's
-  unspent coins and nothing else, however many coins the store holds. A store
-  written without the index is indexed once when it opens, in one pass over
-  its coins, before the scanners and the gRPC server start; the log gives the
-  number of coins and the time it took. A read stops when its caller goes away,
-  and at most `OCEAN_STORE_READS_PARALLEL` reads run at once (more wait their
-  turn, and leave when their caller does). A build without the index writes
-  coins without their index keys, so after one has run on a store, start this
-  build once with `OCEAN_REBUILD_ACCOUNT_INDEX=true`. These reads leave out
-  each coin's range and surjection proofs, which only a spend needs (it reads
-  its coins by key), and a balance is summed as the coins are read.
+- **An account's reads cost its own coins, and its balance is materialized**:
+  the badger store keeps an index of each account's unspent coins and a
+  per-account, per-asset balance entry, both updated in the same transaction as
+  every coin write. A balance read reads only that account's asset balance
+  entries regardless of how many coins the account holds; spendable-coin and
+  locked-coin reads walk that account's unspent coins and nothing else, leaving
+  out each coin's range and surjection proofs (which only a spend needs, reading
+  its coins by key). A store written without the index is indexed once when it
+  opens, in one pass over its coins, before the scanners and the gRPC server
+  start; a store that has the unspent-coin index without balance entries
+  computes its balances once from that index at open. A read stops when its
+  caller goes away, and at most `OCEAN_STORE_READS_PARALLEL` reads run at once
+  (more wait their turn, and leave when their caller does). A build without the
+  unspent-coin index or materialized balances writes coins without updating
+  those keys, so after one has run on a store, start this build once with
+  `OCEAN_REBUILD_ACCOUNT_INDEX=true`.
 - **Memory bounded whatever the store holds**: the wallet is loaded from its
   store once and kept; each request works on a copy that costs the number of
   accounts, not the number of addresses, and every committed write updates what
