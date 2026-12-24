@@ -1,12 +1,11 @@
 package appconfig
 
 import (
+	"context"
 	"fmt"
+	"sync"
 	"time"
 
-	log "github.com/sirupsen/logrus"
-	"github.com/vulpemventures/go-bip39"
-	"github.com/vulpemventures/go-elements/network"
 	"github.com/aejkcs50/seqdex/wallet/internal/config"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/application"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/ports"
@@ -17,6 +16,9 @@ import (
 	"github.com/aejkcs50/seqdex/wallet/internal/infrastructure/storage/db/inmemory"
 	postgresdb "github.com/aejkcs50/seqdex/wallet/internal/infrastructure/storage/db/postgres"
 	path "github.com/aejkcs50/seqdex/wallet/pkg/wallet/derivation-path"
+	log "github.com/sirupsen/logrus"
+	"github.com/vulpemventures/go-bip39"
+	"github.com/vulpemventures/go-elements/network"
 )
 
 // AppConfig is the struct holding all configuration options for
@@ -48,6 +50,7 @@ type AppConfig struct {
 	RepoManagerConfig       interface{}
 	BlockchainScannerConfig interface{}
 
+	mu         sync.Mutex
 	rm         ports.RepoManager
 	bcs        ports.BlockchainScanner
 	walletSvc  *application.WalletService
@@ -138,6 +141,28 @@ func (c *AppConfig) TransactionService() *application.TransactionService {
 
 func (c *AppConfig) NotificationService() *application.NotificationService {
 	return c.notificationService()
+}
+
+// DrainListeners waits for any initialized account or external-script scanner
+// listener goroutines to finish draining their channels until ctx ends.
+func (c *AppConfig) DrainListeners(ctx context.Context) error {
+	c.mu.Lock()
+	accountSvc := c.accountSvc
+	notifySvc := c.notifySvc
+	c.mu.Unlock()
+
+	var firstErr error
+	if accountSvc != nil {
+		if err := accountSvc.DrainListeners(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if notifySvc != nil {
+		if err := notifySvc.DrainListeners(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func (c *AppConfig) repoManager() (ports.RepoManager, error) {
@@ -257,6 +282,8 @@ func (c *AppConfig) walletService() *application.WalletService {
 }
 
 func (c *AppConfig) accountService() *application.AccountService {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.accountSvc != nil {
 		return c.accountSvc
 	}
@@ -281,6 +308,8 @@ func (c *AppConfig) transactionService() *application.TransactionService {
 }
 
 func (c *AppConfig) notificationService() *application.NotificationService {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.notifySvc != nil {
 		return c.notifySvc
 	}

@@ -33,6 +33,10 @@ type NotificationService struct {
 	txSubs   map[chan domain.TransactionEvent]struct{}
 	dropped  uint64
 
+	listenerMu sync.Mutex
+	stopped    bool
+	listenerWG sync.WaitGroup
+
 	log func(format string, a ...interface{})
 }
 
@@ -58,6 +62,40 @@ func NewNotificationService(
 	go svc.listenToInternalUtxos()
 
 	return svc
+}
+
+// DrainListeners stops new external-script listener goroutines from starting
+// and waits until all active external-script listeners exit or ctx expires.
+func (ns *NotificationService) DrainListeners(ctx context.Context) error {
+	ns.listenerMu.Lock()
+	ns.stopped = true
+	ns.listenerMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		ns.listenerWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (ns *NotificationService) startListener(fn func()) {
+	ns.listenerMu.Lock()
+	if ns.stopped {
+		ns.listenerMu.Unlock()
+		return
+	}
+	ns.listenerWG.Add(1)
+	ns.listenerMu.Unlock()
+	go func() {
+		defer ns.listenerWG.Done()
+		fn()
+	}()
 }
 
 // GetTxChannel is a channel of the transaction events from now until ctx ends.
@@ -202,8 +240,9 @@ func (ns *NotificationService) registerHandlersForExternalScripts() {
 			ns.bcScanner.WatchForAccount(event.Info.Account, 0, []domain.AddressInfo{event.Info})
 			chUtxos := ns.bcScanner.GetUtxoChannel(event.Info.Account)
 			chTxs := ns.bcScanner.GetTxChannel(event.Info.Account)
-			go ns.listenToUtxoChannel(event.Info.Account, chUtxos)
-			go ns.listenToTxChannel(event.Info.Account, chTxs)
+			acct := event.Info.Account
+			ns.startListener(func() { ns.listenToUtxoChannel(acct, chUtxos) })
+			ns.startListener(func() { ns.listenToTxChannel(acct, chTxs) })
 		},
 	)
 
@@ -222,17 +261,31 @@ func (ns *NotificationService) registerHandlersForExternalScripts() {
 		ns.bcScanner.WatchForAccount(script.Account, 0, []domain.AddressInfo{script})
 		chUtxos := ns.bcScanner.GetUtxoChannel(script.Account)
 		chTxs := ns.bcScanner.GetTxChannel(script.Account)
-		go ns.listenToUtxoChannel(script.Account, chUtxos)
-		go ns.listenToTxChannel(script.Account, chTxs)
+		acct := script.Account
+		ns.startListener(func() { ns.listenToUtxoChannel(acct, chUtxos) })
+		ns.startListener(func() { ns.listenToTxChannel(acct, chTxs) })
 	}
 }
 
 func (ns *NotificationService) listenToUtxoChannel(
 	scriptHash string, chUtxos chan []*domain.Utxo,
 ) {
+	if chUtxos == nil {
+		return
+	}
 	ns.log("start listening to utxo channel for script %s", scriptHash)
 
 	for utxos := range chUtxos {
+		if len(utxos) == 0 {
+			if scanner, ok := ns.bcScanner.(interface {
+				AcknowledgeRecoveryForChannel(string, chan []*domain.Utxo, bool)
+			}); ok {
+				scanner.AcknowledgeRecoveryForChannel(scriptHash, chUtxos, true)
+			} else if scanner, ok := ns.bcScanner.(interface{ AcknowledgeRecovery(string, bool) }); ok {
+				scanner.AcknowledgeRecovery(scriptHash, true)
+			}
+			continue
+		}
 		var eventType domain.UtxoEventType
 		switch {
 		case utxos[0].IsConfirmedSpent():
@@ -253,18 +306,30 @@ func (ns *NotificationService) listenToUtxoChannel(
 			EventType: eventType,
 			Utxos:     utxoInfo,
 		})
+		if scanner, ok := ns.bcScanner.(interface {
+			AcknowledgeUtxos(string, chan []*domain.Utxo, error)
+		}); ok {
+			scanner.AcknowledgeUtxos(scriptHash, chUtxos, nil)
+		}
 	}
 }
 
 func (ns *NotificationService) listenToTxChannel(
 	scriptHash string, chTxs chan *domain.Transaction,
 ) {
+	if chTxs == nil {
+		return
+	}
 	ns.log("start listening to tx channel for script %s", scriptHash)
 
 	for tx := range chTxs {
 		// External watches publish notifications without persisting transactions.
 		// Release the scanner's delivery barrier before publishing the event.
-		if scanner, ok := ns.bcScanner.(interface{ AcknowledgeTransaction(string, error) }); ok {
+		if scanner, ok := ns.bcScanner.(interface {
+			AcknowledgeTransactionForChannel(string, chan *domain.Transaction, error)
+		}); ok {
+			scanner.AcknowledgeTransactionForChannel(scriptHash, chTxs, nil)
+		} else if scanner, ok := ns.bcScanner.(interface{ AcknowledgeTransaction(string, error) }); ok {
 			scanner.AcknowledgeTransaction(scriptHash, nil)
 		}
 

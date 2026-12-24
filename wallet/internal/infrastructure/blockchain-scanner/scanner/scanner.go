@@ -63,29 +63,29 @@ type Service interface {
 }
 
 type scannerService struct {
-	// inFlight is the first height the pass running now has not scanned yet, +1 (0: none): with
-	// the queue's lowest start it bounds what every request has scanned (LowestUnscanned). It
-	// moves with the pass, block by block, so a checkpoint taken during a long pass (a first
-	// scan from an account's birth) keeps what the pass has done, and a restart resumes there
-	// rather than at the pass's start.
-	inFlight atomic.Uint32
 	// name says whose scanner this is in its log lines (SetName); progressAt is when it last
 	// said how far a pass had got
 	name          string
 	progressAt    time.Time
+	mu            sync.Mutex
 	started       bool
+	stopped       bool
 	requestsQueue *scanRequestQueue
 	filterDB      repository.FilterRepository
 	headerDB      repository.BlockHeaderRepository
 	genesisHash   *chainhash.Hash
 	blockService  blockservice.BlockService
 	quitCh        chan struct{}
-	stopOnce      sync.Once
+	ctx           context.Context
+	cancel        context.CancelFunc
+	doneCh        chan struct{}
+	onReport      func(uint32)
 
 	retryBase     time.Duration
 	retryMax      time.Duration
 	caughtUpWait  time.Duration
 	stopPassWait  time.Duration
+	stopWait      time.Duration
 	lastHealthyAt atomic.Int64
 	clock         func() time.Time
 }
@@ -94,6 +94,32 @@ var _ Service = (*scannerService)(nil)
 
 // SetName names the scanner in its log lines (the account it scans for).
 func (s *scannerService) SetName(name string) { s.name = name }
+
+// SetReportHook registers a callback invoked before a matched report is sent on
+// the report channel, while LowestUnscanned is still at or below the report's
+// block height.
+func (s *scannerService) SetReportHook(fn func(blockHeight uint32)) {
+	s.mu.Lock()
+	s.onReport = fn
+	s.mu.Unlock()
+}
+
+func (s *scannerService) reportHook() func(uint32) {
+	s.mu.Lock()
+	fn := s.onReport
+	s.mu.Unlock()
+	return fn
+}
+
+func (s *scannerService) context() context.Context {
+	s.mu.Lock()
+	ctx := s.ctx
+	s.mu.Unlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
 
 // LastHealthyAt reports when the scanner last advanced a block or observed that
 // it was caught up to the node tip (zero before Start).
@@ -123,6 +149,7 @@ const (
 	defaultRetryMax     = 30 * time.Second
 	defaultCaughtUpWait = 2 * time.Second
 	defaultStopPassWait = 500 * time.Millisecond
+	defaultStopWait     = 5 * time.Second
 )
 
 func (s *scannerService) retryBounds() (time.Duration, time.Duration) {
@@ -154,11 +181,18 @@ func (s *scannerService) stopPassDelay() time.Duration {
 	return defaultStopPassWait
 }
 
+func (s *scannerService) stopWaitLimit() time.Duration {
+	if s.stopWait > 0 {
+		return s.stopWait
+	}
+	return defaultStopWait
+}
+
 // sleep waits d or stops early when quitCh is closed. Returns false if stopped.
-func (s *scannerService) sleep(d time.Duration) bool {
+func (s *scannerService) sleep(quitCh <-chan struct{}, d time.Duration) bool {
 	if d <= 0 {
 		select {
-		case <-s.quitCh:
+		case <-quitCh:
 			return false
 		default:
 			return true
@@ -169,7 +203,7 @@ func (s *scannerService) sleep(d time.Duration) bool {
 	select {
 	case <-t.C:
 		return true
-	case <-s.quitCh:
+	case <-quitCh:
 		return false
 	}
 }
@@ -193,41 +227,95 @@ func New(
 func (s *scannerService) Start() (<-chan Report, error) {
 	log.Debugln("scanner: starting scanner ...")
 
+	s.mu.Lock()
 	if s.started {
+		s.mu.Unlock()
 		return nil, fmt.Errorf("scanner already started")
 	}
+	if s.doneCh != nil {
+		select {
+		case <-s.doneCh:
+		default:
+			s.mu.Unlock()
+			return nil, fmt.Errorf("scanner previous worker still stopping")
+		}
+	}
 
-	s.quitCh = make(chan struct{})
-	s.stopOnce = sync.Once{}
+	quitCh := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	doneCh := make(chan struct{})
+	s.quitCh = quitCh
+	s.ctx = ctx
+	s.cancel = cancel
+	s.doneCh = doneCh
+	s.started = true
+	s.stopped = false
+	s.mu.Unlock()
+
 	s.markHealthy()
 	resultCh := make(chan Report)
 	// start the requests manager
-	go s.requestsManager(resultCh)
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			if s.doneCh == doneCh {
+				s.started = false
+			}
+			s.mu.Unlock()
+			close(doneCh)
+		}()
+		s.requestsManager(resultCh, quitCh, ctx)
+	}()
 
-	s.started = true
 	return resultCh, nil
 }
 
 func (s *scannerService) Stop() {
 	log.Debugln("scanner: stopping scanner ...")
 
-	s.stopOnce.Do(func() {
+	s.mu.Lock()
+	if !s.stopped {
+		s.stopped = true
 		if s.quitCh != nil {
 			close(s.quitCh)
+			s.quitCh = nil
 		}
-		s.requestsQueue.broadcast()
-	})
-	s.started = false
+		if s.cancel != nil {
+			s.cancel()
+			s.cancel = nil
+		}
+	}
+	doneCh := s.doneCh
+	waitLimit := s.stopWaitLimit()
+	s.mu.Unlock()
+
+	s.requestsQueue.broadcast()
+
+	if doneCh != nil {
+		timer := time.NewTimer(waitLimit)
+		select {
+		case <-doneCh:
+			timer.Stop()
+			s.mu.Lock()
+			if s.doneCh == doneCh {
+				s.started = false
+			}
+			s.mu.Unlock()
+		case <-timer.C:
+		}
+	} else {
+		s.mu.Lock()
+		if s.doneCh == nil {
+			s.started = false
+		}
+		s.mu.Unlock()
+	}
 }
 
 // LowestUnscanned is the lowest block height some watch has not scanned yet: every block
 // below it is scanned for every watch the scanner holds. ok is false while it holds none.
 func (s *scannerService) LowestUnscanned() (uint32, bool) {
-	low, ok := s.requestsQueue.lowestHeight()
-	if f := s.inFlight.Load(); f > 0 && (!ok || f-1 < low) {
-		low, ok = f-1, true
-	}
-	return low, ok
+	return s.requestsQueue.lowestHeight()
 }
 
 func (s *scannerService) Watch(opts ...ScanRequestOption) {
@@ -290,10 +378,10 @@ func (s *scannerService) WatchDescriptorWallet(
 }
 
 // requestsManager is responsible to resolve the requests that are waiting for in the queue.
-func (s *scannerService) requestsManager(ch chan<- Report) {
+func (s *scannerService) requestsManager(ch chan<- Report, quitCh <-chan struct{}, ctx context.Context) {
 	var backoff time.Duration
 	for {
-		if !s.requestsQueue.waitUntilReady(s.quitCh) {
+		if !s.requestsQueue.waitUntilReady(quitCh) {
 			return
 		}
 
@@ -302,8 +390,13 @@ func (s *scannerService) requestsManager(ch chan<- Report) {
 		if nextRequest == nil {
 			continue
 		}
-		err := s.requestWorker(nextRequest, ch)
+		err := s.requestWorkerWithContext(nextRequest, ch, quitCh, ctx)
 		if err != nil {
+			select {
+			case <-quitCh:
+				return
+			default:
+			}
 			base, max := s.retryBounds()
 			if backoff == 0 {
 				backoff = base
@@ -316,7 +409,7 @@ func (s *scannerService) requestsManager(ch chan<- Report) {
 			logrus.Errorf("error while scanning (retrying in %s): %v", backoff, err)
 			// the requests are back in the queue where they stopped: back off
 			// rather than hammer a node that is failing
-			if !s.sleep(backoff) {
+			if !s.sleep(quitCh, backoff) {
 				return
 			}
 		} else {
@@ -325,7 +418,7 @@ func (s *scannerService) requestsManager(ch chan<- Report) {
 
 		// check if we should quit the routine
 		select {
-		case <-s.quitCh:
+		case <-quitCh:
 			return
 		default:
 		}
@@ -360,12 +453,15 @@ func (s *scannerService) forgetHeights() {
 // after a reorg, and taking such a block for the fork point would leave the new branch's blocks
 // below it unscanned. A reorg also clears those answers for every scanner.
 func (s *scannerService) resumeAfterReorg(last *chainhash.Hash, nextHeight uint32) uint32 {
+	return s.resumeAfterReorgWithContext(s.context(), last, nextHeight)
+}
+
+func (s *scannerService) resumeAfterReorgWithContext(ctx context.Context, last *chainhash.Hash, nextHeight uint32) uint32 {
 	s.forgetHeights()
 	fallback := uint32(0) // unsigned: a chain shorter than the horizon rolls back to genesis
 	if nextHeight > reorgRollbackHorizon {
 		fallback = nextHeight - reorgRollbackHorizon
 	}
-	ctx := context.Background()
 	h := *last
 	if ac, ok := s.headerDB.(activeChainReader); ok {
 		for i := 0; i <= reorgRollbackHorizon; i++ {
@@ -436,30 +532,34 @@ const filterLagBlocks = 6
 // whatever happens, at the first height it has not scanned (with the hash of
 // the last block it did scan, for the reorg check), so a pass never scans a
 // block twice for the same request and an error never drops one.
-func (s *scannerService) requestWorker(req *ScanRequest, reportsChan chan<- Report) (err error) {
+func (s *scannerService) requestWorker(req *ScanRequest, reportsChan chan<- Report) error {
+	s.mu.Lock()
+	quitCh := s.quitCh
+	ctx := s.ctx
+	s.mu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.requestWorkerWithContext(req, reportsChan, quitCh, ctx)
+}
+
+func (s *scannerService) requestWorkerWithContext(
+	req *ScanRequest, reportsChan chan<- Report, quitCh <-chan struct{}, ctx context.Context,
+) (err error) {
 	nextBatch := make([]*ScanRequest, 0)
 	nextHeight := req.StartHeight
 	startHeight := req.StartHeight
-	s.inFlight.Store(req.StartHeight + 1)
-	defer s.inFlight.Store(0)
+	s.requestsQueue.setInFlight(req.StartHeight + 1)
 	var lastHash *chainhash.Hash
 	defer func() {
-		for _, r := range nextBatch {
-			if r.StartHeight < nextHeight {
-				r.StartHeight = nextHeight
-				if lastHash != nil {
-					r.LastBlockHash = lastHash
-				}
-			}
-			s.requestsQueue.enqueue(r)
-		}
+		s.requestsQueue.finishPass(nextBatch, nextHeight, lastHash)
 		if errors.Is(err, errNotYet) {
-			s.sleep(s.caughtUpDelay())
+			s.sleep(quitCh, s.caughtUpDelay())
 			err = nil
 		}
 	}()
 
-	chainTip, err := s.headerDB.ChainTip(context.Background())
+	chainTip, err := s.headerDB.ChainTip(ctx)
 	if err != nil {
 		return err
 	}
@@ -472,7 +572,7 @@ func (s *scannerService) requestWorker(req *ScanRequest, reportsChan chan<- Repo
 	// the scan back to genesis and let the forward scan re-derive on the new branch;
 	// the report consumer keys UTXOs by outpoint, so re-derivation is idempotent.
 	if req.LastBlockHash != nil && nextHeight > 0 {
-		ancHash, herr := s.headerDB.GetBlockHashByHeight(context.Background(), nextHeight-1)
+		ancHash, herr := s.headerDB.GetBlockHashByHeight(ctx, nextHeight-1)
 		switch {
 		case herr == nil && ancHash.IsEqual(req.LastBlockHash):
 			// no reorg at/below our resume point; continue forward as normal, each block
@@ -487,11 +587,10 @@ func (s *scannerService) requestWorker(req *ScanRequest, reportsChan chan<- Repo
 			// blocks; that horizon stays only as the bound of the walk, and as the fallback when
 			// the node no longer knows the orphaned branch. Re-derivation is idempotent (UTXOs
 			// keyed by outpoint).
-			rollback := s.resumeAfterReorg(req.LastBlockHash, nextHeight)
+			rollback := s.resumeAfterReorgWithContext(ctx, req.LastBlockHash, nextHeight)
 			log.Warnf("scanner %s: block %d it last scanned is no longer on the chain (a reorg): scanning again from %d",
 				s.name, nextHeight-1, rollback)
-			req.StartHeight = rollback
-			req.LastBlockHash = nil
+			s.requestsQueue.updateStart(req, rollback, nil)
 			nextHeight = rollback
 		default:
 			return herr
@@ -503,14 +602,14 @@ func (s *scannerService) requestWorker(req *ScanRequest, reportsChan chan<- Repo
 	// busy-looping on a request that cannot make progress.
 	if nextHeight > chainTip.Height {
 		s.markHealthy()
-		s.sleep(s.caughtUpDelay())
+		s.sleep(quitCh, s.caughtUpDelay())
 		return nil
 	}
 
 	// a pass is linked from the block below its start: the one the request remembers, or else
 	// the one the node names at that height now
 	if lastHash == nil && nextHeight > 0 {
-		if h, herr := s.headerDB.GetBlockHashByHeight(context.Background(), nextHeight-1); herr == nil {
+		if h, herr := s.headerDB.GetBlockHashByHeight(ctx, nextHeight-1); herr == nil {
 			lastHash = h
 		}
 	}
@@ -524,7 +623,7 @@ func (s *scannerService) requestWorker(req *ScanRequest, reportsChan chan<- Repo
 	}()
 	for nextHeight <= chainTip.Height {
 		select {
-		case <-s.quitCh:
+		case <-quitCh:
 			return nil
 		default:
 		}
@@ -534,16 +633,16 @@ func (s *scannerService) requestWorker(req *ScanRequest, reportsChan chan<- Repo
 			select {
 			case slots <- struct{}{}:
 				held = true
-			case <-s.quitCh:
+			case <-quitCh:
 				return nil
 			}
 		}
-		if err := s.scanOne(&nextHeight, &lastHash, &nextBatch, chainTip, reportsChan); err != nil {
+		if err := s.scanOne(ctx, quitCh, &nextHeight, &lastHash, &nextBatch, chainTip, reportsChan); err != nil {
 			if errors.Is(err, errStopPass) {
 				// Pause when a pass ends without advancing so a transient chain
 				// mismatch or shrunk tip never spins a core.
 				if nextHeight == startHeight {
-					s.sleep(s.stopPassDelay())
+					s.sleep(quitCh, s.stopPassDelay())
 				}
 				return nil
 			}
@@ -560,11 +659,11 @@ func (s *scannerService) requestWorker(req *ScanRequest, reportsChan chan<- Repo
 		}
 
 		select {
-		case <-s.quitCh:
+		case <-quitCh:
 			return nil
 		default:
 		}
-		chainTip, err = s.headerDB.ChainTip(context.Background())
+		chainTip, err = s.headerDB.ChainTip(ctx)
 		if err != nil {
 			return err
 		}
@@ -579,6 +678,7 @@ var errStopPass = errors.New("the chain ends below the next height")
 // scanOne scans the block at *nextHeight for every request waiting at it or carried in the
 // batch, and moves *nextHeight and *lastHash past it. errStopPass: the chain ends below it.
 func (s *scannerService) scanOne(
+	ctx context.Context, quitCh <-chan struct{},
 	nextHeight *uint32, lastHash **chainhash.Hash, nextBatch *[]*ScanRequest,
 	chainTip *block.Header, reportsChan chan<- Report,
 ) error {
@@ -587,7 +687,7 @@ func (s *scannerService) scanOne(
 	// carried on: it starts again after its own fork point, in a pass of its own.
 	for _, r := range s.requestsQueue.dequeueAtHeight(*nextHeight) {
 		if r.LastBlockHash != nil && *lastHash != nil && !r.LastBlockHash.IsEqual(*lastHash) {
-			r.StartHeight = s.resumeAfterReorg(r.LastBlockHash, *nextHeight)
+			r.StartHeight = s.resumeAfterReorgWithContext(ctx, r.LastBlockHash, *nextHeight)
 			r.LastBlockHash = nil
 			s.requestsQueue.enqueue(r)
 			continue
@@ -606,7 +706,7 @@ func (s *scannerService) scanOne(
 		blockHash = s.genesisHash
 	} else {
 		var err error
-		blockHash, err = s.headerDB.GetBlockHashByHeight(context.Background(), *nextHeight)
+		blockHash, err = s.headerDB.GetBlockHashByHeight(ctx, *nextHeight)
 		if err != nil {
 			if errors.Is(err, repository.ErrBlockNotFound) {
 				// the chain shrank past nextHeight mid-scan (reorg / caught up to the live
@@ -623,7 +723,7 @@ func (s *scannerService) scanOne(
 	// orphaned height. On a break the pass ends here; its requests keep the last block they
 	// scanned, so the next pass finds the reorg and scans again from its fork point.
 	if *lastHash != nil {
-		hdr, err := s.headerDB.GetBlockHeader(context.Background(), *blockHash)
+		hdr, err := s.headerDB.GetBlockHeader(ctx, *blockHash)
 		if err != nil {
 			if errors.Is(err, repository.ErrBlockNotFound) {
 				return errStopPass
@@ -637,7 +737,7 @@ func (s *scannerService) scanOne(
 	}
 
 	// check with filterDB if the block has one of the items
-	matched, err := s.blockFilterMatches(itemsBytes, blockHash)
+	matched, err := s.blockFilterMatches(ctx, itemsBytes, blockHash)
 	if errors.Is(err, errNotYet) && *nextHeight+filterLagBlocks <= chainTip.Height {
 		// No filter for a block well below the tip: the node will not index it now, so the
 		// block itself is read and matched in full rather than waited for, or skipped.
@@ -652,19 +752,28 @@ func (s *scannerService) scanOne(
 		if err != nil {
 			return err
 		}
+
+		hook := s.reportHook()
+		for _, report := range reports {
+			if hook != nil {
+				hook(report.BlockHeight)
+			}
+			// send the report to the output channel; keep matched requests in
+			// *nextBatch until every report for the block has been handed off so
+			// stopping mid-block never advances LowestUnscanned past an unsent report.
+			select {
+			case reportsChan <- report:
+			case <-quitCh:
+				return errStopPass
+			}
+		}
+
 		// the matched requests leave the batch here: each persistent one is
 		// watched again below from the block after its match
 		*nextBatch = remainReqs
 
 		rewatched := make(map[*ScanRequest]bool)
 		for _, report := range reports {
-			// send the report to the output channel
-			select {
-			case reportsChan <- report:
-			case <-s.quitCh:
-				return errStopPass
-			}
-
 			// if the request is persistent, the scanner keeps watching the item from the
 			// next block: once, however many of the block's transactions it matched
 			if report.Request.IsPersistent && !rewatched[report.Request] {
@@ -683,17 +792,17 @@ func (s *scannerService) scanOne(
 	// the block is scanned for every request in the batch
 	*lastHash = blockHash
 	*nextHeight++
-	s.inFlight.Store(*nextHeight + 1)
+	s.requestsQueue.setInFlight(*nextHeight + 1)
 	return nil
 }
 
-func (s *scannerService) blockFilterMatches(items [][]byte, blockHash *chainhash.Hash) (bool, error) {
+func (s *scannerService) blockFilterMatches(ctx context.Context, items [][]byte, blockHash *chainhash.Hash) (bool, error) {
 	filterToFetchKey := repository.FilterKey{
 		BlockHash:  blockHash.CloneBytes(),
 		FilterType: repository.RegularFilter,
 	}
 
-	filter, err := s.filterDB.GetFilter(context.Background(), filterToFetchKey)
+	filter, err := s.filterDB.GetFilter(ctx, filterToFetchKey)
 	if err != nil {
 		if err == repository.ErrFilterNotFound {
 			return false, errNotYet

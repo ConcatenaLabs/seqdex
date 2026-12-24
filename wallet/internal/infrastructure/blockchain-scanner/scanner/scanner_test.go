@@ -245,7 +245,7 @@ func TestLowestUnscanned(t *testing.T) {
 	if h, _ := s.LowestUnscanned(); h != 1001 {
 		t.Fatalf("after a pass to the tip: %d", h)
 	}
-	s.inFlight.Store(301) // a pass from 300 running
+	s.requestsQueue.setInFlight(301) // a pass from 300 running
 	if h, _ := s.LowestUnscanned(); h != 300 {
 		t.Fatalf("a pass in flight from 300 bounds it: %d", h)
 	}

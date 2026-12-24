@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
+	"github.com/aejkcs50/seqdex/wallet/internal/core/ports"
 	"github.com/btcsuite/btcd/btcutil/hdkeychain"
 	log "github.com/sirupsen/logrus"
 	"github.com/vulpemventures/go-elements/confidential"
@@ -14,15 +16,17 @@ import (
 	"github.com/vulpemventures/go-elements/payment"
 	"github.com/vulpemventures/go-elements/slip77"
 	"github.com/vulpemventures/go-elements/transaction"
-	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
-	"github.com/aejkcs50/seqdex/wallet/internal/core/ports"
 )
 
 type service struct {
 	client electrumClient
 	db     *db
 
-	lock *sync.RWMutex
+	lock     *sync.RWMutex
+	sendMu   sync.RWMutex
+	done     chan struct{}
+	stopOnce sync.Once
+	closed   bool
 
 	net                          *network.Network
 	accountAddressesByScriptHash map[string]map[string]domain.AddressInfo
@@ -98,9 +102,18 @@ func NewService(args ServiceArgs) (ports.BlockchainScanner, error) {
 	}
 
 	svc := &service{
-		client, db, lock, args.Network, accountAddressesByScriptHash,
-		utxoChannelByAccount, txChannelByAccount, reportChannelByAccount,
-		blocksByHeight, logFn, warnFn,
+		client:                       client,
+		db:                           db,
+		lock:                         lock,
+		done:                         make(chan struct{}),
+		net:                          args.Network,
+		accountAddressesByScriptHash: accountAddressesByScriptHash,
+		utxoChannelByAccount:         utxoChannelByAccount,
+		txChannelByAccount:           txChannelByAccount,
+		reportChannelByAccount:       reportChannelByAccount,
+		blocksByHeight:               blocksByHeight,
+		log:                          logFn,
+		warn:                         warnFn,
 	}
 	svc.db.registerEventHandler(svc.dbEventHandler)
 
@@ -115,18 +128,74 @@ func (s *service) Start() {
 }
 
 func (s *service) Stop() {
-	s.client.close()
-	s.db.close()
-	s.log("closed connection with electrum server")
+	s.stopOnce.Do(func() {
+		if s.done != nil {
+			close(s.done)
+		}
+		if s.client != nil {
+			s.client.close()
+		}
+		if s.db != nil {
+			s.db.close()
+		}
+
+		// Wait for any in-flight channel sender goroutines to exit on <-s.done
+		// before closing application-facing account channels so listeners drain
+		// and exit cleanly instead of blocking until shutdown timeout.
+		s.sendMu.Lock()
+		s.closed = true
+		s.sendMu.Unlock()
+
+		s.lock.Lock()
+		for _, ch := range s.utxoChannelByAccount {
+			close(ch)
+		}
+		for _, ch := range s.txChannelByAccount {
+			close(ch)
+		}
+		s.utxoChannelByAccount = make(map[string]chan []*domain.Utxo)
+		s.txChannelByAccount = make(map[string]chan *domain.Transaction)
+		s.lock.Unlock()
+
+		s.log("closed connection with electrum server")
+	})
+}
+
+func (s *service) sendTx(ch chan *domain.Transaction, tx *domain.Transaction) {
+	if ch == nil {
+		return
+	}
+	s.sendMu.RLock()
+	defer s.sendMu.RUnlock()
+	if s.closed {
+		return
+	}
+	select {
+	case ch <- tx:
+	case <-s.done:
+	}
+}
+
+func (s *service) sendUtxos(ch chan []*domain.Utxo, utxos []*domain.Utxo) {
+	if ch == nil {
+		return
+	}
+	s.sendMu.RLock()
+	defer s.sendMu.RUnlock()
+	if s.closed {
+		return
+	}
+	select {
+	case ch <- utxos:
+	case <-s.done:
+	}
 }
 
 func (s *service) WatchForAccount(
 	accountName string, _ uint32, addresses []domain.AddressInfo,
 ) {
 	accountCh, txHistory := s.client.subscribeForAccount(accountName, addresses)
-	if _, ok := s.getAccountChannel(accountName); !ok {
-		s.setAccountChannels(accountName, accountCh)
-
+	if s.setAccountChannelsIfAbsent(accountName, accountCh) {
 		go s.listenToAccountChannel(accountCh)
 	}
 
@@ -443,27 +512,58 @@ func (s *service) getAccountChannel(
 
 func (s *service) getUtxoChannelByAccount(account string) chan []*domain.Utxo {
 	s.lock.RLock()
-	defer s.lock.RUnlock()
-
-	return s.utxoChannelByAccount[account]
+	ch := s.utxoChannelByAccount[account]
+	s.lock.RUnlock()
+	if ch != nil {
+		return ch
+	}
+	s.sendMu.RLock()
+	closed := s.closed
+	s.sendMu.RUnlock()
+	if closed {
+		closedCh := make(chan []*domain.Utxo)
+		close(closedCh)
+		return closedCh
+	}
+	return nil
 }
 
 func (s *service) getTxChannelByAccount(account string) chan *domain.Transaction {
 	s.lock.RLock()
-	defer s.lock.RUnlock()
-
-	return s.txChannelByAccount[account]
+	ch := s.txChannelByAccount[account]
+	s.lock.RUnlock()
+	if ch != nil {
+		return ch
+	}
+	s.sendMu.RLock()
+	closed := s.closed
+	s.sendMu.RUnlock()
+	if closed {
+		closedCh := make(chan *domain.Transaction)
+		close(closedCh)
+		return closedCh
+	}
+	return nil
 }
 
-func (s *service) setAccountChannels(
+func (s *service) setAccountChannelsIfAbsent(
 	account string, chReports chan accountReport,
-) {
+) bool {
+	s.sendMu.RLock()
+	defer s.sendMu.RUnlock()
+	if s.closed {
+		return false
+	}
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
+	if _, exists := s.reportChannelByAccount[account]; exists {
+		return false
+	}
 	s.reportChannelByAccount[account] = chReports
 	s.utxoChannelByAccount[account] = make(chan []*domain.Utxo)
 	s.txChannelByAccount[account] = make(chan *domain.Transaction)
+	return true
 }
 
 func (s *service) listenToAccountChannel(chReports chan accountReport) {
@@ -646,32 +746,30 @@ func (s *service) dbEventHandler(event dbEvent) {
 	chTx := s.getTxChannelByAccount(event.account)
 	txHex, _ := tx.ToHex()
 
-	go func() {
-		chTx <- &domain.Transaction{
-			TxID:        event.tx.Txid,
-			TxHex:       txHex,
-			BlockHash:   blockhash,
-			BlockHeight: blockheight,
-			BlockTime:   blocktime,
-			Accounts:    map[string]struct{}{event.account: {}},
-		}
-	}()
+	go s.sendTx(chTx, &domain.Transaction{
+		TxID:        event.tx.Txid,
+		TxHex:       txHex,
+		BlockHash:   blockhash,
+		BlockHeight: blockheight,
+		BlockTime:   blocktime,
+		Accounts:    map[string]struct{}{event.account: {}},
+	})
 
 	chUtxos := s.getUtxoChannelByAccount(event.account)
 	if len(newUtxos) > 0 {
-		go func() { chUtxos <- newUtxos }()
+		go s.sendUtxos(chUtxos, newUtxos)
 	}
 
 	if len(spentUtxos) > 0 {
-		go func() { chUtxos <- spentUtxos }()
+		go s.sendUtxos(chUtxos, spentUtxos)
 	}
 
 	if len(confirmedUtxos) > 0 {
-		go func() { chUtxos <- confirmedUtxos }()
+		go s.sendUtxos(chUtxos, confirmedUtxos)
 	}
 
 	if len(confirmedSpentUtxos) > 0 {
-		go func() { chUtxos <- confirmedSpentUtxos }()
+		go s.sendUtxos(chUtxos, confirmedSpentUtxos)
 	}
 }
 

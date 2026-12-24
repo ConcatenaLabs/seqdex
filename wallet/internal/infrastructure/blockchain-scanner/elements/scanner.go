@@ -59,8 +59,20 @@ type scannerService struct {
 	lock       *sync.RWMutex
 	// done ends the report loop; reports waits for it to have ended, so the channels it
 	// sends on are closed only once nothing can send on them.
-	done    chan struct{}
-	reports *sync.WaitGroup
+	done     chan struct{}
+	reports  *sync.WaitGroup
+	stopOnce sync.Once
+
+	// ackMu guards the unacknowledged report heights for this account so
+	// checkpoints never advance past a coin report that has not been durably
+	// persisted by the account listener.
+	ackMu              sync.Mutex
+	queuedReports      []uint32
+	hasActiveReport    bool
+	activeReportHeight uint32
+	pendingUtxos       []uint32
+	hasFailedHeight    bool
+	failedHeight       uint32
 
 	log  func(format string, a ...interface{})
 	warn func(err error, format string, a ...interface{})
@@ -100,6 +112,9 @@ func newScannerSvc(
 	if n, ok := scannerSvc.svc.(interface{ SetName(string) }); ok {
 		n.SetName(accountName)
 	}
+	if h, ok := scannerSvc.svc.(interface{ SetReportHook(func(uint32)) }); ok {
+		h.SetReportHook(scannerSvc.recordQueuedReport)
+	}
 	chReports, _ := scannerSvc.svc.Start()
 	scannerSvc.reports.Add(1)
 	go func() {
@@ -109,19 +124,165 @@ func newScannerSvc(
 	return scannerSvc
 }
 
-func (s *scannerService) stop() {
-	close(s.done)
-	s.svc.Stop()
-	s.reports.Wait()
-	close(s.chTxs)
-	close(s.chUtxos)
+func newStoppedScannerSvc(accountName string) *scannerService {
+	done := make(chan struct{})
+	close(done)
+	chTxs := make(chan *domain.Transaction)
+	close(chTxs)
+	chUtxos := make(chan []*domain.Utxo)
+	close(chUtxos)
+	sc := &scannerService{
+		recoveryBarrier: make(chan chan bool),
+		recoveryAck:     make(chan bool),
+		transactionAck:  make(chan error),
+		accountName:     accountName,
+		blindingKeys:    make(map[string][]byte),
+		chTxs:           chTxs,
+		chUtxos:         chUtxos,
+		lock:            &sync.RWMutex{},
+		done:            done,
+		reports:         &sync.WaitGroup{},
+		log:             func(string, ...interface{}) {},
+		warn:            func(error, string, ...interface{}) {},
+	}
+	sc.stopOnce.Do(func() {})
+	return sc
 }
 
-// deliver hands the account's listener what a report found, waiting for it to take it.
-// A report must never be dropped: a dropped one is a coin the wallet never learns it
-// received, or a coin it keeps offering after it was spent. It gives up only when the
-// scanner stops.
-func (s *scannerService) deliverUtxos(utxos []*domain.Utxo) bool {
+func (s *scannerService) stop() {
+	s.stopOnce.Do(func() {
+		if s.done != nil {
+			close(s.done)
+		}
+		if s.svc != nil {
+			s.svc.Stop()
+		}
+		if s.reports != nil {
+			s.reports.Wait()
+		}
+		if s.chTxs != nil {
+			close(s.chTxs)
+		}
+		if s.chUtxos != nil {
+			close(s.chUtxos)
+		}
+	})
+}
+
+func (s *scannerService) isStopped() bool {
+	if s.done == nil {
+		return false
+	}
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *scannerService) recordQueuedReport(blockHeight uint32) {
+	s.ackMu.Lock()
+	s.queuedReports = append(s.queuedReports, blockHeight)
+	s.ackMu.Unlock()
+}
+
+func (s *scannerService) beginReport(blockHeight uint32) {
+	s.ackMu.Lock()
+	if len(s.queuedReports) > 0 {
+		copy(s.queuedReports, s.queuedReports[1:])
+		s.queuedReports = s.queuedReports[:len(s.queuedReports)-1]
+	}
+	s.hasActiveReport = true
+	s.activeReportHeight = blockHeight
+	s.ackMu.Unlock()
+}
+
+func (s *scannerService) finishReport() {
+	s.ackMu.Lock()
+	s.hasActiveReport = false
+	s.ackMu.Unlock()
+}
+
+func (s *scannerService) acknowledgeUtxos(err error) {
+	s.ackMu.Lock()
+	defer s.ackMu.Unlock()
+	if len(s.pendingUtxos) == 0 {
+		return
+	}
+	h := s.pendingUtxos[0]
+	copy(s.pendingUtxos, s.pendingUtxos[1:])
+	s.pendingUtxos = s.pendingUtxos[:len(s.pendingUtxos)-1]
+	if err != nil {
+		if !s.hasFailedHeight || h < s.failedHeight {
+			s.failedHeight = h
+			s.hasFailedHeight = true
+		}
+	}
+}
+
+func (s *scannerService) lowestUnackedHeight() (uint32, bool) {
+	s.ackMu.Lock()
+	defer s.ackMu.Unlock()
+
+	var low uint32
+	var ok bool
+	consider := func(h uint32) {
+		if !ok || h < low {
+			low, ok = h, true
+		}
+	}
+	if s.hasFailedHeight {
+		consider(s.failedHeight)
+	}
+	if s.hasActiveReport {
+		consider(s.activeReportHeight)
+	}
+	for _, h := range s.queuedReports {
+		consider(h)
+	}
+	for _, h := range s.pendingUtxos {
+		consider(h)
+	}
+	return low, ok
+}
+
+// checkpointHeight returns the highest block height safe to persist as this
+// account's checkpoint: the scanner's LowestUnscanned capped by the lowest
+// unacknowledged or failed coin report height.
+func (s *scannerService) checkpointHeight() (uint32, bool) {
+	if s.svc == nil {
+		return 0, false
+	}
+	p, ok := s.svc.(interface{ LowestUnscanned() (uint32, bool) })
+	if !ok {
+		return 0, false
+	}
+	low, ok := p.LowestUnscanned()
+	if !ok {
+		return 0, false
+	}
+	if unacked, hasUnacked := s.lowestUnackedHeight(); hasUnacked && unacked < low {
+		low = unacked
+	}
+	return low, true
+}
+
+// deliverUtxos hands the account's listener what a report found, waiting for it
+// to take it. A report must never be dropped: a dropped one is a coin the wallet
+// never learns it received, or a coin it keeps offering after it was spent. It
+// gives up only when the scanner stops.
+func (s *scannerService) deliverUtxos(utxos []*domain.Utxo, blockHeight uint32) bool {
+	select {
+	case <-s.done:
+		return false
+	default:
+	}
+	if len(utxos) > 0 {
+		s.ackMu.Lock()
+		s.pendingUtxos = append(s.pendingUtxos, blockHeight)
+		s.ackMu.Unlock()
+	}
 	select {
 	case s.chUtxos <- utxos:
 		return true
@@ -134,6 +295,11 @@ func (s *scannerService) deliverUtxos(utxos []*domain.Utxo) bool {
 // Failed writes retry with backoff; shutdown interrupts both waits.
 func (s *scannerService) deliverTx(tx *domain.Transaction) bool {
 	for {
+		select {
+		case <-s.done:
+			return false
+		default:
+		}
 		select {
 		case s.chTxs <- tx:
 		case <-s.done:
@@ -194,6 +360,9 @@ func (s *scannerService) watchAddresses(addressesInfo []domain.AddressInfo) {
 func (s *scannerService) watchAddressesFrom(addressesInfo []domain.AddressInfo, start uint32) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
+	if s.svc == nil || s.isStopped() {
+		return
+	}
 
 	for _, info := range addressesInfo {
 		// Prevent duplicates
@@ -224,6 +393,9 @@ func (s *scannerService) watchUtxos(utxos []domain.UtxoInfo) {
 	start := s.startFor()
 	s.lock.Lock()
 	defer s.lock.Unlock()
+	if s.svc == nil || s.isStopped() {
+		return
+	}
 
 	for _, u := range utxos {
 		hash, _ := elementsutil.TxIDToBytes(u.TxID)
@@ -242,12 +414,17 @@ func (s *scannerService) watchUtxos(utxos []domain.UtxoInfo) {
 func (s *scannerService) listenToReports(chReports <-chan scanner.Report) {
 	s.log("start listening to incoming reports from node")
 	for {
+		select {
+		case <-s.done:
+			return
+		default:
+		}
 		var r scanner.Report
 		var ok bool
 		select {
 		case result := <-s.recoveryBarrier:
 			// The empty batch is an application persistence barrier, never a coin event.
-			if !s.deliverUtxos(nil) {
+			if !s.deliverUtxos(nil, 0) {
 				result <- false
 				return
 			}
@@ -266,9 +443,12 @@ func (s *scannerService) listenToReports(chReports <-chan scanner.Report) {
 		case <-s.done:
 			return
 		}
+		reportHeight := r.BlockHeight
+		s.beginReport(reportHeight)
 		time.Sleep(time.Millisecond)
 
 		if r.Transaction == nil {
+			s.finishReport()
 			continue
 		}
 
@@ -309,7 +489,7 @@ func (s *scannerService) listenToReports(chReports <-chan scanner.Report) {
 				},
 			})
 		}
-		if len(spentUtxos) > 0 && !s.deliverUtxos(spentUtxos) {
+		if len(spentUtxos) > 0 && !s.deliverUtxos(spentUtxos, reportHeight) {
 			return
 		}
 
@@ -359,9 +539,10 @@ func (s *scannerService) listenToReports(chReports <-chan scanner.Report) {
 			})
 		}
 
-		if len(newUtxos) > 0 && !s.deliverUtxos(newUtxos) {
+		if len(newUtxos) > 0 && !s.deliverUtxos(newUtxos, reportHeight) {
 			return
 		}
+		s.finishReport()
 	}
 }
 

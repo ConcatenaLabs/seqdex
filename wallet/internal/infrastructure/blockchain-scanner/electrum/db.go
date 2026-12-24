@@ -35,8 +35,11 @@ type dbEvent struct {
 // A transaction is represented by an object containing its hash and the height
 // of the block in which it's included if confirmed (0 or -1 otherwise).
 type db struct {
-	lock   *sync.RWMutex
-	chLock *sync.RWMutex
+	lock      *sync.RWMutex
+	chLock    *sync.RWMutex
+	done      chan struct{}
+	closeOnce sync.Once
+	closed    bool
 
 	txHistoryByAccount map[string]map[string]int64
 	eventHandler       func(dbEvent)
@@ -47,6 +50,7 @@ func newDb() *db {
 	db := &db{
 		lock:   &sync.RWMutex{},
 		chLock: &sync.RWMutex{},
+		done:   make(chan struct{}),
 
 		txHistoryByAccount: make(map[string]map[string]int64),
 		chEvents:           make(chan dbEvent),
@@ -99,10 +103,15 @@ func (d *db) listen() {
 }
 
 func (d *db) publishEvent(event dbEvent) {
-	d.chLock.Lock()
-	defer d.chLock.Unlock()
-
-	go func() { d.chEvents <- event }()
+	d.chLock.RLock()
+	defer d.chLock.RUnlock()
+	if d.closed {
+		return
+	}
+	select {
+	case d.chEvents <- event:
+	case <-d.done:
+	}
 }
 
 func (d *db) registerEventHandler(handler func(event dbEvent)) {
@@ -115,5 +124,13 @@ func (d *db) registerEventHandler(handler func(event dbEvent)) {
 }
 
 func (d *db) close() {
-	close(d.chEvents)
+	d.closeOnce.Do(func() {
+		if d.done != nil {
+			close(d.done)
+		}
+		d.chLock.Lock()
+		d.closed = true
+		close(d.chEvents)
+		d.chLock.Unlock()
+	})
 }
