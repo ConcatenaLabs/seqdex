@@ -30,14 +30,14 @@ func (r *filtersRepo) PutFilter(
 }
 
 func (r *filtersRepo) GetFilter(
-	_ context.Context, key repository.FilterKey,
+	ctx context.Context, key repository.FilterKey,
 ) (*repository.FilterEntry, error) {
 	hash, err := chainhash.NewHash(key.BlockHash)
 	if err != nil {
 		return nil, err
 	}
 	// a block's filter never changes: asked of the node once for every account
-	return r.cache.getOrLoad(hash.String(), func() (*repository.FilterEntry, error) { return r.loadFilter(key, hash) }, nil)
+	return r.cache.getOrLoadContext(ctx, hash.String(), func() (*repository.FilterEntry, error) { return r.loadFilter(key, hash) }, nil)
 }
 
 func (r *filtersRepo) loadFilter(key repository.FilterKey, hash *chainhash.Hash) (*repository.FilterEntry, error) {

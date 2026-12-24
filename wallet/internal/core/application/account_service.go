@@ -138,7 +138,17 @@ func (as *AccountService) startListener(fn func()) {
 func (as *AccountService) CreateAccountBIP44(
 	ctx context.Context, label string, unconf bool,
 ) (*AccountInfo, error) {
-	_, birthdayBlockHeight, err := as.bcScanner.GetLatestBlock()
+	var (
+		birthdayBlockHeight uint32
+		err                 error
+	)
+	if sc, ok := as.bcScanner.(interface {
+		GetLatestBlockContext(context.Context) ([]byte, uint32, error)
+	}); ok {
+		_, birthdayBlockHeight, err = sc.GetLatestBlockContext(ctx)
+	} else {
+		_, birthdayBlockHeight, err = as.bcScanner.GetLatestBlock()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +223,7 @@ func (as *AccountService) ListAddressesForAccount(
 		return nil, err
 	}
 
-	addressesInfo, err := w.AllDerivedAddressesForAccount(accountName)
+	addressesInfo, err := w.AllDerivedAddressesForAccountContext(ctx, accountName)
 	if err != nil {
 		return nil, err
 	}

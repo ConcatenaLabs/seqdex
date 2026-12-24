@@ -293,6 +293,9 @@ func (r *walletRepository) deriveNextAddressesForAccount(
 
 	addressesInfo := make([]domain.AddressInfo, 0, numOfAddress)
 	for i := uint64(0); i < numOfAddress; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var addrInfo *domain.AddressInfo
 		if internal {
 			addrInfo, err = w.DeriveNextInternalAddressForAccount(accountName)
@@ -303,6 +306,9 @@ func (r *walletRepository) deriveNextAddressesForAccount(
 			return nil, err
 		}
 		addressesInfo = append(addressesInfo, *addrInfo)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	acc, err := w.GetAccount(accountName)

@@ -53,6 +53,9 @@ func boundHeavy(
 	if !heavyMethods[info.FullMethod] {
 		return handler(ctx, req)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	slots := heavySlots
 	select {
 	case slots <- struct{}{}:
@@ -71,5 +74,8 @@ func boundHeavy(
 		}
 	}
 	defer func() { <-slots }()
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	return handler(ctx, req)
 }

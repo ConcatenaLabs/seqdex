@@ -2,6 +2,7 @@ package domain
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"fmt"
 	"sort"
@@ -357,7 +358,15 @@ func (w *Wallet) DeriveNextInternalAddressForAccount(
 func (w *Wallet) AllDerivedAddressesForAccount(
 	accountName string,
 ) ([]AddressInfo, error) {
-	return w.allDerivedAddressesForAccount(accountName, true)
+	return w.allDerivedAddressesForAccount(context.Background(), accountName, true)
+}
+
+// AllDerivedAddressesForAccountContext is like AllDerivedAddressesForAccount
+// but aborts promptly with ctx.Err() if ctx is cancelled during derivation.
+func (w *Wallet) AllDerivedAddressesForAccountContext(
+	ctx context.Context, accountName string,
+) ([]AddressInfo, error) {
+	return w.allDerivedAddressesForAccount(ctx, accountName, true)
 }
 
 // AllDerivedExternalAddressesForAccount returns info about all derived
@@ -365,7 +374,7 @@ func (w *Wallet) AllDerivedAddressesForAccount(
 func (w *Wallet) AllDerivedExternalAddressesForAccount(
 	accountName string,
 ) ([]AddressInfo, error) {
-	return w.allDerivedAddressesForAccount(accountName, false)
+	return w.allDerivedAddressesForAccount(context.Background(), accountName, false)
 }
 
 func (w *Wallet) IsValidPassword(password string) bool {
@@ -446,8 +455,11 @@ func (w *Wallet) deriveNextAddressForAccount(
 }
 
 func (w *Wallet) allDerivedAddressesForAccount(
-	accountName string, includeInternals bool,
+	ctx context.Context, accountName string, includeInternals bool,
 ) ([]AddressInfo, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	account, err := w.getAccount(accountName)
 	if err != nil {
 		return nil, err
@@ -471,7 +483,11 @@ func (w *Wallet) allDerivedAddressesForAccount(
 		infoLen += account.NextInternalIndex
 	}
 	info := make([]AddressInfo, 0, infoLen)
+	const deriveCheckEvery = 64
 	for i := 0; i < int(account.NextExternalIndex); i++ {
+		if ctx != nil && i%deriveCheckEvery == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		derivationPath := fmt.Sprintf(
 			"%d'/%d/%d", account.Index, externalChain, i,
 		)
@@ -496,6 +512,9 @@ func (w *Wallet) allDerivedAddressesForAccount(
 	}
 	if includeInternals {
 		for i := 0; i < int(account.NextInternalIndex); i++ {
+			if ctx != nil && i%deriveCheckEvery == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			derivationPath := fmt.Sprintf(
 				"%d'/%d/%d", account.Index, internalChain, i,
 			)

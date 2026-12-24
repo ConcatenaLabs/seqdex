@@ -56,11 +56,17 @@ func (r *recovery) ListTransactions(req *pb.ListTransactionsRequest, stream pb.R
 		size = 500
 	}
 	for page := req.GetPageNumber(); ; page++ {
+		if err := stream.Context().Err(); err != nil {
+			return err
+		}
 		txs, err := r.appSvc.ListTransactions(stream.Context(), domain.TransactionFilter{MinBlockHeight: minimum, PageSize: size, PageNumber: page})
 		if err != nil {
 			return err
 		}
 		for _, tx := range txs {
+			if err := stream.Context().Err(); err != nil {
+				return err
+			}
 			event := pb.TxEventType_TX_EVENT_TYPE_UNCONFIRMED
 			if tx.IsConfirmed() {
 				event = pb.TxEventType_TX_EVENT_TYPE_CONFIRMED

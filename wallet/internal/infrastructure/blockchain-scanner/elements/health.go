@@ -1,6 +1,7 @@
 package elements_scanner
 
 import (
+	"context"
 	"fmt"
 	"time"
 )
@@ -35,6 +36,11 @@ func (s *service) stallThreshold() time.Duration {
 // tip has been unreachable for that long while scanners are active, it returns
 // false with a diagnostic reason.
 func (s *service) ScannerHealth() (bool, string) {
+	return s.ScannerHealthContext(context.Background())
+}
+
+// ScannerHealthContext is like ScannerHealth but bounds the node tip lookup by ctx.
+func (s *service) ScannerHealthContext(ctx context.Context) (bool, string) {
 	type snapshot struct {
 		name string
 		svc  scannerLiveness
@@ -59,8 +65,11 @@ func (s *service) ScannerHealth() (bool, string) {
 	now := s.now()
 	limit := s.stallThreshold()
 
-	tip, tipErr := s.tipHeight()
+	tip, tipErr := s.tipHeightContext(ctx)
 	if tipErr != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return false, ctx.Err().Error()
+		}
 		for _, sc := range active {
 			if _, hasWatches := sc.svc.LowestUnscanned(); !hasWatches {
 				continue

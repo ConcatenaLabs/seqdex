@@ -43,6 +43,10 @@ type unconfirmedAncestorCounter interface {
 	UnconfirmedAncestorCount(txid string) (int, bool)
 }
 
+type unconfirmedAncestorCounterContext interface {
+	UnconfirmedAncestorCountContext(ctx context.Context, txid string) (int, bool)
+}
+
 // TransactionService is responsible for operations related to one or more
 // accounts:
 //   - Get info about a wallet-related transaction.
@@ -196,7 +200,7 @@ func (ts *TransactionService) EstimateFees(
 	if err != nil {
 		return 0, err
 	}
-	externalInputs, err := ts.getExternalInputs(walletInputs, ins)
+	externalInputs, err := ts.getExternalInputs(ctx, walletInputs, ins)
 	if err != nil {
 		return 0, err
 	}
@@ -252,6 +256,11 @@ func (ts *TransactionService) BroadcastTransaction(
 		}
 	}
 
+	if sc, ok := ts.bcScanner.(interface {
+		BroadcastTransactionContext(context.Context, string) (string, error)
+	}); ok {
+		return sc.BroadcastTransactionContext(ctx, txHex)
+	}
 	return ts.bcScanner.BroadcastTransaction(txHex)
 }
 
@@ -563,12 +572,17 @@ const exchangeRateScale = 100_000_000
 // native asset is always eligible at 1:1; every other asset is eligible only
 // when the node reports a positive rate for it. A nil/unsupporting scanner
 // yields (0, false) so callers fall back to the native fee asset.
-func (ts *TransactionService) feeExchangeRate(asset string) (uint64, bool) {
+func (ts *TransactionService) feeExchangeRate(ctx context.Context, asset string) (uint64, bool) {
 	if asset == ts.network.AssetID {
 		return exchangeRateScale, true
 	}
 	if ts.bcScanner == nil {
 		return 0, false
+	}
+	if sc, ok := ts.bcScanner.(interface {
+		FeeExchangeRateContext(context.Context, string) (uint64, bool)
+	}); ok {
+		return sc.FeeExchangeRateContext(ctx, asset)
 	}
 	return ts.bcScanner.FeeExchangeRate(asset)
 }
@@ -653,9 +667,12 @@ func (ts *TransactionService) Transfer(
 	if assets := outputs.totalAmountByAsset(); len(assets) == 1 {
 		for asset := range assets {
 			if asset != ts.network.AssetID {
-				if rate, eligible := ts.feeExchangeRate(asset); eligible {
+				if rate, eligible := ts.feeExchangeRate(ctx, asset); eligible {
 					feeAsset = asset
 					feeRate = rate
+				}
+				if err := ctx.Err(); err != nil {
+					return "", err
 				}
 			}
 		}
@@ -1413,7 +1430,7 @@ func (ts *TransactionService) findLockedInputs(
 }
 
 func (ts *TransactionService) getExternalInputs(
-	walletIns []wallet.Input, txIns Inputs,
+	ctx context.Context, walletIns []wallet.Input, txIns Inputs,
 ) ([]wallet.Input, error) {
 	isExternalInput := func(in Input) bool {
 		for _, walletIn := range walletIns {
@@ -1434,7 +1451,17 @@ func (ts *TransactionService) getExternalInputs(
 		return nil, nil
 	}
 
-	utxos, err := ts.bcScanner.GetUtxos(externalUtxos)
+	var (
+		utxos []domain.Utxo
+		err   error
+	)
+	if sc, ok := ts.bcScanner.(interface {
+		GetUtxosContext(context.Context, []domain.Utxo) ([]domain.Utxo, error)
+	}); ok {
+		utxos, err = sc.GetUtxosContext(ctx, externalUtxos)
+	} else {
+		utxos, err = ts.bcScanner.GetUtxos(externalUtxos)
+	}
 	if err != nil {
 		return nil, err
 	}

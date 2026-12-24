@@ -93,7 +93,14 @@ func (ws *WalletService) CreateWallet(
 		return fmt.Errorf("wallet is already initialized")
 	}
 
-	_, birthdayBlockHeight, err := ws.bcScanner.GetLatestBlock()
+	var birthdayBlockHeight uint32
+	if sc, ok := ws.bcScanner.(interface {
+		GetLatestBlockContext(context.Context) ([]byte, uint32, error)
+	}); ok {
+		_, birthdayBlockHeight, err = sc.GetLatestBlockContext(ctx)
+	} else {
+		_, birthdayBlockHeight, err = ws.bcScanner.GetLatestBlock()
+	}
 	if err != nil {
 		return
 	}
@@ -433,10 +440,18 @@ type scannerHealthChecker interface {
 	ScannerHealth() (bool, string)
 }
 
-func (ws *WalletService) GetStatus(_ context.Context) WalletStatus {
+type scannerHealthContextChecker interface {
+	ScannerHealthContext(context.Context) (bool, string)
+}
+
+func (ws *WalletService) GetStatus(ctx context.Context) WalletStatus {
 	synced := ws.isSynced()
 	if synced {
-		if hc, ok := ws.bcScanner.(scannerHealthChecker); ok {
+		if hc, ok := ws.bcScanner.(scannerHealthContextChecker); ok {
+			if healthy, _ := hc.ScannerHealthContext(ctx); !healthy {
+				synced = false
+			}
+		} else if hc, ok := ws.bcScanner.(scannerHealthChecker); ok {
 			if healthy, _ := hc.ScannerHealth(); !healthy {
 				synced = false
 			}
@@ -450,7 +465,10 @@ func (ws *WalletService) GetStatus(_ context.Context) WalletStatus {
 }
 
 func (ws *WalletService) GetInfo(ctx context.Context) (*WalletInfo, error) {
-	w, _ := ws.repoManager.WalletRepository().GetWallet(ctx)
+	w, err := ws.repoManager.WalletRepository().GetWallet(ctx)
+	if err != nil && ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 
 	if w == nil || w.IsLocked() {
 		return &WalletInfo{
@@ -460,7 +478,18 @@ func (ws *WalletService) GetInfo(ctx context.Context) (*WalletInfo, error) {
 		}, nil
 	}
 
-	birthdayBlock, _ := ws.bcScanner.GetBlockHash(w.BirthdayBlockHeight)
+	var birthdayBlock []byte
+	if sc, ok := ws.bcScanner.(interface {
+		GetBlockHashContext(context.Context, uint32) ([]byte, error)
+	}); ok {
+		var bhErr error
+		birthdayBlock, bhErr = sc.GetBlockHashContext(ctx, w.BirthdayBlockHeight)
+		if bhErr != nil && ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	} else {
+		birthdayBlock, _ = ws.bcScanner.GetBlockHash(w.BirthdayBlockHeight)
+	}
 	accounts := make([]AccountInfo, 0, len(w.Accounts))
 	for _, a := range w.Accounts {
 		accounts = append(accounts, AccountInfo{a.AccountInfo})

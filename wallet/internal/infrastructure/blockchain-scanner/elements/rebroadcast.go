@@ -1,6 +1,7 @@
 package elements_scanner
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -384,10 +385,14 @@ func (s *service) txStanding(txid string) (present bool, confs int64, err error)
 // ancestorcount (which includes txid itself) if txid is currently in the node's
 // mempool.
 func (s *service) UnconfirmedAncestorCount(txid string) (int, bool) {
-	if s.rpcClient == nil || txid == "" {
+	return s.UnconfirmedAncestorCountContext(context.Background(), txid)
+}
+
+func (s *service) UnconfirmedAncestorCountContext(ctx context.Context, txid string) (int, bool) {
+	if s.rpcClient == nil || txid == "" || (ctx != nil && ctx.Err() != nil) {
 		return 0, false
 	}
-	resp, err := s.rpcClient.call("getmempoolentry", []interface{}{txid})
+	resp, err := s.rpcClient.callContext(ctx, "getmempoolentry", []interface{}{txid})
 	if err != nil {
 		return 0, false
 	}
