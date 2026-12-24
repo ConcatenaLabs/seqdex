@@ -52,6 +52,10 @@ type fakeSeqNode struct {
 	// locked tracks locked outpoints ("txid:vout" -> persistent bool).
 	locked map[string]bool
 
+	// mempool and rawTxs back getrawmempool and getrawtransaction for spend-following tests.
+	mempool []string
+	rawTxs  map[string]map[string]interface{}
+
 	changeScripts []string
 	nextChange    int
 
@@ -87,6 +91,7 @@ func newFakeSeqNode(medianTime int64) *fakeSeqNode {
 		locked:           map[string]bool{},
 		minRelayRfaPerVb: 2,
 		rpcCalls:         map[string]int{},
+		rawTxs:           map[string]map[string]interface{}{},
 	}
 }
 
@@ -540,6 +545,23 @@ func (f *fakeSeqNode) start(t *testing.T) (*xchain.Chain, func()) {
 			f.broadcastTxs = append(f.broadcastTxs, tx)
 			f.broadcastRaw = append(f.broadcastRaw, rawHex)
 			reply(txid, "")
+
+		case "getrawmempool":
+			if f.mempool == nil {
+				reply([]string{}, "")
+				return
+			}
+			reply(f.mempool, "")
+
+		case "getrawtransaction":
+			var txid string
+			_ = json.Unmarshal(req.Params[0], &txid)
+			raw, ok := f.rawTxs[txid]
+			if !ok {
+				reply(nil, "No such mempool or blockchain transaction")
+				return
+			}
+			reply(raw, "")
 
 		default:
 			reply(nil, "unsupported rpc method: "+req.Method)

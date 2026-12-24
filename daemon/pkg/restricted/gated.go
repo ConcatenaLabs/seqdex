@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/aejkcs50/seqdex/daemon/pkg/covenant"
@@ -218,11 +219,31 @@ func (p *Party) PlaceGated(t GatedTerms, rfaPerVb uint64) (*Placed, error) {
 	return pl, nil
 }
 
+// DefaultRefundRfaPerVb is the fee rate (reference atoms per vbyte) used by
+// RefundGated when no explicit fee rate is supplied.
+const DefaultRefundRfaPerVb uint64 = 2
+
 // RefundGated sends what is left of a gated order home to the maker's enclave
-// once its expiry has passed: the order at input 0, its whole value at output
-// 0, the reserved coin as the fee. It returns "" when the order is gone
-// (filled whole, or already sent home).
+// once its expiry has passed, using DefaultRefundRfaPerVb. It returns "" when
+// the order is gone (filled whole, or already sent home).
 func (p *Party) RefundGated(pl *Placed) (string, error) {
+	return p.RefundGatedAt(pl, DefaultRefundRfaPerVb)
+}
+
+// RefundGatedAt sends what is left of a gated order home to the maker's
+// enclave once its expiry has passed: the order at input 0, its whole value at
+// output 0, paid from the reserved coin when that coin is unspent, its asset
+// is still accepted for fees by the node, and its value covers the fee at
+// rfaPerVb; otherwise it falls back to explicit wallet coins of any accepted
+// fee asset. It returns "" when the order is gone (filled whole, or already
+// sent home).
+func (p *Party) RefundGatedAt(pl *Placed, rfaPerVb uint64) (string, error) {
+	if p == nil || p.Node == nil || p.Node.Chain == nil {
+		return "", fmt.Errorf("restricted party is incomplete")
+	}
+	if pl == nil {
+		return "", fmt.Errorf("placed gated order is nil")
+	}
 	if now := p.Node.Now(); now.Unix() < int64(pl.Order.Expiry) {
 		return "", fmt.Errorf("the refund opens at the expiry %d (now %d)", pl.Order.Expiry, now.Unix())
 	}
@@ -239,19 +260,31 @@ func (p *Party) RefundGated(pl *Placed) (string, error) {
 			return "", err
 		}
 		if c != nil {
-			if !bytes.Equal(c.Script, tree.ScriptPubKey) {
+			if !bytes.Equal(c.Script, tree.ScriptPubKey) || c.Asset != pl.Order.AssetA {
 				return "", fmt.Errorf("%s:%d is not the order", txid, vout)
 			}
-			home := append([]byte{0x51, 0x20}, pl.Order.MakerEnclave[:]...)
-			u, err := BuildRefund(RefundPlan{Coin: *c, Home: home,
-				Leaf: covenant.TapLeaf{Script: tree.RefundLeaf, Control: tree.RefundControl}, FeeCoin: pl.Reserve, TSeq: pl.Order.Expiry})
+			rates, err := p.Node.FeeRates()
 			if err != nil {
 				return "", err
 			}
-			if err := p.Node.SignWallet(u); err != nil {
-				return "", err
+			excludeAssets := map[string]bool{
+				strings.ToLower(Display(pl.Order.AssetA)): true,
 			}
-			return p.Node.Broadcast(u)
+			if p.Asset != "" {
+				excludeAssets[strings.ToLower(p.Asset)] = true
+			}
+			skipOutpoints := map[string]bool{
+				outpointKey(c.Txid, c.Vout): true,
+			}
+			var reserve *Coin
+			if pl.Reserve.Txid != "" {
+				rc := pl.Reserve
+				reserve = &rc
+			}
+			home := append([]byte{0x51, 0x20}, pl.Order.MakerEnclave[:]...)
+			leaf := covenant.TapLeaf{Script: tree.RefundLeaf, Control: tree.RefundControl}
+			rtxid, _, err := p.refundLeg(*c, home, leaf, pl.Order.Expiry, reserve, nil, rates, excludeAssets, skipOutpoints, rfaPerVb)
+			return rtxid, err
 		}
 		spender, _, err := p.Node.SpendWitness(txid, vout)
 		if err != nil {
@@ -265,7 +298,9 @@ func (p *Party) RefundGated(pl *Placed) (string, error) {
 			return "", err
 		}
 		if !ok {
-			_ = p.Node.Unlock([]Coin{pl.Reserve})
+			if pl.Reserve.Txid != "" {
+				_ = p.Node.UnlockUnreserved([]Coin{pl.Reserve})
+			}
 			return "", nil
 		}
 		txid, vout = spender, next

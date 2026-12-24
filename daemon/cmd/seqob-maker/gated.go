@@ -132,15 +132,23 @@ func postOffer(relay string, o *seqobv1.Offer) error {
 }
 
 func runGatedMaker(cfg gatedMakerConfig) {
-	if cfg.seqRPCURL == "" || cfg.policyServer == "" || cfg.aid == "" || cfg.enclaveKey == nil || cfg.feeAsset == "" {
+	if cfg.resume {
+		if cfg.seqRPCURL == "" {
+			fatal("-mode gated -resume requires -xseq-rpc")
+		}
+	} else if cfg.seqRPCURL == "" || cfg.policyServer == "" || cfg.aid == "" || cfg.enclaveKey == nil || cfg.feeAsset == "" {
 		fatal("-mode gated requires -xseq-rpc, -policy-server, -openamp-aid, -openamp-key and -pot-asset (the fee asset)")
 	}
 	seqRPC, err := rpcFromURL(cfg.seqRPCURL)
 	if err != nil {
 		fatal("-xseq-rpc: %v", err)
 	}
+	var policy *restricted.Policy
+	if cfg.policyServer != "" {
+		policy = restricted.NewPolicy(cfg.policyServer)
+	}
 	party := &restricted.Party{Node: &restricted.Node{Chain: xchain.NewChain(seqRPC, cfg.seqWallet)},
-		Policy: restricted.NewPolicy(cfg.policyServer), AID: cfg.aid, Key: cfg.enclaveKey, Asset: cfg.asset}
+		Policy: policy, AID: cfg.aid, Key: cfg.enclaveKey, Asset: cfg.asset}
 	if err := os.MkdirAll(cfg.stateDir, 0o700); err != nil {
 		fatal("create -xstate-dir %s: %v", cfg.stateDir, err)
 	}
@@ -217,9 +225,18 @@ func resumeGated(cfg gatedMakerConfig, party *restricted.Party) int {
 		if st.Ended != "" {
 			continue
 		}
-		pp := *party
-		pp.Asset = restricted.Display(st.Placed.Order.AssetA)
-		txid, err := pp.RefundGated(st.Placed)
+		pp := &restricted.Party{
+			Node:   party.Node,
+			Policy: party.Policy,
+			AID:    party.AID,
+			Key:    party.Key,
+			Asset:  restricted.Display(st.Placed.Order.AssetA),
+		}
+		rfaPerVb := cfg.rfaPerVb
+		if rfaPerVb == 0 {
+			rfaPerVb = restricted.DefaultRefundRfaPerVb
+		}
+		txid, err := pp.RefundGatedAt(st.Placed, rfaPerVb)
 		switch {
 		case err != nil:
 			fmt.Printf("resume %s: still owed: %v\n", st.Placed.Txid, err)

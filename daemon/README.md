@@ -389,7 +389,9 @@ one; the relay grants makers no special standing. Its settlement modes:
   the signed offer, and exits; buyers fill it through the policy server. The
   placement is written to `-xstate-dir/gated-<txid>.json`; with `-resume`, every
   saved order past its expiry is sent home to the enclave, following it through
-  partial fills, and it exits non-zero while an order still waits for its
+  partial fills (paying the fee from the reserved coin when its asset is
+  accepted and covers `-rfa-per-vb`, or falling back to an accepted fee coin
+  from the wallet), and it exits non-zero while an order still waits for its
   expiry.
 - `-mode cross`: BTC-for-asset on-chain HTLC swaps. Funds legs from node
   wallets directly: needs `-btc-rpc`/`-btc-wallet`/`-btc-chain`
