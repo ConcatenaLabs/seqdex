@@ -393,14 +393,26 @@ one; the relay grants makers no special standing. Its settlement modes:
   expiry.
 - `-mode cross`: BTC-for-asset on-chain HTLC swaps. Funds legs from node
   wallets directly: needs `-btc-rpc`/`-btc-wallet`/`-btc-chain`
-  (testnet4|regtest) and `-xseq-rpc`/`-xseq-wallet`. Pair is always
+  (default `testnet4`; also accepts `regtest`, `testnet3`, `testnet`,
+  `mainnet`, `main`) and `-xseq-rpc`/`-xseq-wallet`. Pair is always
   base = the asset (`-base`), quote = the `"BTC"` sentinel; `-base-amount` is
-  asset atoms, `-quote-amount` BTC sats; no partial fills. Per-lift session
-  state persists under `-xstate-dir`; `-resume` finishes every non-terminal
-  session (claim or refund) after a restart, then exits. Safety dials:
-  `-min-btc-conf` (default 1), `-btc-locktime-delta` (T_btc, default 100
-  parent blocks), `-seq-locktime-delta` (T_seq, default 240 Sequentia blocks),
-  `-btc-fee-rate`, `-spend-fee`.
+  asset atoms, `-quote-amount` BTC sats; partial fills are supported at or
+  above the BTC and asset dust-and-fee minimums (the maker re-rests an
+  eligible remainder and retires a sub-minimum remainder as filled). Per-lift
+  session state persists under `-xstate-dir`; `-resume` attempts to finish
+  every non-terminal session (claim or refund) after a restart, then exits.
+  Safety dials: `-min-btc-conf` (default `1`; `0` is refused unless
+  `-allow-zero-conf` is set for a trusted counterparty), `-btc-locktime-delta`
+  (`T_btc`, default `180` parent blocks, ~30 h, clearing the LSP payer-bridge
+  fund gate for `T_seq=240`), `-seq-locktime-delta` (`T_seq`, default `240`
+  Sequentia blocks, ~2 h), `-btc-fee-rate` (default `0`, the chain's floor),
+  `-spend-fee` (default `1000` native sats). Across the cross-chain binaries,
+  `seqob-cli` (`xlift`, `xsell`, `xsubas`, `xsubas-sell`) and `seqob-crosser`
+  also default `-min-btc-conf` to `1`: `xlift` and `xsell` refuse `0` unless
+  `-allow-zero-conf` is set, `xsubas` and `xsubas-sell` accept explicit `0`,
+  and `seqob-crosser` forwards `-min-btc-conf` to those `seqob-cli` drivers;
+  see `-help` (or `seqob-cli <subcommand> -help`) for each binary's full
+  defaults.
 
   Every Bitcoin payment of a swap (the HTLC funding, its claim, its refund)
   pays the going rate of the live mempool: the most of the chain's floor
@@ -419,11 +431,17 @@ one; the relay grants makers no special standing. Its settlement modes:
 - `-mode lightning`: submarine swaps (asset on-chain against BTC over
   Lightning). Needs `-ln-socket` (a SeqLN/CLN `lightning-rpc` on Bitcoin) plus
   `-xseq-rpc`/`-xseq-wallet`. `-side buy` serves the NORMAL direction (taker
-  sells the asset, maker pays the taker's invoice), `-side sell` the REVERSE
-  (maker locks the asset, taker pays the maker's invoice).
-  `-sub-anchor-depth` (default 3, floor 2) is the Bitcoin-anchor depth the
-  maker requires on the taker's Sequentia funding before taking the
-  irreversible Lightning action.
+  sells the asset, maker pays the taker's invoice; `-seq-locktime-delta`
+  defaults to `240`), where `-sub-anchor-depth` (default `3`, values below `2`
+  reset to `3`) is the Bitcoin-anchor depth the maker requires on the taker's
+  Sequentia funding before taking the irreversible Lightning action. `-side
+  sell` serves the REVERSE direction (maker locks the asset, taker pays the
+  maker's invoice and enforces its own `-min-anchor-depth`, default `3`,
+  values below `2` reset to `3`; the maker's `T_seq` delta above the Sequentia
+  tip is coupled to the `8`-block BTC invoice CLTV and floored at `820`
+  Sequentia blocks, preserving larger configured deltas). When `-max-0conf`
+  (default `0`, disabled) is positive, trades whose on-chain asset leg is at
+  most that cap skip the anchor-bury wait.
 - `-mode pureln`: both legs over Lightning, no on-chain leg and no anchor
   wait. Needs `-ln-socket` (counter leg) and `-asset-ln-socket` (the maker's
   SeqLN-on-Sequentia socket, asset leg). `-quote-asset` advertises an
@@ -437,10 +455,17 @@ one; the relay grants makers no special standing. Its settlement modes:
   on-chain and receives the asset over LN; `subasset-sell`: the reverse. Need
   `-asset-ln-socket` plus `-btc-rpc`/`-btc-wallet`/`-btc-chain`; with
   `-quote-asset` the on-chain leg becomes an HTLC on that Sequentia asset
-  (via `-xseq-rpc`/`-xseq-wallet`) and no bitcoind is involved. In `-mode
-  subasset`, `-min-btc-conf` defaults to 2 and refuses values below 2: the
-  Lightning leg carries no on-chain proof of the BTC lock, so the maker requires
-  at least two confirmations before paying.
+  (via `-xseq-rpc`/`-xseq-wallet`) and no bitcoind is involved. Both use
+  `-btc-locktime-delta` (default `180` parent blocks, or Sequentia blocks with
+  `-quote-asset`) to advertise `T_btc` (for externally funded HTLCs in
+  `subasset`, the maker takes `T_btc` from the funded leg and checks the
+  remaining claim window). In `-mode subasset`, omitting `-min-btc-conf`
+  defaults to `2`, values below `2` are refused, and `-allow-zero-conf` is
+  rejected: the Lightning leg carries no on-chain proof of the on-chain lock,
+  so the maker requires at least two confirmations before paying. In `-mode
+  subasset-sell`, `-min-btc-conf` defaults to `1` (confirmations the maker
+  waits on its own on-chain funding before advertising) and `-hold-timeout`
+  (CLI default `2m`) bounds the wait for the taker's held asset payment.
 
 `-requote` (cross, lightning, pureln, sub-asset) re-posts a fresh offer under
 the same id after each settled fill. Without it the maker exits once its offer
@@ -450,8 +475,9 @@ the current price.
 Common flags: `-relay`, `-maker-priv` (32-byte hex identity/E2E key, generated
 if empty), `-base`, `-quote`, `-side sell|buy`, `-base-amount`,
 `-quote-amount`, `-fee-asset` (hint, any-asset fee market),
-`-min-anchor-depth` (Bitcoin-anchor confirmations before the order is FILLED;
-default 0 = 0-conf tolerant), `-expiry`, `-offer-id`, `-msats-per-byte`.
+`-min-anchor-depth` (offer anchor-depth metadata; default `0` = 0-conf
+tolerant), `-expiry` (default `1h`), `-offer-id`, `-msats-per-byte` (default
+`150`).
 
 ### `cmd/seqob-cli`: the taker (and ad-hoc maker) CLI
 
