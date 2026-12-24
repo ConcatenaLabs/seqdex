@@ -103,7 +103,8 @@ func TestAnAccountsReadsDoNotGrowWithTheStore(t *testing.T) {
 }
 
 // A read whose caller has gone stops: an account of 200,000 unspent coins read under a 20 ms
-// deadline returns the deadline's error well before a full read would end.
+// deadline returns the deadline's error well before a full coin-list read would end, while
+// its materialized balance read finishes within the deadline (and stops on a cancelled context).
 func TestAnAbandonedReadStops(t *testing.T) {
 	if testing.Short() {
 		t.Skip("fills a store")
@@ -114,11 +115,22 @@ func TestAnAbandonedReadStops(t *testing.T) {
 	require.NoError(t, err)
 	full := time.Since(start)
 
+	balCtx, balCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	start = time.Now()
+	bal, err := repo.GetBalanceForAccount(balCtx, "target")
+	balTook := time.Since(start)
+	balCancel()
+	t.Logf("balance: completed in %s on 200,000 unspent coins (full coin-list read takes %s)", balTook, full)
+	require.NoError(t, err)
+	require.NotEmpty(t, bal)
+	require.Less(t, balTook, 20*time.Millisecond)
+
+	cancelledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	_, err = repo.GetBalanceForAccount(cancelledCtx, "target")
+	require.ErrorIs(t, err, context.Canceled)
+
 	for name, read := range map[string]func(ctx context.Context) error{
-		"balance": func(ctx context.Context) error {
-			_, err := repo.GetBalanceForAccount(ctx, "target")
-			return err
-		},
 		"spendable": func(ctx context.Context) error {
 			_, err := repo.GetSpendableUtxosForAccount(ctx, "target", nil)
 			return err

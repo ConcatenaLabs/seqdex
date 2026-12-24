@@ -271,7 +271,19 @@ func (as *AccountService) ListUtxosForAccount(
 func (as *AccountService) DeleteAccount(
 	ctx context.Context, accountName string,
 ) (err error) {
-	balance, err := as.GetBalanceForAccount(ctx, accountName)
+	w, err := as.repoManager.WalletRepository().GetWallet(ctx)
+	if err != nil {
+		return
+	}
+	account, err := w.GetAccount(accountName)
+	if err != nil {
+		return
+	}
+	namespace := account.Namespace
+
+	balance, err := as.repoManager.UtxoRepository().GetBalanceForAccount(
+		ctx, namespace,
+	)
 	if err != nil {
 		return
 	}
@@ -285,11 +297,11 @@ func (as *AccountService) DeleteAccount(
 	defer func() {
 		if err == nil {
 			if err := as.repoManager.UtxoRepository().DeleteUtxosForAccount(
-				ctx, accountName,
+				ctx, namespace,
 			); err != nil {
 				as.warn(
 					err, "account service: error while deleting utxos for account %s",
-					accountName,
+					namespace,
 				)
 			}
 		}

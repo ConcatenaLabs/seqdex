@@ -75,6 +75,13 @@ func NewRepoManager(baseDbDir string, logger badger.Logger) (ports.RepoManager, 
 		_ = scriptDb.Close()
 		return nil, fmt.Errorf("indexing the utxo db: %w", err)
 	}
+	if err := utxoRepo.ensureAccountBalances(); err != nil {
+		_ = walletDb.Close()
+		_ = utxoDb.Close()
+		_ = txDb.Close()
+		_ = scriptDb.Close()
+		return nil, fmt.Errorf("computing utxo balances: %w", err)
+	}
 	stateFile := ""
 	if len(baseDbDir) > 0 {
 		stateFile = filepath.Join(baseDbDir, "wallet.state")
