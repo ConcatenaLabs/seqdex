@@ -42,27 +42,37 @@ func NewRepoManager(baseDbDir string, logger badger.Logger) (ports.RepoManager, 
 		scriptDir = filepath.Join(baseDbDir, "scripts")
 	}
 
-	walletDb, err := createDb(walletdbDir, logger, smallDb)
+	walletDb, err := createDb(walletdbDir, logger, walletDbMemory)
 	if err != nil {
 		return nil, fmt.Errorf("opening wallet db: %w", err)
 	}
 
 	utxoDb, err := createDb(utxoDir, logger, utxoDbMemory)
 	if err != nil {
+		_ = walletDb.Close()
 		return nil, fmt.Errorf("opening utxo db: %w", err)
 	}
 
 	txDb, err := createDb(txDir, logger, smallDb)
 	if err != nil {
+		_ = walletDb.Close()
+		_ = utxoDb.Close()
 		return nil, fmt.Errorf("opening tx db: %w", err)
 	}
 	scriptDb, err := createDb(scriptDir, logger, smallDb)
 	if err != nil {
+		_ = walletDb.Close()
+		_ = utxoDb.Close()
+		_ = txDb.Close()
 		return nil, fmt.Errorf("opening external scripts db: %w", err)
 	}
 
 	utxoRepo := newUtxoRepository(utxoDb)
 	if err := utxoRepo.ensureAccountIndex(rebuildAccountIndex); err != nil {
+		_ = walletDb.Close()
+		_ = utxoDb.Close()
+		_ = txDb.Close()
+		_ = scriptDb.Close()
 		return nil, fmt.Errorf("indexing the utxo db: %w", err)
 	}
 	stateFile := ""
@@ -70,6 +80,13 @@ func NewRepoManager(baseDbDir string, logger badger.Logger) (ports.RepoManager, 
 		stateFile = filepath.Join(baseDbDir, "wallet.state")
 	}
 	walletRepo := newWalletRepository(walletDb, stateFile)
+	if err := walletRepo.ensureMigrated(); err != nil {
+		_ = walletDb.Close()
+		_ = utxoDb.Close()
+		_ = txDb.Close()
+		_ = scriptDb.Close()
+		return nil, fmt.Errorf("migrating the wallet db: %w", err)
+	}
 	txRepo := newTransactionRepository(txDb)
 	scriptRepo := newExternalScriptRepository(scriptDb)
 
@@ -227,12 +244,15 @@ type dbMemory struct {
 	memtables  int   // memtables held at once, 64 MB each at most
 	blockCache int64 // decompressed blocks of the tables
 	indexCache int64 // the tables' indexes and bloom filters
+	syncWrites bool  // fsync each committed write when on disk
 }
 
 var (
 	// the coins: read by every account read
 	utxoDbMemory = dbMemory{memtables: 3, blockCache: 128 << 20, indexCache: 64 << 20}
-	// the wallet (moved to its own file), transactions, watched scripts
+	// the wallet (per-key metadata, accounts, and derived addresses; synced on commit)
+	walletDbMemory = dbMemory{memtables: 2, blockCache: 16 << 20, indexCache: 16 << 20, syncWrites: true}
+	// transactions, watched scripts
 	smallDb = dbMemory{memtables: 2, blockCache: 16 << 20, indexCache: 16 << 20}
 )
 
@@ -249,6 +269,7 @@ func createDb(dbDir string, logger badger.Logger, mem dbMemory) (*badgerhold.Sto
 		opts.InMemory = true
 	} else {
 		opts.Compression = options.ZSTD
+		opts.SyncWrites = mem.syncWrites
 	}
 
 	db, err := badgerhold.Open(badgerhold.Options{

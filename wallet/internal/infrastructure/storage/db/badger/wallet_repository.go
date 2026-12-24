@@ -1,15 +1,12 @@
 package dbbadger
 
 import (
-	"bytes"
 	"context"
-	"encoding/gob"
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
-	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
@@ -19,45 +16,45 @@ import (
 )
 
 const (
-	//since there can be only 1 wallet in database,
-	//key is hardcoded for easier retrival
+	// Legacy single-key badgerhold key, retained only as a one-time migration source.
 	walletKey = "wallet"
 )
 
 type walletRepository struct {
 	store *badgerhold.Store
-	// stateFile holds the wallet when the store is on disk. The wallet is one value of a few
-	// megabytes (every account and every address it derived), and badger keeps each version of
-	// it in its value log until its memtable flushes, which pointers to it almost never fill:
-	// rewritten every few seconds, it grew a store to 905 GB. In a file of its own it is replaced
-	// in place. A store whose wallet is only in badger is read from there until its first change.
+	// stateFile is the legacy single-file wallet path (<baseDbDir>/wallet.state),
+	// used only as a one-time migration source into the per-key Badger layout.
 	stateFile        string
 	chEvents         chan domain.WalletEvent
 	externalChEvents chan domain.WalletEvent
 	lock             *sync.Mutex
-	// One write of the wallet at a time: each reads the stored wallet, changes it and stores
-	// it back, so two at once would each store their own change over the other's. A write
-	// waits its turn only while its caller is there, and at most writeWait.
+	// One write of the wallet at a time: each write reads the stored wallet, mutates
+	// it, and commits its per-key diff to Badger. A write waits its turn only while
+	// its caller is there, and at most writeWait.
 	writeLock chan struct{}
 
-	// The wallet as stored in stateFile, decoded once. Every request reads the wallet, and it
-	// holds every account and every address ever derived (8.5 MB on the testnet, rewritten on
-	// each derivation): decoded again for each request, the requests of a few hundred clients
-	// at once took the daemon past its memory limit (seqdex #181). A request gets a View of it,
-	// which costs the number of accounts. It is replaced by every write of the file
-	// (insertWallet, updateWallet) and dropped by reset, the only writers of the file: the
-	// store's directory is locked by the one daemon that opened it, and a restore writes
-	// through insertWallet.
+	// One-time migration guard for callers that construct walletRepository directly
+	// without going through NewRepoManager.
+	migrateLock sync.Mutex
+	migrated    atomic.Bool
+
+	// The wallet as stored in Badger, loaded once and kept in memory. Every request
+	// gets a View of it, which costs the number of accounts, not the number of derived
+	// addresses. It is replaced after every committed write and dropped on write error
+	// or reset.
 	cacheLock sync.RWMutex
 	cached    *domain.Wallet
-	// cacheDrops counts the times what is kept was dropped. A read of the file runs while
-	// others may write the file or reset the store, and keeps what it read only if nothing was
-	// dropped since it began: otherwise a read that began before a write could put back, after
-	// a later drop, the wallet from before that write, or a wallet after a reset.
+	// cacheDrops counts the times what is kept was dropped. A read of the store runs
+	// while others may write or reset the store, and keeps what it read only if nothing
+	// was dropped since it began: otherwise a read that began before a write could put
+	// back, after a later drop, the wallet from before that write, or a wallet after a
+	// reset.
 	cacheDrops uint64
-	// loaded, when set, is called by a read of the file after it has read it and before it keeps
-	// what it read (tests).
+	// loaded, when set, is called by a cold read after loading from Badger and before
+	// keeping what it read (tests).
 	loaded func()
+	// beforeWrite, when set, is called before committing a write to Badger (tests).
+	beforeWrite func() error
 
 	closed bool // set by close, under lock
 
@@ -70,14 +67,14 @@ func NewWalletRepository(store *badgerhold.Store) domain.WalletRepository {
 
 func newWalletRepository(store *badgerhold.Store, stateFile string) *walletRepository {
 	chEvents := make(chan domain.WalletEvent, 10)
-	extrernalChEvents := make(chan domain.WalletEvent, 10)
+	externalChEvents := make(chan domain.WalletEvent, 10)
 	lock := &sync.Mutex{}
 	logFn := func(format string, a ...interface{}) {
 		format = fmt.Sprintf("wallet repository: %s", format)
 		log.Debugf(format, a...)
 	}
 	return &walletRepository{
-		store: store, stateFile: stateFile, chEvents: chEvents, externalChEvents: extrernalChEvents, lock: lock,
+		store: store, stateFile: stateFile, chEvents: chEvents, externalChEvents: externalChEvents, lock: lock,
 		writeLock: make(chan struct{}, 1), log: logFn,
 	}
 }
@@ -105,14 +102,13 @@ func (r *walletRepository) GetWallet(
 func (r *walletRepository) UnlockWallet(
 	ctx context.Context, password string,
 ) error {
-	if err := r.UpdateWallet(
-		ctx, func(w *domain.Wallet) (*domain.Wallet, error) {
-			if err := w.Unlock(password); err != nil {
-				return nil, err
-			}
-			return w, nil
-		},
-	); err != nil {
+	if err := r.withWriteLock(ctx, func() error {
+		w, err := r.getWallet(ctx)
+		if err != nil {
+			return err
+		}
+		return w.Unlock(password)
+	}); err != nil {
 		return err
 	}
 
@@ -126,14 +122,13 @@ func (r *walletRepository) UnlockWallet(
 func (r *walletRepository) LockWallet(
 	ctx context.Context, password string,
 ) error {
-	if err := r.UpdateWallet(
-		ctx, func(w *domain.Wallet) (*domain.Wallet, error) {
-			if err := w.Lock(password); err != nil {
-				return nil, err
-			}
-			return w, nil
-		},
-	); err != nil {
+	if err := r.withWriteLock(ctx, func() error {
+		w, err := r.getWallet(ctx)
+		if err != nil {
+			return err
+		}
+		return w.Lock(password)
+	}); err != nil {
 		return err
 	}
 
@@ -144,6 +139,11 @@ func (r *walletRepository) LockWallet(
 	return nil
 }
 
+// UpdateWallet applies updateFn to a Wallet.View() and persists only the
+// changed wallet, account, and derived-address keys. Callbacks must mutate
+// derived addresses via domain.Wallet methods (or replace the map) rather than
+// mutating Account.DerivationPathByScript in place, as View() shares untouched
+// address maps with the cached wallet.
 func (r *walletRepository) UpdateWallet(
 	ctx context.Context, updateFn func(v *domain.Wallet) (*domain.Wallet, error),
 ) error {
@@ -166,32 +166,31 @@ func (r *walletRepository) UpdateWallet(
 	if err != nil {
 		return err
 	}
+	if updatedWallet == nil {
+		return fmt.Errorf("updated wallet is nil")
+	}
 
-	// A change that changes nothing stored (an unlock, a lock, a label set to itself) is not
-	// written: a client unlocking on every call rewrote the whole wallet every few seconds.
-	if reflect.DeepEqual(before, updatedWallet) {
+	changed, err := r.persistWalletDiff(ctx, before, updatedWallet)
+	if err != nil {
+		r.dropCached()
+		return err
+	}
+	if !changed {
 		return nil
 	}
-	return r.updateWallet(ctx, updatedWallet)
+	if ctx.Value("tx") == nil {
+		r.setCached(updatedWallet)
+	} else {
+		r.dropCached()
+	}
+	return nil
 }
 
 func (r *walletRepository) CreateAccount(
 	ctx context.Context, accountName string, birthdayBlock uint32, unconf bool,
 ) (*domain.AccountInfo, error) {
-	var accountInfo *domain.AccountInfo
-	if err := r.UpdateWallet(
-		ctx, func(w *domain.Wallet) (*domain.Wallet, error) {
-			account, err := w.CreateAccount(accountName, birthdayBlock, unconf)
-			if err != nil {
-				return nil, err
-			}
-			if account == nil {
-				return nil, fmt.Errorf("account %s already existing", accountName)
-			}
-			accountInfo = &account.AccountInfo
-			return w, nil
-		},
-	); err != nil {
+	accountInfo, err := r.createAccount(ctx, accountName, birthdayBlock, unconf)
+	if err != nil {
 		return nil, err
 	}
 
@@ -204,26 +203,47 @@ func (r *walletRepository) CreateAccount(
 	return accountInfo, nil
 }
 
+func (r *walletRepository) createAccount(
+	ctx context.Context, accountName string, birthdayBlock uint32, unconf bool,
+) (*domain.AccountInfo, error) {
+	release, err := r.takeWriteLock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	w, err := r.getWallet(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	account, err := w.CreateAccount(accountName, birthdayBlock, unconf)
+	if err != nil {
+		return nil, err
+	}
+	if account == nil {
+		return nil, fmt.Errorf("account %s already existing", accountName)
+	}
+
+	if err := r.persistAccountCreated(ctx, w, account); err != nil {
+		r.dropCached()
+		return nil, err
+	}
+	if ctx.Value("tx") == nil {
+		r.setCached(w)
+	} else {
+		r.dropCached()
+	}
+
+	info := account.AccountInfo
+	return &info, nil
+}
+
 func (r *walletRepository) DeriveNextExternalAddressesForAccount(
 	ctx context.Context, accountName string, numOfAddress uint64,
 ) ([]domain.AddressInfo, error) {
-	if numOfAddress == 0 {
-		numOfAddress = 1
-	}
-
-	var addressesInfo []domain.AddressInfo
-	if err := r.UpdateWallet(
-		ctx, func(w *domain.Wallet) (*domain.Wallet, error) {
-			for i := 0; i < int(numOfAddress); i++ {
-				addrInfo, err := w.DeriveNextExternalAddressForAccount(accountName)
-				if err != nil {
-					return nil, err
-				}
-				addressesInfo = append(addressesInfo, *addrInfo)
-			}
-			return w, nil
-		},
-	); err != nil {
+	addressesInfo, err := r.deriveNextAddressesForAccount(ctx, accountName, numOfAddress, false)
+	if err != nil {
 		return nil, err
 	}
 
@@ -239,23 +259,8 @@ func (r *walletRepository) DeriveNextExternalAddressesForAccount(
 func (r *walletRepository) DeriveNextInternalAddressesForAccount(
 	ctx context.Context, accountName string, numOfAddress uint64,
 ) ([]domain.AddressInfo, error) {
-	if numOfAddress == 0 {
-		numOfAddress = 1
-	}
-
-	var addressesInfo []domain.AddressInfo
-	if err := r.UpdateWallet(
-		ctx, func(w *domain.Wallet) (*domain.Wallet, error) {
-			for i := 0; i < int(numOfAddress); i++ {
-				addrInfo, err := w.DeriveNextInternalAddressForAccount(accountName)
-				if err != nil {
-					return nil, err
-				}
-				addressesInfo = append(addressesInfo, *addrInfo)
-			}
-			return w, nil
-		},
-	); err != nil {
+	addressesInfo, err := r.deriveNextAddressesForAccount(ctx, accountName, numOfAddress, true)
+	if err != nil {
 		return nil, err
 	}
 
@@ -268,23 +273,61 @@ func (r *walletRepository) DeriveNextInternalAddressesForAccount(
 	return addressesInfo, nil
 }
 
+func (r *walletRepository) deriveNextAddressesForAccount(
+	ctx context.Context, accountName string, numOfAddress uint64, internal bool,
+) ([]domain.AddressInfo, error) {
+	if numOfAddress == 0 {
+		numOfAddress = 1
+	}
+
+	release, err := r.takeWriteLock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	w, err := r.getWallet(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	addressesInfo := make([]domain.AddressInfo, 0, numOfAddress)
+	for i := uint64(0); i < numOfAddress; i++ {
+		var addrInfo *domain.AddressInfo
+		if internal {
+			addrInfo, err = w.DeriveNextInternalAddressForAccount(accountName)
+		} else {
+			addrInfo, err = w.DeriveNextExternalAddressForAccount(accountName)
+		}
+		if err != nil {
+			return nil, err
+		}
+		addressesInfo = append(addressesInfo, *addrInfo)
+	}
+
+	acc, err := w.GetAccount(accountName)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := r.persistDerivedAddresses(ctx, acc, addressesInfo); err != nil {
+		r.dropCached()
+		return nil, err
+	}
+	if ctx.Value("tx") == nil {
+		r.setCached(w)
+	} else {
+		r.dropCached()
+	}
+
+	return addressesInfo, nil
+}
+
 func (r *walletRepository) DeleteAccount(
 	ctx context.Context, accountName string,
 ) error {
-	var namespace string
-	if err := r.UpdateWallet(
-		ctx, func(w *domain.Wallet) (*domain.Wallet, error) {
-			account, err := w.GetAccount(accountName)
-			if err != nil {
-				return nil, err
-			}
-			namespace = account.Namespace
-			if err := w.DeleteAccount(accountName); err != nil {
-				return nil, err
-			}
-			return w, nil
-		},
-	); err != nil {
+	namespace, err := r.deleteAccount(ctx, accountName)
+	if err != nil {
 		return err
 	}
 
@@ -296,6 +339,43 @@ func (r *walletRepository) DeleteAccount(
 	return nil
 }
 
+func (r *walletRepository) deleteAccount(
+	ctx context.Context, accountName string,
+) (string, error) {
+	release, err := r.takeWriteLock(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+
+	w, err := r.getWallet(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	beforeMeta := *w
+	account, err := w.GetAccount(accountName)
+	if err != nil {
+		return "", err
+	}
+	namespace := account.Namespace
+	if err := w.DeleteAccount(accountName); err != nil {
+		return "", err
+	}
+
+	if err := r.persistDeletedAccount(ctx, w, !walletMetaEqual(&beforeMeta, w), namespace); err != nil {
+		r.dropCached()
+		return "", err
+	}
+	if ctx.Value("tx") == nil {
+		r.setCached(w)
+	} else {
+		r.dropCached()
+	}
+
+	return namespace, nil
+}
+
 func (r *walletRepository) GetEventChannel() chan domain.WalletEvent {
 	return r.externalChEvents
 }
@@ -303,34 +383,27 @@ func (r *walletRepository) GetEventChannel() chan domain.WalletEvent {
 func (r *walletRepository) insertWallet(
 	ctx context.Context, wallet *domain.Wallet,
 ) error {
-	var err error
-
-	if r.stateFile != "" && ctx.Value("tx") == nil {
-		if _, err := r.getWallet(ctx); err == nil {
-			return fmt.Errorf("wallet is already initialized")
-		}
-		if err := r.writeState(wallet); err != nil {
-			r.dropCached()
-			return err
-		}
-		r.setCached(wallet)
-		return nil
-	}
-
-	r.dropCached()
-	if ctx.Value("tx") != nil {
-		tx := ctx.Value("tx").(*badger.Txn)
-		err = r.store.TxInsert(tx, walletKey, *wallet)
-	} else {
-		err = r.store.Insert(walletKey, *wallet)
-	}
+	release, err := r.takeWriteLock(ctx)
 	if err != nil {
-		if err == badgerhold.ErrKeyExists {
-			return fmt.Errorf("wallet is already initialized")
-		}
+		return err
+	}
+	defer release()
+
+	if err := r.ensureMigrated(); err != nil {
 		return err
 	}
 
+	if err := r.persistNewWallet(ctx, wallet); err != nil {
+		if !errors.Is(err, errWalletAlreadyInitialized) {
+			r.dropCached()
+		}
+		return err
+	}
+	if ctx.Value("tx") == nil {
+		r.setCached(wallet)
+	} else {
+		r.dropCached()
+	}
 	return nil
 }
 
@@ -365,8 +438,17 @@ func (r *walletRepository) takeWriteLock(ctx context.Context) (func(), error) {
 	}
 }
 
+func (r *walletRepository) withWriteLock(ctx context.Context, fn func() error) error {
+	release, err := r.takeWriteLock(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return fn()
+}
+
 func (r *walletRepository) getWallet(ctx context.Context) (*domain.Wallet, error) {
-	if r.stateFile != "" && ctx.Value("tx") == nil {
+	if ctx.Value("tx") == nil {
 		r.cacheLock.RLock()
 		w, drops := r.cached, r.cacheDrops
 		r.cacheLock.RUnlock()
@@ -390,7 +472,7 @@ func (r *walletRepository) getWallet(ctx context.Context) (*domain.Wallet, error
 		default:
 			// What was kept was dropped while this read ran, so what it read may be from before
 			// the drop. It answers this caller, whose read began before the drop, and is not kept:
-			// the next read reads the file again.
+			// the next read reads the store again.
 		}
 		r.cacheLock.Unlock()
 		return w.View(), nil
@@ -398,14 +480,27 @@ func (r *walletRepository) getWallet(ctx context.Context) (*domain.Wallet, error
 	return r.loadWallet(ctx)
 }
 
-// setCached keeps w as the stored wallet, after a write of the file.
+func cloneForCache(w *domain.Wallet) *domain.Wallet {
+	if w == nil {
+		return nil
+	}
+	v := w.View()
+	for _, acc := range v.Accounts {
+		if acc.DerivationPathByScript == nil {
+			acc.DerivationPathByScript = make(map[string]string)
+		}
+	}
+	return v
+}
+
+// setCached keeps w as the stored wallet, after a committed write.
 func (r *walletRepository) setCached(w *domain.Wallet) {
 	r.cacheLock.Lock()
-	r.cached = w.View()
+	r.cached = cloneForCache(w)
 	r.cacheLock.Unlock()
 }
 
-// dropCached forgets the kept wallet, and makes every read of the file running now forget what
+// dropCached forgets the kept wallet, and makes every read running now forget what
 // it read (cacheDrops).
 func (r *walletRepository) dropCached() {
 	r.cacheLock.Lock()
@@ -414,94 +509,24 @@ func (r *walletRepository) dropCached() {
 	r.cacheLock.Unlock()
 }
 
-// loadWallet reads and decodes the stored wallet.
+// loadWallet reads and reconstructs the stored wallet from its per-key Badger layout.
 func (r *walletRepository) loadWallet(ctx context.Context) (*domain.Wallet, error) {
-	var err error
-	var wallet domain.Wallet
-
-	if r.stateFile != "" && ctx.Value("tx") == nil {
-		b, err := os.ReadFile(r.stateFile)
-		if err == nil {
-			if err := gob.NewDecoder(bytes.NewReader(b)).Decode(&wallet); err != nil {
-				return nil, fmt.Errorf("reading %s: %w", r.stateFile, err)
-			}
-			return &wallet, nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-		// Not moved out of the store yet: read from there.
-	}
-
-	if ctx.Value("tx") != nil {
-		tx := ctx.Value("tx").(*badger.Txn)
-		err = r.store.TxGet(tx, walletKey, &wallet)
-	} else {
-		err = r.store.Get(walletKey, &wallet)
-	}
-
-	if err != nil {
-		if err == badgerhold.ErrNotFound {
-			return nil, fmt.Errorf("wallet is not initialized")
-		}
+	if err := r.ensureMigrated(); err != nil {
 		return nil, err
 	}
-
-	return &wallet, nil
-}
-
-func (r *walletRepository) updateWallet(
-	ctx context.Context, wallet *domain.Wallet,
-) error {
-	if r.stateFile != "" && ctx.Value("tx") == nil {
-		if err := r.writeState(wallet); err != nil {
-			// what the file holds now is not known: the next read decodes it again
-			r.dropCached()
-			return err
-		}
-		r.setCached(wallet)
-		return nil
+	if tx, ok := ctx.Value("tx").(*badger.Txn); ok && tx != nil {
+		return loadWalletFromTxn(tx)
 	}
-	// a write to the store's copy: read from there while the file does not exist yet
-	r.dropCached()
-	if ctx.Value("tx") != nil {
-		tx := ctx.Value("tx").(*badger.Txn)
-		return r.store.TxUpdate(tx, walletKey, *wallet)
-	}
-	return r.store.Update(walletKey, *wallet)
-}
-
-// writeState replaces the wallet's file: written beside it, synced, then renamed over it, so a
-// crash leaves the old wallet or the new one, never a torn one.
-func (r *walletRepository) writeState(wallet *domain.Wallet) error {
-	var buf bytes.Buffer
-	if err := gob.NewEncoder(&buf).Encode(wallet); err != nil {
+	var wallet *domain.Wallet
+	err := r.store.Badger().View(func(tx *badger.Txn) error {
+		var err error
+		wallet, err = loadWalletFromTxn(tx)
 		return err
-	}
-	tmp := r.stateFile + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if _, err := f.Write(buf.Bytes()); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, r.stateFile); err != nil {
-		return err
-	}
-	if d, err := os.Open(filepath.Dir(r.stateFile)); err == nil {
-		_ = d.Sync()
-		d.Close()
-	}
-	return nil
+	return wallet, nil
 }
 
 func (r *walletRepository) publishEvent(event domain.WalletEvent) {
@@ -524,11 +549,19 @@ func (r *walletRepository) publishEvent(event domain.WalletEvent) {
 }
 
 func (r *walletRepository) reset() {
+	r.writeLock <- struct{}{}
+	defer func() { <-r.writeLock }()
+
+	r.migrateLock.Lock()
+	defer r.migrateLock.Unlock()
+
 	r.dropCached()
 	r.store.Badger().DropAll()
 	if r.stateFile != "" {
 		_ = os.Remove(r.stateFile)
+		_ = os.Remove(r.stateFile + ".tmp")
 	}
+	r.migrated.Store(false)
 	r.dropCached()
 }
 
