@@ -82,41 +82,301 @@ func (c *wsConn) sendErr(code uint32, msg string) {
 	_ = c.send(&seqobv1.From{Msg: &seqobv1.From_Error{Error: &seqobv1.GenericError{Code: code, Message: msg}}})
 }
 
-// connRegistry maps a maker_pubkey to its (single, latest) live WS connection so
-// a lift can be routed to an online maker. Best-effort (Phase-1).
+// defaultMaxConnsPerMaker bounds simultaneous live WebSocket connections registered
+// under one maker_pubkey. Multiple processes sharing one identity key (one per offer
+// or side) are supported; capping connections per key prevents unbounded map growth.
+const defaultMaxConnsPerMaker = 64
+
+// defaultMaxMakersPerConn bounds how many distinct maker_pubkeys a single WebSocket
+// connection may register under, preventing one long-lived socket from accumulating
+// unbounded pubkey entries in the registry.
+const defaultMaxMakersPerConn = 64
+
+// offerPruneThreshold triggers opportunistic pruning of expired offers from a
+// connection's ownership map so a long-lived socket that lets offers expire by TTL
+// without cancelling them cannot accumulate stale keys indefinitely.
+const offerPruneThreshold = 64
+
+var errTooManyMakerConns = errors.New("too many maker connections")
+
+type graceOfferEntry struct {
+	conn *wsConn
+	due  time.Time
+}
+
+type offerOwner struct {
+	conn *wsConn
+	live bool
+}
+
+// connRegistry tracks live maker WebSocket connections by both (maker_pubkey, offer_id)
+// and maker_pubkey.
+//
+// Multiple maker processes sharing one maker_pubkey coexist on distinct connections:
+//   - A lift, match, or taker-gone notice for (maker_pubkey, offer_id) routes to the
+//     live connection that owns that offer.
+//   - If an offer's recorded owner has disconnected (live == false, awaiting reconnect
+//     grace), lookups for that offer return not-found instead of spilling the lift onto
+//     a sibling process serving a different offer.
+//   - Only an offer with no owner on record (for example, posted via REST before a
+//     single-process/wildcard maker connected) falls back to the maker_pubkey's latest
+//     live connection.
 type connRegistry struct {
-	mu sync.Mutex
-	m  map[string]*wsConn
+	mu          sync.Mutex
+	maxPerMaker int
+	maxPerConn  int
+
+	byMaker    map[string][]*wsConn
+	byOffer    map[offerstore.Key]offerOwner
+	connMakers map[*wsConn]map[string]struct{}
+	connOffers map[*wsConn]map[offerstore.Key]struct{}
 }
 
-func newConnRegistry() *connRegistry { return &connRegistry{m: make(map[string]*wsConn)} }
+func newConnRegistry() *connRegistry {
+	return &connRegistry{
+		maxPerMaker: defaultMaxConnsPerMaker,
+		maxPerConn:  defaultMaxMakersPerConn,
+		byMaker:     make(map[string][]*wsConn),
+		byOffer:     make(map[offerstore.Key]offerOwner),
+		connMakers:  make(map[*wsConn]map[string]struct{}),
+		connOffers:  make(map[*wsConn]map[offerstore.Key]struct{}),
+	}
+}
 
-func (r *connRegistry) set(pubkey string, c *wsConn) {
+func (r *connRegistry) makerCap() int {
+	if r.maxPerMaker > 0 {
+		return r.maxPerMaker
+	}
+	return defaultMaxConnsPerMaker
+}
+
+func (r *connRegistry) connCap() int {
+	if r.maxPerConn > 0 {
+		return r.maxPerConn
+	}
+	return defaultMaxMakersPerConn
+}
+
+func (r *connRegistry) canRegisterLocked(pubkey string, c *wsConn) bool {
+	conns := r.byMaker[pubkey]
+	for _, existing := range conns {
+		if existing == c {
+			return true
+		}
+	}
+	if len(conns) >= r.makerCap() {
+		return false
+	}
+	if makers := r.connMakers[c]; len(makers) >= r.connCap() {
+		if _, ok := makers[pubkey]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *connRegistry) set(pubkey string, c *wsConn) bool {
 	r.mu.Lock()
-	r.m[pubkey] = c
-	r.mu.Unlock()
+	defer r.mu.Unlock()
+	return r.setLocked(pubkey, c)
 }
 
+func (r *connRegistry) setLocked(pubkey string, c *wsConn) bool {
+	conns := r.byMaker[pubkey]
+	for i, existing := range conns {
+		if existing == c {
+			if i != len(conns)-1 {
+				copy(conns[i:], conns[i+1:])
+				conns[len(conns)-1] = c
+			}
+			return true
+		}
+	}
+	if !r.canRegisterLocked(pubkey, c) {
+		return false
+	}
+	r.byMaker[pubkey] = append(conns, c)
+	makers := r.connMakers[c]
+	if makers == nil {
+		makers = make(map[string]struct{})
+		r.connMakers[c] = makers
+	}
+	makers[pubkey] = struct{}{}
+	return true
+}
+
+// setOffer atomically registers c under k.MakerPubkey and sets c as the live owner of
+// offer k without evicting sibling connections serving other offers under the same key.
+func (r *connRegistry) setOffer(k offerstore.Key, c *wsConn) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.setLocked(k.MakerPubkey, c) {
+		return false
+	}
+	if prev, existed := r.byOffer[k]; existed && prev.conn != c {
+		if prevSet := r.connOffers[prev.conn]; prevSet != nil {
+			delete(prevSet, k)
+		}
+	}
+	r.byOffer[k] = offerOwner{conn: c, live: true}
+	offers := r.connOffers[c]
+	if offers == nil {
+		offers = make(map[offerstore.Key]struct{})
+		r.connOffers[c] = offers
+	}
+	offers[k] = struct{}{}
+	return true
+}
+
+// get returns the most recently registered live connection for pubkey, if any.
 func (r *connRegistry) get(pubkey string) (*wsConn, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	c, ok := r.m[pubkey]
-	return c, ok
+	conns := r.byMaker[pubkey]
+	if len(conns) == 0 {
+		return nil, false
+	}
+	return conns[len(conns)-1], true
 }
 
-// drop unregisters the connection and returns the maker pubkey(s) it was serving, so
-// the caller can evict their now-unreachable offers.
-func (r *connRegistry) drop(c *wsConn) []string {
+// getForOffer returns the live connection serving offer k:
+//   - If k has a recorded owner, returns it iff still live (never spilling to a sibling
+//     process when k's owner has disconnected).
+//   - If k has no recorded owner, falls back to the latest live connection for k.MakerPubkey.
+func (r *connRegistry) getForOffer(k offerstore.Key) (*wsConn, bool) {
 	r.mu.Lock()
-	dropped := make([]string, 0)
-	for k, v := range r.m {
-		if v == c {
-			delete(r.m, k)
-			dropped = append(dropped, k)
+	defer r.mu.Unlock()
+	if owner, owned := r.byOffer[k]; owned {
+		if owner.live {
+			return owner.conn, true
+		}
+		return nil, false
+	}
+	conns := r.byMaker[k.MakerPubkey]
+	if len(conns) == 0 {
+		return nil, false
+	}
+	return conns[len(conns)-1], true
+}
+
+// drop unregisters c from every maker_pubkey it served and marks every offer currently
+// owned by c as disconnected (live=false). Returns:
+//   - orphanedMakers: pubkeys that now have ZERO remaining live connections.
+//   - ownKeys: offer keys that c still owned at close time (never including offers
+//     already claimed by a replacement connection).
+func (r *connRegistry) drop(c *wsConn) (orphanedMakers []string, ownKeys []offerstore.Key) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if makers := r.connMakers[c]; makers != nil {
+		for pubkey := range makers {
+			conns := r.byMaker[pubkey]
+			out := conns[:0]
+			for _, existing := range conns {
+				if existing != c {
+					out = append(out, existing)
+				}
+			}
+			for i := len(out); i < len(conns); i++ {
+				conns[i] = nil
+			}
+			if len(out) == 0 {
+				delete(r.byMaker, pubkey)
+				orphanedMakers = append(orphanedMakers, pubkey)
+			} else {
+				r.byMaker[pubkey] = out
+			}
+		}
+		delete(r.connMakers, c)
+	}
+	if offers := r.connOffers[c]; offers != nil {
+		ownKeys = make([]offerstore.Key, 0, len(offers))
+		for k := range offers {
+			if cur, ok := r.byOffer[k]; ok && cur.conn == c {
+				r.byOffer[k] = offerOwner{conn: c, live: false}
+				ownKeys = append(ownKeys, k)
+			}
+		}
+		delete(r.connOffers, c)
+	}
+	return orphanedMakers, ownKeys
+}
+
+// isDeadOwner reports whether departed connection c is still the dead owner of k.
+func (r *connRegistry) isDeadOwner(c *wsConn, k offerstore.Key) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cur, ok := r.byOffer[k]
+	return ok && cur.conn == c && !cur.live
+}
+
+// hasLive reports whether pubkey currently has at least one live connection.
+func (r *connRegistry) hasLive(pubkey string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.byMaker[pubkey]) > 0
+}
+
+// deleteOffer removes k from per-offer ownership tracking (used when an offer is
+// cancelled, fully filled, or freshly submitted over REST).
+func (r *connRegistry) deleteOffer(k offerstore.Key) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if cur, ok := r.byOffer[k]; ok {
+		delete(r.byOffer, k)
+		if m := r.connOffers[cur.conn]; m != nil {
+			delete(m, k)
 		}
 	}
-	r.mu.Unlock()
-	return dropped
+}
+
+// deleteOfferIfConn removes k from per-offer ownership tracking only if c is still
+// recorded as its owner.
+func (r *connRegistry) deleteOfferIfConn(k offerstore.Key, c *wsConn) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if cur, ok := r.byOffer[k]; ok && cur.conn == c {
+		delete(r.byOffer, k)
+		if m := r.connOffers[c]; m != nil {
+			delete(m, k)
+		}
+	}
+}
+
+// deleteOfferIfDeadOwner removes k only if departed connection c is still its dead owner.
+func (r *connRegistry) deleteOfferIfDeadOwner(k offerstore.Key, c *wsConn) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if cur, ok := r.byOffer[k]; ok && cur.conn == c && !cur.live {
+		delete(r.byOffer, k)
+		if m := r.connOffers[c]; m != nil {
+			delete(m, k)
+		}
+	}
+}
+
+// offersOwnedBy returns a snapshot of the offer keys currently owned by c when its
+// count meets or exceeds minCount (0 returns nil immediately).
+func (r *connRegistry) offersOwnedBy(c *wsConn, minCount int) []offerstore.Key {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	m := r.connOffers[c]
+	if len(m) < minCount {
+		return nil
+	}
+	keys := make([]offerstore.Key, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	return keys
 }
 
 // handleWS upgrades to a websocket and serves the To/From envelope.
@@ -195,62 +455,172 @@ func (s *Server) closeConn(c *wsConn) {
 	}
 	c.subs = map[string]func(){}
 	c.mu.Unlock()
-	// Evict this maker's resting offers: in an interactive book the maker must be online
-	// to co-sign a lift, so once its connection drops its offers are unliftable and would
-	// otherwise linger as un-fillable "ghosts" until their TTL.
-	for _, pubkey := range s.makerConns.drop(c) {
-		s.store.RemoveByMaker(pubkey)
-		s.evictGhostOffersAfterGrace(pubkey)
+	// Unregister this connection atomically. Sibling connections under the same
+	// maker_pubkey stay live and keep their offers; offers THIS connection owned flip
+	// to live=false immediately so lifts neither hit the dead socket nor spill onto a
+	// sibling serving another offer.
+	orphanedMakers, ownKeys := s.makerConns.drop(c)
+	// Evict ONLY this connection's interactive same-chain offers immediately, re-checking
+	// dead ownership atomically under the store lock so a concurrent reconnect/refresh
+	// can never be evicted by the old connection's teardown.
+	if len(ownKeys) > 0 {
+		s.store.RemoveSameChainByKeysIf(ownKeys, func(k offerstore.Key) bool {
+			return s.makerConns.isDeadOwner(c, k)
+		})
 	}
-	// Per-CONNECTION eviction: the pubkey paths above only fire when this connection was
-	// the pubkey's registered endpoint at close time. A sibling under the same identity
-	// key overwrites that registration, so the offers THIS connection posted are evicted
-	// by ownership instead — after the same grace, sparing anything re-posted since.
-	ownKeys := make([]offerstore.Key, 0)
-	s.ownerMu.Lock()
-	for k, owner := range s.offerOwners {
-		if owner == c {
-			ownKeys = append(ownKeys, k)
+	// Prune dead tombstones for offers already removed from the store (same-chain
+	// just evicted, previously cancelled/filled) or offline-fillable covenants; keep
+	// the remaining durable interactive offers for reconnect-grace eviction.
+	graceKeys := make([]offerstore.Key, 0, len(ownKeys))
+	for _, k := range ownKeys {
+		e, ok := s.store.Get(k)
+		if !ok || offer.FilledWithoutMaker(e.Offer) {
+			s.makerConns.deleteOfferIfDeadOwner(k, c)
+			continue
 		}
+		graceKeys = append(graceKeys, k)
 	}
-	s.ownerMu.Unlock()
-	s.evictConnOffersAfterGrace(c, ownKeys)
+	s.evictConnOffersAfterGrace(c, graceKeys)
+	// Only when NO live connection remains for a maker_pubkey do we run pubkey-level
+	// eviction (catching legacy REST-posted offers with no recorded WS owner). The
+	// liveness check runs atomically under the store lock so a concurrent submit on a
+	// replacement socket cannot be wiped out.
+	for _, pubkey := range orphanedMakers {
+		if s.makerConns.hasLive(pubkey) {
+			continue
+		}
+		pk := pubkey
+		s.store.RemoveByMakerIf(pk, func(offerstore.Key) bool {
+			return !s.makerConns.hasLive(pk)
+		})
+		s.evictGhostOffersAfterGrace(pk)
+	}
 	s.releaseAbandonedLifts(c)
 	c.conn.Close()
 }
 
 // makerReconnectGrace is how long a departed maker's still-resting interactive offers
 // are held before being evicted, giving a reconnecting settlement agent time to re-post.
-var makerReconnectGrace = 60 * time.Second
+var makerReconnectGrace = newDurationVar(60 * time.Second)
 
-// evictGhostOffersAfterGrace removes a maker's interactive offers once it is clear the
-// maker is really gone rather than blipping.
-//
-// RemoveByMaker (called immediately above) deliberately spares cross-chain and Lightning
-// offers: they are durable across a reconnect, and evicting on every transient WS drop
-// emptied the cross book and vanished BTC from the DEX. But that left the opposite
-// failure wide open — a maker that is genuinely gone leaves its offers resting, served
-// at top of book, until their TTL. A fleet that restarts its makers fills the book with
-// them, and takers walk the whole book collecting "maker is not connected", "offer not
-// found or not open" and "another lift is in flight" from offers that will never settle.
-//
-// A grace period separates the two cases honestly: a maker that comes back re-registers
-// (makerConns.get finds a live connection) and keeps everything; one that does not has
-// its unliftable offers cleared.
+// evictGhostOffersAfterGrace schedules pubkey-level eviction of a departed maker's
+// remaining interactive offers once the reconnect grace passes with no live connection.
+// Coalesced onto Server's single grace timer so rapid disconnect churn cannot accumulate
+// sleeping goroutines.
 func (s *Server) evictGhostOffersAfterGrace(pubkey string) {
-	go func() {
-		time.Sleep(makerReconnectGrace)
-		if _, live := s.makerConns.get(pubkey); live {
-			return // it came back; its offers are real again
+	due := time.Now().Add(makerReconnectGrace.Get())
+	s.graceMu.Lock()
+	if s.graceMakers == nil {
+		s.graceMakers = make(map[string]time.Time)
+	}
+	s.graceMakers[pubkey] = due
+	s.armGraceTimerLocked()
+	s.graceMu.Unlock()
+}
+
+// evictConnOffersAfterGrace schedules per-offer eviction of the durable interactive
+// offers a departed connection still owns once the reconnect grace passes. Ownership —
+// not the pubkey — decides: a live sibling under the same identity key stays untouched.
+func (s *Server) evictConnOffersAfterGrace(c *wsConn, keys []offerstore.Key) {
+	if len(keys) == 0 {
+		return
+	}
+	due := time.Now().Add(makerReconnectGrace.Get())
+	s.graceMu.Lock()
+	if s.graceOffers == nil {
+		s.graceOffers = make(map[offerstore.Key]graceOfferEntry)
+	}
+	for _, k := range keys {
+		s.graceOffers[k] = graceOfferEntry{conn: c, due: due}
+	}
+	s.armGraceTimerLocked()
+	s.graceMu.Unlock()
+}
+
+// armGraceTimerLocked ensures the single server-wide grace timer is armed for the
+// earliest pending deadline across graceOffers and graceMakers. Caller holds graceMu.
+func (s *Server) armGraceTimerLocked() {
+	var earliest time.Time
+	for _, e := range s.graceOffers {
+		if earliest.IsZero() || e.due.Before(earliest) {
+			earliest = e.due
 		}
-		if n := s.store.RemoveInteractiveByMaker(pubkey); n > 0 {
-			short := pubkey
+	}
+	for _, due := range s.graceMakers {
+		if earliest.IsZero() || due.Before(earliest) {
+			earliest = due
+		}
+	}
+	if earliest.IsZero() {
+		if s.graceTimer != nil {
+			s.graceTimer.Stop()
+			s.graceTimer = nil
+		}
+		return
+	}
+	wait := time.Until(earliest)
+	if wait < 0 {
+		wait = 0
+	}
+	if s.graceTimer != nil {
+		s.graceTimer.Stop()
+	}
+	s.graceTimer = time.AfterFunc(wait, s.runGraceEvictions)
+}
+
+func (s *Server) runGraceEvictions() {
+	now := time.Now()
+	var dueOffers map[offerstore.Key]*wsConn
+	var dueMakers []string
+
+	s.graceMu.Lock()
+	for k, e := range s.graceOffers {
+		if !e.due.After(now) {
+			if dueOffers == nil {
+				dueOffers = make(map[offerstore.Key]*wsConn)
+			}
+			dueOffers[k] = e.conn
+			delete(s.graceOffers, k)
+		}
+	}
+	for pk, due := range s.graceMakers {
+		if !due.After(now) {
+			dueMakers = append(dueMakers, pk)
+			delete(s.graceMakers, pk)
+		}
+	}
+	s.armGraceTimerLocked()
+	s.graceMu.Unlock()
+
+	if len(dueOffers) > 0 {
+		keys := make([]offerstore.Key, 0, len(dueOffers))
+		for k := range dueOffers {
+			keys = append(keys, k)
+		}
+		if n := s.store.RemoveInteractiveByKeysIf(keys, func(k offerstore.Key) bool {
+			return s.makerConns.isDeadOwner(dueOffers[k], k)
+		}); n > 0 {
+			fmt.Printf("[book] evicted %d unliftable offer(s) posted by a departed maker connection\n", n)
+		}
+		for k, deadConn := range dueOffers {
+			s.makerConns.deleteOfferIfDeadOwner(k, deadConn)
+		}
+	}
+	for _, pubkey := range dueMakers {
+		if s.makerConns.hasLive(pubkey) {
+			continue
+		}
+		pk := pubkey
+		if n := s.store.RemoveInteractiveByMakerIf(pk, func(offerstore.Key) bool {
+			return !s.makerConns.hasLive(pk)
+		}); n > 0 {
+			short := pk
 			if len(short) > 12 {
 				short = short[:12]
 			}
 			fmt.Printf("[book] evicted %d unliftable offer(s) from departed maker %s\n", n, short)
 		}
-	}()
+	}
 }
 
 // takerReattachGrace is how long an abandoned lift session is held open for the taker
@@ -482,7 +852,21 @@ func (s *Server) wsOfferSubmit(c *wsConn, o *seqobv1.Offer, ip string) {
 		c.sendErr(400, "invalid offer: "+err.Error())
 		return
 	}
-	if _, err := s.store.SubmitAt(o, listed); err != nil {
+	k := offerstore.Key{MakerPubkey: o.GetMakerPubkey(), OfferID: o.GetOfferId()}
+	// Submit atomically with registration under the store lock: if the per-key
+	// connection cap is reached, beforeCommit rejects before any book mutation or
+	// broadcast, and on success makerConns is updated before any concurrent teardown
+	// can inspect the new entry.
+	if _, err := s.store.SubmitAtHook(o, listed, func() error {
+		if !s.registerOfferKeyNoPrune(c, k) {
+			return errTooManyMakerConns
+		}
+		return nil
+	}); err != nil {
+		if errors.Is(err, errTooManyMakerConns) {
+			c.sendErr(429, errTooManyMakerConns.Error())
+			return
+		}
 		// A DURABLE offer (cross-chain / lightning / covenant) survives its maker's WS drop, so a
 		// reconnecting settlement agent re-posts a REFRESHED (re-signed, new expiry) copy against the
 		// still-resting key. Treat that as an EDIT + re-register (so lifts route to the reconnected
@@ -497,14 +881,26 @@ func (s *Server) wsOfferSubmit(c *wsConn, o *seqobv1.Offer, ip string) {
 			// public book before it was replaced) still carries a real signature but
 			// proves nothing about who holds this socket. A reconnecting maker re-signs
 			// with the current time, which is newer.
-			prev, _ := s.store.Get(offerstore.Key{MakerPubkey: o.GetMakerPubkey(), OfferID: o.GetOfferId()})
-			if eerr := s.store.EditAt(o, listed); eerr != nil {
+			var registered bool
+			_, eerr := s.store.EditAtHook(o, listed, func(prevCreatedAt uint64) error {
+				if o.GetCreatedAtUnix() > prevCreatedAt {
+					if !s.registerOfferKeyNoPrune(c, k) {
+						return errTooManyMakerConns
+					}
+					registered = true
+				}
+				return nil
+			})
+			if eerr != nil {
+				if errors.Is(eerr, errTooManyMakerConns) {
+					c.sendErr(429, errTooManyMakerConns.Error())
+					return
+				}
 				c.sendErr(409, "submit(refresh): "+eerr.Error())
 				return
 			}
-			if prev == nil || o.GetCreatedAtUnix() > prev.Offer.GetCreatedAtUnix() {
-				s.registerMaker(c, o.GetMakerPubkey())
-				s.ownOffer(c, o)
+			if registered {
+				s.pruneExpiredOwnedOffers(c)
 			}
 			_ = c.send(&seqobv1.From{Msg: &seqobv1.From_OrderStatus{OrderStatus: s.restingStatus(o)}})
 			return
@@ -512,9 +908,7 @@ func (s *Server) wsOfferSubmit(c *wsConn, o *seqobv1.Offer, ip string) {
 		c.sendErr(409, "submit: "+err.Error())
 		return
 	}
-	// Register this connection as the maker's reachable endpoint for live lifts.
-	s.registerMaker(c, o.GetMakerPubkey())
-	s.ownOffer(c, o)
+	s.pruneExpiredOwnedOffers(c)
 
 	// Continuous matching under the order's time-in-force: cross the freshly-rested
 	// order against the resting opposite side, routing From.matched to the
@@ -524,6 +918,7 @@ func (s *Server) wsOfferSubmit(c *wsConn, o *seqobv1.Offer, ip string) {
 	res := s.matcher.CrossOrder(o)
 	s.routeMatches(c, res.Matches)
 	if s.applyDisposition(o, res) {
+		s.makerConns.deleteOfferIfConn(k, c)
 		_ = c.send(&seqobv1.From{Msg: &seqobv1.From_OrderStatus{OrderStatus: cancelledStatus(o)}})
 		return
 	}
@@ -543,59 +938,82 @@ func (s *Server) wsOfferEdit(c *wsConn, o *seqobv1.Offer, ip string) {
 		c.sendErr(400, "invalid offer: "+err.Error())
 		return
 	}
-	if err := s.store.EditAt(o, listed); err != nil {
+	k := offerstore.Key{MakerPubkey: o.GetMakerPubkey(), OfferID: o.GetOfferId()}
+	var registered bool
+	_, err = s.store.EditAtHook(o, listed, func(prevCreatedAt uint64) error {
+		if o.GetCreatedAtUnix() > prevCreatedAt {
+			if !s.registerOfferKeyNoPrune(c, k) {
+				return errTooManyMakerConns
+			}
+			registered = true
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, errTooManyMakerConns) {
+			c.sendErr(429, errTooManyMakerConns.Error())
+			return
+		}
 		c.sendErr(409, "edit: "+err.Error())
 		return
 	}
-	s.ownOffer(c, o)
+	if registered {
+		s.pruneExpiredOwnedOffers(c)
+	}
 	_ = c.send(&seqobv1.From{Msg: &seqobv1.From_OrderStatus{OrderStatus: s.restingStatus(o)}})
 }
 
-// registerMaker binds this connection as the reachable endpoint for makerPubkey
-// so a lift can be routed to it.
-func (s *Server) registerMaker(c *wsConn, makerPubkey string) {
+// registerMaker binds this connection as a live endpoint for makerPubkey.
+func (s *Server) registerMaker(c *wsConn, makerPubkey string) bool {
+	if !s.makerConns.set(makerPubkey, c) {
+		return false
+	}
 	c.mu.Lock()
 	c.makerPubkey = makerPubkey
 	c.mu.Unlock()
-	s.makerConns.set(makerPubkey, c)
+	return true
 }
 
-// ownOffer records that THIS connection posted (or re-posted) the offer, so eviction
-// can be scoped to the connection rather than the pubkey. A re-post of the same key by
-// a sibling or a reconnected agent transfers ownership, which is exactly what spares
-// it at grace time.
-func (s *Server) ownOffer(c *wsConn, o *seqobv1.Offer) {
-	k := offerstore.Key{OfferID: o.GetOfferId(), MakerPubkey: o.GetMakerPubkey()}
-	s.ownerMu.Lock()
-	s.offerOwners[k] = c
-	s.ownerMu.Unlock()
+// registerOfferKeyNoPrune binds c as a live endpoint for k.MakerPubkey and as the
+// live owner of k without touching s.store (safe to invoke inside store hooks).
+func (s *Server) registerOfferKeyNoPrune(c *wsConn, k offerstore.Key) bool {
+	if !s.makerConns.setOffer(k, c) {
+		return false
+	}
+	c.mu.Lock()
+	c.makerPubkey = k.MakerPubkey
+	c.mu.Unlock()
+	return true
 }
 
-// evictConnOffersAfterGrace removes the interactive offers a departed connection still
-// OWNS once the reconnect grace passes. Ownership — not the pubkey — decides: a live
-// sibling process under the same identity key keeps the pubkey registered forever, so
-// the pubkey-scoped evictGhostOffersAfterGrace never fired and the dead sibling's
-// offers ghosted at top of book until TTL (seen live: two prices resting under one
-// key, takers routed to the process that would not honor the one they took).
-func (s *Server) evictConnOffersAfterGrace(c *wsConn, keys []offerstore.Key) {
+func (s *Server) registerOfferKey(c *wsConn, k offerstore.Key) bool {
+	if !s.registerOfferKeyNoPrune(c, k) {
+		return false
+	}
+	s.pruneExpiredOwnedOffers(c)
+	return true
+}
+
+// pruneExpiredOwnedOffers opportunistically cleans up byOffer entries for offers that
+// expired out of the store while c stayed connected. Runs outside both locks.
+func (s *Server) pruneExpiredOwnedOffers(c *wsConn) {
+	keys := s.makerConns.offersOwnedBy(c, offerPruneThreshold)
 	if len(keys) == 0 {
 		return
 	}
-	go func() {
-		time.Sleep(makerReconnectGrace)
-		stale := make([]offerstore.Key, 0, len(keys))
-		s.ownerMu.Lock()
-		for _, k := range keys {
-			if s.offerOwners[k] == c { // not re-posted by anyone since; still the dead conn's
-				delete(s.offerOwners, k)
-				stale = append(stale, k)
-			}
+	for _, k := range keys {
+		if _, ok := s.store.Get(k); !ok {
+			s.makerConns.deleteOfferIfConn(k, c)
 		}
-		s.ownerMu.Unlock()
-		if n := s.store.RemoveInteractiveByKeys(stale); n > 0 {
-			fmt.Printf("[book] evicted %d unliftable offer(s) posted by a departed maker connection\n", n)
-		}
-	}()
+	}
+}
+
+// makerConnForOffer resolves the live maker connection responsible for offer k.
+func (s *Server) makerConnForOffer(k offerstore.Key) (*wsConn, bool) {
+	if s.makerConns == nil {
+		return nil, false
+	}
+	return s.makerConns.getForOffer(k)
 }
 
 // restingStatus returns the live OrderStatus for o's key, falling back to a fresh
@@ -619,6 +1037,7 @@ func (s *Server) wsOfferCancel(c *wsConn, cancel *seqobv1.OfferCancel) {
 		c.sendErr(409, "cancel: "+err.Error())
 		return
 	}
+	s.makerConns.deleteOffer(offerstore.Key{MakerPubkey: cancel.GetMakerPubkey(), OfferID: cancel.GetOfferId()})
 	_ = c.send(&seqobv1.From{Msg: &seqobv1.From_OrderStatus{OrderStatus: &seqobv1.OrderStatus{
 		OfferId: cancel.GetOfferId(), MakerPubkey: cancel.GetMakerPubkey(),
 		Status: seqobv1.OfferStatus_OFFER_STATUS_CANCELLED,
@@ -652,8 +1071,9 @@ func (s *Server) wsStartLift(c *wsConn, sl *seqobv1.StartLift) {
 	// A covenant offer is genuinely offline-liftable (the taker settles the fill spend
 	// itself), so it is exempt. For everything else, say so immediately: an instant,
 	// explicit refusal is retryable down the book, where silence is not.
-	if o, ok := s.store.Get(offerstore.Key{MakerPubkey: sl.GetMakerPubkey(), OfferID: sl.GetOfferId()}); ok && !liftGuardExempts(o.Offer) {
-		if _, live := s.makerConns.get(sl.GetMakerPubkey()); !live {
+	k := offerstore.Key{MakerPubkey: sl.GetMakerPubkey(), OfferID: sl.GetOfferId()}
+	if o, ok := s.store.Get(k); ok && !liftGuardExempts(o.Offer) {
+		if _, live := s.makerConnForOffer(k); !live {
 			c.sendErr(409, "maker is not connected; this offer cannot be lifted right now")
 			return
 		}
@@ -706,12 +1126,22 @@ func (s *Server) wsSessionReattach(c *wsConn, ra *seqobv1.SessionReattach) {
 		c.sendErr(403, "reattach auth: "+err.Error())
 		return
 	}
-	// Re-bind: attach the role so this connection again receives couriered frames, and
-	// (for a maker) re-register it as the maker's reachable endpoint for further lifts.
-	s.attach(c, sess, sessRole)
+	// Re-bind: for a maker, re-register this connection for the session's offer (if still
+	// resting) and maker pubkey without displacing sibling connections serving other offers,
+	// then attach the role so this connection again receives couriered frames.
 	if sessRole == session.RoleMaker {
-		s.registerMaker(c, sess.MakerPubkey)
+		k := offerstore.Key{MakerPubkey: sess.MakerPubkey, OfferID: sess.OfferID}
+		if _, resting := s.store.Get(k); resting {
+			if !s.registerOfferKey(c, k) {
+				c.sendErr(429, "too many maker connections")
+				return
+			}
+		} else if !s.registerMaker(c, sess.MakerPubkey) {
+			c.sendErr(429, "too many maker connections")
+			return
+		}
 	}
+	s.attach(c, sess, sessRole)
 	_ = c.send(&seqobv1.From{Msg: &seqobv1.From_SessionReattached{SessionReattached: &seqobv1.SessionReattached{
 		SessionId: sid, Role: role,
 	}}})
@@ -732,24 +1162,27 @@ func (s *Server) wsSessionReattach(c *wsConn, ra *seqobv1.SessionReattach) {
 // router, so the maker pubkey is read from the connection registry via the recorded lift.
 func (s *Server) notifyMakerTakerGone(sid string) {
 	s.liftMu.Lock()
-	var maker string
+	var key offerstore.Key
+	var found bool
 	for k, live := range s.liftActive {
 		if live == sid {
-			maker = k.MakerPubkey
+			key = k
+			found = true
 			break
 		}
 	}
 	s.liftMu.Unlock()
-	if maker == "" {
+	if !found {
 		return
 	}
-	if mc, ok := s.makerConns.get(maker); ok {
+	if mc, ok := s.makerConnForOffer(key); ok {
 		mc.sendErr(409, "courier: the taker is not attached to session "+sid)
 	}
 }
 
 func (s *Server) notifyMaker(sess *session.Session) {
-	mc, ok := s.makerConns.get(sess.MakerPubkey)
+	k := offerstore.Key{MakerPubkey: sess.MakerPubkey, OfferID: sess.OfferID}
+	mc, ok := s.makerConnForOffer(k)
 	if !ok {
 		return
 	}
@@ -927,6 +1360,9 @@ func (s *Server) wsSettleAck(c *wsConn, sa *seqobv1.SettleAck) {
 				c.sendErr(409, "apply fill: "+err.Error())
 				return
 			}
+			if _, stillOpen := s.store.Get(k); !stillOpen {
+				s.makerConns.deleteOffer(k)
+			}
 			// Arm reorg re-open with the settled offer + fill: if this tx's Bitcoin anchor is
 			// later orphaned, onReopen re-inserts the exact order (restoring `fill` atoms) and
 			// retracts the phantom trade (Principle 1 / P3.9). Cache the offer here because a full
@@ -968,5 +1404,8 @@ func (s *Server) wsSettledTrade(c *wsConn, st *seqobv1.SettledTrade) {
 	if err := s.store.RecordSettledFill(k, st.GetFillBase(), st.GetSettleTxid(), st.GetAnchorConfs(), st.GetNonce()); err != nil {
 		c.sendErr(409, "record settled trade: "+err.Error())
 		return
+	}
+	if _, stillOpen := s.store.Get(k); !stillOpen {
+		s.makerConns.deleteOffer(k)
 	}
 }
