@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
+	"sort"
 	"strings"
 	"time"
 
@@ -157,11 +159,14 @@ func (n *Node) WalletCoins(asset string, need uint64) ([]Coin, error) {
 	return got, n.Lock(got)
 }
 
-// Lock keeps coins from the wallet's own spends; Unlock gives them back.
-func (n *Node) Lock(cs []Coin) error   { return n.lockunspent(false, cs) }
-func (n *Node) Unlock(cs []Coin) error { return n.lockunspent(true, cs) }
+// Lock keeps coins from the wallet's own spends persistently across restarts
+// (used for reserved refund coins); LockTemp locks coins non-persistently for
+// an in-flight transaction; Unlock gives them back.
+func (n *Node) Lock(cs []Coin) error     { return n.lockunspent(false, cs, true) }
+func (n *Node) LockTemp(cs []Coin) error { return n.lockunspent(false, cs, false) }
+func (n *Node) Unlock(cs []Coin) error   { return n.lockunspent(true, cs, false) }
 
-func (n *Node) lockunspent(unlock bool, cs []Coin) error {
+func (n *Node) lockunspent(unlock bool, cs []Coin, persistent bool) error {
 	if len(cs) == 0 {
 		return nil
 	}
@@ -173,8 +178,7 @@ func (n *Node) lockunspent(unlock bool, cs []Coin) error {
 	if unlock {
 		return n.rpc().Call(&ok, "lockunspent", true, ops)
 	}
-	// Persistent, so a restart keeps a refund's reserved fee coin set aside.
-	return n.rpc().Call(&ok, "lockunspent", false, ops, true)
+	return n.rpc().Call(&ok, "lockunspent", false, ops, persistent)
 }
 
 // NewV1Script is a fresh v1 (taproot) script of the wallet: where a pot's
@@ -201,8 +205,8 @@ func (n *Node) NewV1Script() ([]byte, error) {
 // NewScript is a fresh wallet script for change.
 func (n *Node) NewScript() ([]byte, error) { return n.Chain.NewDestScript() }
 
-// SignWallet signs the transaction's wallet inputs (SIGHASH_ALL), leaving the
-// others as they are, and returns the transaction hex.
+// SignWallet signs the transaction's native-segwit wallet inputs (SIGHASH_ALL),
+// leaving the others (and all scriptSigs, preserving pre-signing txid) as they are.
 func (n *Node) SignWallet(u *Unsigned) error {
 	raw, err := u.Hex()
 	if err != nil {
@@ -218,10 +222,62 @@ func (n *Node) SignWallet(u *Unsigned) error {
 	if err != nil {
 		return err
 	}
+	if len(signed.Inputs) != len(u.Tx.Inputs) {
+		return fmt.Errorf("the wallet returned %d inputs for %d", len(signed.Inputs), len(u.Tx.Inputs))
+	}
 	for i, in := range signed.Inputs {
 		if len(u.Tx.Inputs[i].Witness) == 0 && len(in.Witness) > 0 {
 			u.Tx.Inputs[i].Witness = in.Witness
 		}
+	}
+	return nil
+}
+
+// SignRefundWallet signs every fee input (indices >= 1) of a refund
+// transaction, preserving input 0's covenant witness. Unlike SignWallet it
+// accepts wrapped-segwit and legacy wallet inputs (copying scriptSig as well as
+// witness) and verifies that every fee input was signed.
+func (n *Node) SignRefundWallet(u *Unsigned) error {
+	raw, err := u.Hex()
+	if err != nil {
+		return err
+	}
+	var res struct {
+		Hex      string `json:"hex"`
+		Complete bool   `json:"complete"`
+		Errors   []struct {
+			Txid  string `json:"txid"`
+			Vout  uint32 `json:"vout"`
+			Error string `json:"error"`
+		} `json:"errors"`
+	}
+	if err := n.rpc().Call(&res, "signrawtransactionwithwallet", raw); err != nil {
+		return err
+	}
+	signed, err := txFromHex(res.Hex)
+	if err != nil {
+		return err
+	}
+	if len(signed.Inputs) != len(u.Tx.Inputs) {
+		return fmt.Errorf("the wallet returned %d inputs for %d", len(signed.Inputs), len(u.Tx.Inputs))
+	}
+	errByOutpoint := make(map[string]string, len(res.Errors))
+	for _, e := range res.Errors {
+		if e.Error != "" {
+			errByOutpoint[outpointKey(e.Txid, e.Vout)] = e.Error
+		}
+	}
+	for i := 1; i < len(signed.Inputs); i++ {
+		op := InputOutpoint(u.Tx.Inputs[i])
+		if msg, bad := errByOutpoint[outpointKey(op.Txid, op.Vout)]; bad {
+			return fmt.Errorf("wallet signing failed for fee input %d (%s:%d): %s", i, op.Txid, op.Vout, msg)
+		}
+		in := signed.Inputs[i]
+		if len(in.Witness) == 0 && len(in.Script) == 0 {
+			return fmt.Errorf("wallet did not sign fee input %d (%s:%d)", i, op.Txid, op.Vout)
+		}
+		u.Tx.Inputs[i].Witness = in.Witness
+		u.Tx.Inputs[i].Script = in.Script
 	}
 	return nil
 }
@@ -392,12 +448,317 @@ func (n *Node) FeeAtoms(asset string, vsize, rfaPerVb uint64) (uint64, error) {
 	if !listed || rate == 0 {
 		return 0, fmt.Errorf("the node accepts no fees in %s", asset)
 	}
-	ref := vsize * rfaPerVb
-	fee := (ref*100_000_000 + rate - 1) / rate
-	if fee == 0 {
-		fee = 1
+	return feeAtomsForRate(rate, vsize, rfaPerVb)
+}
+
+// FeeRates returns the node's accepted fee assets and their positive exchange
+// rates (lowercase display hex asset id -> rate, where 1e8 is 1:1 with the
+// reference asset). Asset labels are resolved via dumpassetlabels using the
+// same exact-label semantics as xchain.Chain.FeeExchangeRateErr.
+func (n *Node) FeeRates() (map[string]uint64, error) {
+	var raw map[string]json.Number
+	if err := n.rpc().Call(&raw, "getfeeexchangerates"); err != nil {
+		return nil, err
 	}
-	return fee, nil
+	var labels map[string]string
+	labelsErr := n.rpc().Call(&labels, "dumpassetlabels")
+
+	keys := make([]string, 0, len(raw))
+	for k := range raw {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	rates := make(map[string]uint64, len(raw))
+	for _, k := range keys {
+		rate, ok := parsePositiveUint64(raw[k])
+		if !ok {
+			continue
+		}
+		var id string
+		if mapped, ok := labels[k]; ok {
+			id = strings.ToLower(mapped)
+		} else {
+			id = strings.ToLower(k)
+		}
+		if _, err := hex32(id); err != nil {
+			if labelsErr != nil {
+				return nil, fmt.Errorf("dumpassetlabels failed while resolving fee asset label %q: %w", k, labelsErr)
+			}
+			continue
+		}
+		if prev, exists := rates[id]; exists && prev != rate {
+			return nil, fmt.Errorf("conflicting fee exchange rates for asset %s (%d vs %d)", id, prev, rate)
+		}
+		rates[id] = rate
+	}
+	return rates, nil
+}
+
+// FallbackFee is a wallet fee-coin selection in an accepted fee asset.
+type FallbackFee struct {
+	Asset       string // lowercase display hex
+	Coins       []Coin // all fee coins for the transaction (may include an existing reserve)
+	LockedCoins []Coin // newly temporary-locked wallet coins; caller must Unlock on failure
+	UsedExtra   bool   // true when the caller's extraCoin (e.g. undersized reserve) is in Coins
+	Fee         uint64 // fee atoms sized for the selected inputs
+	Dust        uint64 // change below Dust in Asset is folded into Fee
+}
+
+// SelectFeeCoins chooses explicit, spendable wallet coins in an asset the node
+// accepts for fees (excluding assets in excludeAssets and outpoints in
+// skipOutpoints) that cover the fee at rfaPerVb for
+// baseVsize + sum(inputVsize(c)), and locks the newly selected wallet coins
+// non-persistently.
+//
+// extraLocked (if non-nil, e.g. an already-locked undersized reserve in an
+// accepted asset) may be combined with wallet coins of the same asset without
+// re-locking it. localChange (if non-nil, e.g. the unconfirmed change output
+// created by a preceding refund leg in the same call, which the wallet marks
+// untrusted because input 0 is a covenant) is considered only when confirmed
+// wallet coins cannot cover the fee.
+//
+// Within each asset, candidates are ordered by effective net value
+// (value - marginal input fee) descending so low-cost inputs are preferred over
+// uneconomical ones; among covering assets, the one whose largest coin has the
+// greatest fee-equivalent value wins (ties broken by lower asset id).
+func (n *Node) SelectFeeCoins(rates map[string]uint64, excludeAssets, skipOutpoints map[string]bool, extraLocked, localChange *Coin, rfaPerVb, baseVsize uint64, inputVsize func(Coin) uint64) (*FallbackFee, error) {
+	if rfaPerVb == 0 {
+		return nil, fmt.Errorf("fee rate must be positive")
+	}
+	var accepted []string
+	for a, r := range rates {
+		if r > 0 && !excludeAssets[a] {
+			accepted = append(accepted, a)
+		}
+	}
+	sort.Strings(accepted)
+	if len(accepted) == 0 {
+		return nil, fmt.Errorf("the node accepts no usable fee assets")
+	}
+	var us []struct {
+		Txid          string      `json:"txid"`
+		Vout          uint32      `json:"vout"`
+		Asset         string      `json:"asset"`
+		Amount        json.Number `json:"amount"`
+		ScriptPubKey  string      `json:"scriptPubKey"`
+		Spendable     bool        `json:"spendable"`
+		Confirmations int64       `json:"confirmations"`
+		AmountBlind   string      `json:"amountblinder"`
+		AssetBlind    string      `json:"assetblinder"`
+	}
+	if err := n.rpc().Call(&us, "listunspent", 0, 9999999, []string{}, false); err != nil {
+		return nil, err
+	}
+	isBlinded := func(h string) bool {
+		return h != "" && strings.Trim(h, "0") != ""
+	}
+	extraKey := ""
+	localChangeKey := ""
+	confirmed := map[string][]Coin{}
+	allSafe := map[string][]Coin{}
+	if extraLocked != nil && extraLocked.Value > 0 && len(extraLocked.Script) > 0 {
+		ea := strings.ToLower(Display(extraLocked.Asset))
+		ek := outpointKey(extraLocked.Txid, extraLocked.Vout)
+		if rates[ea] > 0 && !excludeAssets[ea] && !skipOutpoints[ek] {
+			extraKey = ek
+			confirmed[ea] = append(confirmed[ea], *extraLocked)
+			allSafe[ea] = append(allSafe[ea], *extraLocked)
+		}
+	}
+	if localChange != nil && localChange.Value > 0 && len(localChange.Script) > 0 {
+		la := strings.ToLower(Display(localChange.Asset))
+		lk := outpointKey(localChange.Txid, localChange.Vout)
+		if rates[la] > 0 && !excludeAssets[la] && !skipOutpoints[lk] && lk != extraKey {
+			localChangeKey = lk
+			allSafe[la] = append(allSafe[la], *localChange)
+		}
+	}
+	for _, u := range us {
+		if !u.Spendable || u.Confirmations < 0 || isBlinded(u.AmountBlind) || isBlinded(u.AssetBlind) {
+			continue
+		}
+		uk := outpointKey(u.Txid, u.Vout)
+		if skipOutpoints[uk] || (extraKey != "" && uk == extraKey) || (localChangeKey != "" && uk == localChangeKey) {
+			continue
+		}
+		assetHex := strings.ToLower(u.Asset)
+		if rates[assetHex] == 0 || excludeAssets[assetHex] {
+			continue
+		}
+		a, err := ReverseHex(assetHex)
+		if err != nil {
+			continue
+		}
+		v, err := atomsExact(u.Amount)
+		if err != nil || v == 0 {
+			continue
+		}
+		spk, err := hex.DecodeString(u.ScriptPubKey)
+		if err != nil || len(spk) == 0 {
+			continue
+		}
+		c := Coin{Txid: u.Txid, Vout: u.Vout, Asset: a, Value: v, Script: spk}
+		allSafe[assetHex] = append(allSafe[assetHex], c)
+		if u.Confirmations >= 1 {
+			confirmed[assetHex] = append(confirmed[assetHex], c)
+		}
+	}
+	pick := func(byAsset map[string][]Coin) (bestAsset string, bestCoins []Coin, bestFee uint64, ok bool) {
+		var bestWorth *big.Int
+		for _, a := range accepted {
+			cands := byAsset[a]
+			if len(cands) == 0 {
+				continue
+			}
+			rate := rates[a]
+			rateBig := new(big.Int).SetUint64(rate)
+			// Sort by exact unrounded effective net value scaled by rate:
+			//   coin.Value * rate - inputVsize(coin) * rfaPerVb * 1e8
+			// so compact inputs are preferred and no coin is discarded due to
+			// per-input upward rounding when the aggregate fee is rounded once.
+			type scored struct {
+				coin Coin
+				net  *big.Int
+			}
+			sc := make([]scored, 0, len(cands))
+			var maxVal uint64
+			scale := new(big.Int).Mul(new(big.Int).SetUint64(rfaPerVb), big.NewInt(100_000_000))
+			for _, c := range cands {
+				if c.Value > maxVal {
+					maxVal = c.Value
+				}
+				valScaled := new(big.Int).Mul(new(big.Int).SetUint64(c.Value), rateBig)
+				costScaled := new(big.Int).Mul(new(big.Int).SetUint64(inputVsize(c)), scale)
+				sc = append(sc, scored{coin: c, net: new(big.Int).Sub(valScaled, costScaled)})
+			}
+			if len(sc) == 0 {
+				continue
+			}
+			sort.Slice(sc, func(i, j int) bool {
+				if cmp := sc[i].net.Cmp(sc[j].net); cmp != 0 {
+					return cmp > 0
+				}
+				if sc[i].coin.Value != sc[j].coin.Value {
+					return sc[i].coin.Value > sc[j].coin.Value
+				}
+				if sc[i].coin.Txid != sc[j].coin.Txid {
+					return sc[i].coin.Txid < sc[j].coin.Txid
+				}
+				return sc[i].coin.Vout < sc[j].coin.Vout
+			})
+			var sel []Coin
+			var sum, fee, totalVsize uint64
+			totalVsize = baseVsize
+			covered := false
+			for _, item := range sc {
+				if item.net.Sign() <= 0 {
+					// Adding an input whose marginal fee is >= its value can never
+					// improve coverage.
+					break
+				}
+				if item.coin.Value > math.MaxUint64-sum {
+					break
+				}
+				iv := inputVsize(item.coin)
+				if iv > math.MaxUint64-totalVsize {
+					break
+				}
+				sel = append(sel, item.coin)
+				sum += item.coin.Value
+				totalVsize += iv
+				f, err := feeAtomsForRate(rate, totalVsize, rfaPerVb)
+				if err != nil {
+					break
+				}
+				fee = f
+				if sum >= fee {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				continue
+			}
+			worth := new(big.Int).Mul(new(big.Int).SetUint64(maxVal), new(big.Int).SetUint64(rate))
+			if !ok || worth.Cmp(bestWorth) > 0 {
+				bestAsset, bestCoins, bestFee, bestWorth, ok = a, sel, fee, worth, true
+			}
+		}
+		return bestAsset, bestCoins, bestFee, ok
+	}
+	asset, coins, fee, ok := pick(confirmed)
+	if !ok {
+		asset, coins, fee, ok = pick(allSafe)
+	}
+	if !ok {
+		return nil, fmt.Errorf("the wallet holds no explicit spendable coins covering the refund fee in any accepted fee asset (accepted: %s)", strings.Join(accepted, ", "))
+	}
+	var toLock []Coin
+	usedExtra := false
+	for _, c := range coins {
+		ck := outpointKey(c.Txid, c.Vout)
+		if extraKey != "" && ck == extraKey {
+			usedExtra = true
+			continue
+		}
+		if localChangeKey != "" && ck == localChangeKey {
+			continue
+		}
+		toLock = append(toLock, c)
+	}
+	if err := n.LockTemp(toLock); err != nil {
+		return nil, err
+	}
+	// 30 rfa clears Sequentia's default dust floor (DUST_RELAY_TX_FEE = 100
+	// sat/kvB -> ~14-22 rfa for standard change scripts) without burning usable
+	// change that a second refund leg may need.
+	dust, err := feeAtomsForRate(rates[asset], 30, 1)
+	if err != nil {
+		if uerr := n.Unlock(toLock); uerr != nil {
+			return nil, fmt.Errorf("dust threshold for %s: %w (unlock failed: %v)", asset, err, uerr)
+		}
+		return nil, fmt.Errorf("dust threshold for %s: %w", asset, err)
+	}
+	return &FallbackFee{Asset: asset, Coins: coins, LockedCoins: toLock, UsedExtra: usedExtra, Fee: fee, Dust: dust}, nil
+}
+
+func feeAtomsForRate(rate, vsize, rfaPerVb uint64) (uint64, error) {
+	if rate == 0 {
+		return 0, fmt.Errorf("fee exchange rate is zero")
+	}
+	ref := new(big.Int).Mul(new(big.Int).SetUint64(vsize), new(big.Int).SetUint64(rfaPerVb))
+	num := new(big.Int).Mul(ref, big.NewInt(100_000_000))
+	r := new(big.Int).SetUint64(rate)
+	num.Add(num, new(big.Int).Sub(r, big.NewInt(1)))
+	num.Div(num, r)
+	if num.Sign() <= 0 {
+		return 1, nil
+	}
+	if !num.IsUint64() {
+		return 0, fmt.Errorf("fee overflows uint64 (vsize=%d rfaPerVb=%d rate=%d)", vsize, rfaPerVb, rate)
+	}
+	return num.Uint64(), nil
+}
+
+func parsePositiveUint64(v json.Number) (uint64, bool) {
+	n, ok := new(big.Int).SetString(strings.TrimSpace(v.String()), 10)
+	if !ok || n.Sign() <= 0 || !n.IsUint64() {
+		return 0, false
+	}
+	return n.Uint64(), true
+}
+
+func atomsExact(v json.Number) (uint64, error) {
+	r, ok := new(big.Rat).SetString(strings.TrimSpace(v.String()))
+	if !ok || r.Sign() < 0 {
+		return 0, fmt.Errorf("invalid amount %q", v.String())
+	}
+	r.Mul(r, big.NewRat(100_000_000, 1))
+	if !r.IsInt() || !r.Num().IsUint64() {
+		return 0, fmt.Errorf("amount %q is not an exact atom count", v.String())
+	}
+	return r.Num().Uint64(), nil
 }
 
 // WalletOutpoints lists every outpoint the wallet would sign: its unspent

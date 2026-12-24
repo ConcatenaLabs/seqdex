@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -298,9 +299,34 @@ func (p *Party) Lock(t SwapTerms, rfaPerVb uint64) (*Locked, error) {
 	return l, nil
 }
 
+const (
+	// refundFallbackBaseVsize covers tx overhead, the taproot refund input,
+	// the explicit home output, the explicit change output, and the fee output.
+	refundFallbackBaseVsize = 350
+)
+
+func estimatedInputVsize(c Coin) uint64 {
+	spk := c.Script
+	switch {
+	case len(spk) == 34 && spk[0] == 0x51 && spk[1] == 0x20: // P2TR
+		return 60
+	case len(spk) == 22 && spk[0] == 0x00 && spk[1] == 0x14: // P2WPKH
+		return 70
+	case len(spk) == 23 && spk[0] == 0xa9 && spk[1] == 0x14 && spk[22] == 0x87: // P2SH-P2WPKH
+		return 100
+	case len(spk) == 25 && spk[0] == 0x76 && spk[1] == 0xa9 && spk[2] == 0x14 && spk[23] == 0x88 && spk[24] == 0xac: // P2PKH
+		return 150
+	default:
+		return 150
+	}
+}
+
 // Refund sends the HTLC and the pot home once T_seq has passed, each in its
-// own transaction (a refund is input 0), each fee paid from a reserved coin.
-// A coin already spent (claimed, or refunded by someone else) is skipped.
+// own transaction (a refund is input 0). Each leg pays its fee from its
+// reserved coin when that coin is unspent, its asset is still accepted for
+// fees by the node, and its value covers the fee; otherwise it falls back to
+// explicit wallet coins of any accepted fee asset. A coin already spent
+// (claimed, or refunded by someone else) is skipped.
 func (p *Party) Refund(l *Locked, rfaPerVb uint64) ([]string, error) {
 	s, err := p.Rebuild(l.Terms)
 	if err != nil {
@@ -322,33 +348,181 @@ func (p *Party) Refund(l *Locked, rfaPerVb uint64) ([]string, error) {
 		{l.HTLCVout, htlc.Leaves["refund"], append([]byte{0x51, 0x20}, s.SellerEnclave[:]...)},
 		{l.PotVout, pot.Leaves["refund"], append([]byte{0x51, 0x20}, s.SellerPayout[:]...)},
 	}
+	excludeAssets := map[string]bool{strings.ToLower(p.Asset): true}
+	skipOutpoints := map[string]bool{
+		outpointKey(l.Txid, l.HTLCVout): true,
+		outpointKey(l.Txid, l.PotVout):  true,
+	}
+	var rates map[string]uint64
 	var txids []string
+	var prevChange *Coin
 	for i, lg := range legs {
 		c, err := p.Node.CoinAt(l.Txid, lg.vout)
 		if err != nil {
 			return txids, err
 		}
 		if c == nil {
+			if i < len(l.Reserve) {
+				_ = p.Node.Unlock([]Coin{l.Reserve[i]})
+			}
 			continue
 		}
-		if i >= len(l.Reserve) {
-			return txids, fmt.Errorf("no reserved fee coin for refund %d", i)
+		if rates == nil {
+			rates, err = p.Node.FeeRates()
+			if err != nil {
+				return txids, err
+			}
 		}
-		fc := l.Reserve[i]
-		u, err := BuildRefund(RefundPlan{Coin: *c, Home: lg.home, Leaf: lg.leaf, FeeCoin: fc, TSeq: s.TSeq})
+		var reserve *Coin
+		if i < len(l.Reserve) {
+			rc := l.Reserve[i]
+			reserve = &rc
+		}
+		txid, chg, err := p.refundLeg(*c, lg.home, lg.leaf, s.TSeq, reserve, prevChange, rates, excludeAssets, skipOutpoints, rfaPerVb)
 		if err != nil {
 			return txids, err
 		}
-		if err := p.Node.SignWallet(u); err != nil {
-			return txids, err
-		}
-		txid, err := p.Node.Broadcast(u)
-		if err != nil {
-			return txids, err
-		}
+		prevChange = chg
 		txids = append(txids, txid)
 	}
 	return txids, nil
+}
+
+func (p *Party) refundLeg(coin Coin, home []byte, leaf covenant.TapLeaf, tSeq uint32, reserve, prevChange *Coin, rates map[string]uint64, excludeAssets, skipOutpoints map[string]bool, rfaPerVb uint64) (txid string, changeCoin *Coin, err error) {
+	var usableReserve *Coin
+	if reserve != nil {
+		resAsset := strings.ToLower(Display(reserve.Asset))
+		if rate := rates[resAsset]; rate > 0 {
+			unspent, cerr := p.Node.CoinAt(reserve.Txid, reserve.Vout)
+			if cerr != nil {
+				return "", nil, cerr
+			}
+			if unspent != nil && unspent.Asset == reserve.Asset && unspent.Value == reserve.Value {
+				u, berr := BuildRefund(RefundPlan{Coin: coin, Home: home, Leaf: leaf, FeeCoin: *unspent, TSeq: tSeq})
+				if berr != nil {
+					return "", nil, berr
+				}
+				if serr := p.Node.SignRefundWallet(u); serr != nil {
+					return "", nil, serr
+				}
+				canSolo := rfaPerVb == 0
+				if !canSolo {
+					actualVsize := uint64(u.Tx.VirtualSize())
+					if minFee, ferr := feeAtomsForRate(rate, actualVsize, rfaPerVb); ferr == nil && unspent.Value >= minFee {
+						canSolo = true
+					}
+				}
+				if canSolo {
+					txid, err = p.Node.Broadcast(u)
+					return txid, nil, err
+				}
+				usableReserve = unspent
+			}
+		}
+	}
+	fb, err := p.Node.SelectFeeCoins(rates, excludeAssets, skipOutpoints, usableReserve, prevChange, rfaPerVb, refundFallbackBaseVsize, estimatedInputVsize)
+	if err != nil {
+		return "", nil, err
+	}
+	broadcastOK := false
+	defer func() {
+		if !broadcastOK && len(fb.LockedCoins) > 0 {
+			if uerr := p.Node.Unlock(fb.LockedCoins); uerr != nil {
+				err = fmt.Errorf("%w (unlock fallback coins failed: %v)", err, uerr)
+			}
+		}
+	}()
+	var haveF uint64
+	for _, fc := range fb.Coins {
+		haveF += fc.Value
+	}
+	fee := fb.Fee
+	var changeSPK []byte
+	var changeVal uint64
+	buildAndSign := func(targetFee uint64) (*Unsigned, uint64, uint64, error) {
+		f := targetFee
+		var ch uint64
+		var spk []byte
+		if rem := haveF - f; rem > 0 {
+			if rem < fb.Dust {
+				f = haveF
+			} else {
+				if changeSPK == nil {
+					s, serr := p.Node.NewScript()
+					if serr != nil {
+						return nil, 0, 0, serr
+					}
+					changeSPK = s
+				}
+				spk = changeSPK
+				ch = rem
+			}
+		}
+		u, berr := BuildRefund(RefundPlan{
+			Coin:      coin,
+			Home:      home,
+			Leaf:      leaf,
+			FeeCoins:  fb.Coins,
+			Fee:       f,
+			FeeChange: spk,
+			TSeq:      tSeq,
+		})
+		if berr != nil {
+			return nil, 0, 0, berr
+		}
+		if serr := p.Node.SignRefundWallet(u); serr != nil {
+			return nil, 0, 0, serr
+		}
+		return u, f, ch, nil
+	}
+	u, fee, changeVal, err := buildAndSign(fee)
+	if err != nil {
+		return "", nil, err
+	}
+	if actualVsize := uint64(u.Tx.VirtualSize()); actualVsize > 0 {
+		minActualFee, ferr := feeAtomsForRate(rates[fb.Asset], actualVsize, rfaPerVb)
+		if ferr != nil {
+			return "", nil, ferr
+		}
+		if fee < minActualFee {
+			if haveF < minActualFee {
+				return "", nil, fmt.Errorf("signed refund vsize %d requires fee %d of %s, built with %d (inputs hold %d)", actualVsize, minActualFee, fb.Asset, fee, haveF)
+			}
+			// Re-size fee from surplus change when a wallet input's signed
+			// script/witness exceeded the initial estimate.
+			u, fee, changeVal, err = buildAndSign(minActualFee)
+			if err != nil {
+				return "", nil, err
+			}
+			if v2 := uint64(u.Tx.VirtualSize()); v2 > 0 {
+				minActualFee2, ferr := feeAtomsForRate(rates[fb.Asset], v2, rfaPerVb)
+				if ferr != nil {
+					return "", nil, ferr
+				}
+				if fee < minActualFee2 {
+					return "", nil, fmt.Errorf("signed refund vsize %d requires fee %d of %s, built with %d", v2, minActualFee2, fb.Asset, fee)
+				}
+			}
+		}
+	}
+	txid, err = p.Node.Broadcast(u)
+	if err != nil {
+		return "", nil, err
+	}
+	broadcastOK = true
+	if reserve != nil && !fb.UsedExtra {
+		_ = p.Node.Unlock([]Coin{*reserve})
+	}
+	if changeVal > 0 {
+		changeCoin = &Coin{
+			Txid:   txid,
+			Vout:   1,
+			Asset:  fb.Coins[0].Asset,
+			Value:  changeVal,
+			Script: changeSPK,
+		}
+	}
+	return txid, changeCoin, nil
 }
 
 // ErrWentHome is a swap whose HTLC went home without the secret: refunded
