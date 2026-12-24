@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -77,23 +78,35 @@ func ClaimAllowed(now time.Time, btcMTP int64, tSeq, tBtc uint32) error {
 // Party is one side of a restricted trade: its account at the asset's policy
 // server, its enclave key, and the node and wallet it pays fees from.
 type Party struct {
-	Node    *Node
-	Policy  *Policy
-	AID     string
-	Key     *btcec.PrivateKey // the account's enclave key
-	Asset   string            // display hex
-	genesis *[32]byte
+	Node      *Node
+	Policy    *Policy
+	AID       string
+	Key       *btcec.PrivateKey // the account's enclave key
+	Asset     string            // display hex
+	genesisMu sync.Mutex
+	genesis   *[32]byte
 }
 
 func (p *Party) gen() ([32]byte, error) {
+	p.genesisMu.Lock()
 	if p.genesis != nil {
-		return *p.genesis, nil
+		g := *p.genesis
+		p.genesisMu.Unlock()
+		return g, nil
 	}
+	p.genesisMu.Unlock()
 	g, err := p.Node.Genesis()
 	if err != nil {
 		return g, err
 	}
-	p.genesis = &g
+	p.genesisMu.Lock()
+	if p.genesis == nil {
+		cp := g
+		p.genesis = &cp
+	} else {
+		g = *p.genesis
+	}
+	p.genesisMu.Unlock()
 	return g, nil
 }
 
@@ -182,13 +195,318 @@ type Locked struct {
 	Reserve []Coin
 }
 
-// Lock moves value of the asset from the seller's enclave into the HTLC, with
-// the pot beside it, as one transaction its policy server co-signs. The lock
-// also sets aside two coins of the pot's asset for the refunds' fees.
-func (p *Party) Lock(t SwapTerms, rfaPerVb uint64) (*Locked, error) {
+// ReserveLockError reports that a lock transaction was broadcast on the chain
+// (so the returned Locked state must still be persisted and settled), but the
+// wallet failed to persistently lock the newly created refund reserve outputs.
+type ReserveLockError struct {
+	Err error
+}
+
+func (e *ReserveLockError) Error() string {
+	return fmt.Sprintf("lock broadcast, but locking refund reserve outputs failed: %v", e.Err)
+}
+
+func (e *ReserveLockError) Unwrap() error { return e.Err }
+
+// LockReservation holds the enclave coins and locked wallet coins reserved
+// for one seller lock until it is broadcast or released.
+type LockReservation struct {
+	party        *Party
+	enclaveSPK   []byte
+	enclaveCoins []Coin
+	feeCoins     []Coin
+	potAsset     string
+	potValue     uint64
+	value        uint64
+	rfaPerVb     uint64
+
+	mu                sync.Mutex
+	inUse             bool
+	spent             bool
+	released          bool
+	cleaning          bool
+	enclaveUnreserved bool
+	cleaned           bool
+}
+
+func cloneCoins(cs []Coin) []Coin {
+	if len(cs) == 0 {
+		return nil
+	}
+	out := make([]Coin, len(cs))
+	for i, c := range cs {
+		out[i] = c
+		out[i].Script = bytes.Clone(c.Script)
+	}
+	return out
+}
+
+// EnclaveCoins returns a deep copy of the enclave coins held by this reservation.
+func (r *LockReservation) EnclaveCoins() []Coin {
+	if r == nil {
+		return nil
+	}
+	return cloneCoins(r.enclaveCoins)
+}
+
+// FeeCoins returns a deep copy of the wallet fee coins held by this reservation.
+func (r *LockReservation) FeeCoins() []Coin {
+	if r == nil {
+		return nil
+	}
+	return cloneCoins(r.feeCoins)
+}
+
+// Release frees the reservation's coins. Wallet locks are unlocked unless the
+// lock transaction has already been broadcast; if unlocking wallet coins fails,
+// fee coins remain reserved in memory and subsequent Release calls retry the
+// unlock. Release is safe to call multiple times or on a nil receiver.
+func (r *LockReservation) Release() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	r.released = true
+	if r.inUse || r.cleaning || r.cleaned {
+		r.mu.Unlock()
+		return nil
+	}
+	r.cleaning = true
+	spent := r.spent
+	enclaveDone := r.enclaveUnreserved
+	feeCoins := r.feeCoins
+	enclaveCoins := r.enclaveCoins
+	node := r.party.Node
+	r.mu.Unlock()
+
+	return r.finishCleanup(node, spent, enclaveDone, enclaveCoins, feeCoins)
+}
+
+func (r *LockReservation) finishCleanup(node *Node, spent, enclaveDone bool, enclaveCoins, feeCoins []Coin) error {
+	if !enclaveDone {
+		node.unreserve(enclaveCoins)
+	}
+	var err error
+	if !spent && len(feeCoins) > 0 {
+		err = node.Unlock(feeCoins)
+	}
+	if err == nil {
+		node.unreserve(feeCoins)
+	}
+	r.mu.Lock()
+	r.enclaveUnreserved = true
+	r.cleaning = false
+	if err == nil {
+		r.cleaned = true
+	}
+	r.mu.Unlock()
+	return err
+}
+
+func (p *Party) validateLockRequest(value uint64, potAsset string, potValue, rfaPerVb uint64) error {
+	if p == nil || p.Node == nil || p.Node.Chain == nil || p.Policy == nil || p.Key == nil || p.AID == "" || p.Asset == "" {
+		return fmt.Errorf("restricted party is incomplete")
+	}
+	if value == 0 || potAsset == "" || potValue == 0 || rfaPerVb == 0 {
+		return fmt.Errorf("lock requires value, pot asset, pot value and fee rate")
+	}
+	if potAsset == p.Asset {
+		return fmt.Errorf("the pot asset may not be the restricted asset")
+	}
+	return nil
+}
+
+// selectEnclaveCoins chooses unreserved, mempool-unspent explicit enclave coins
+// covering value, largest first. Caller must hold p.Node.selectMu.
+func (p *Party) selectEnclaveCoins(enclaveSPK []byte, value uint64) ([]Coin, error) {
+	coins, err := p.Node.EnclaveCoins(enclaveSPK, p.Asset)
+	if err != nil {
+		return nil, fmt.Errorf("the enclave does not read: %w", err)
+	}
+	var cands []Coin
+	for _, c := range coins {
+		if c.Value == 0 || p.Node.isReserved(c.Txid, c.Vout) {
+			continue
+		}
+		cands = append(cands, c)
+	}
+	sortCoinsLargestFirst(cands)
+	var pick []Coin
+	var sum uint64
+	for _, c := range cands {
+		if sum >= value {
+			break
+		}
+		live, err := p.Node.CoinAt(c.Txid, c.Vout)
+		if err != nil {
+			return nil, fmt.Errorf("check enclave coin %s:%d: %w", c.Txid, c.Vout, err)
+		}
+		if live == nil {
+			continue
+		}
+		nextSum, err := addUint64(sum, c.Value)
+		if err != nil {
+			return nil, fmt.Errorf("enclave coin sum in %s: %w", p.Asset, err)
+		}
+		pick = append(pick, c)
+		sum = nextSum
+	}
+	if sum < value {
+		return nil, fmt.Errorf("the enclave holds %d of the %d this lock needs", sum, value)
+	}
+	return pick, nil
+}
+
+// CheckLockFunds verifies that this party's enclave and wallet currently hold
+// available coins covering value plus the pot, lock fee, and both refund fee
+// reserves, without locking any wallet coins.
+func (p *Party) CheckLockFunds(value uint64, potAsset string, potValue, rfaPerVb uint64) error {
+	if err := p.validateLockRequest(value, potAsset, potValue, rfaPerVb); err != nil {
+		return err
+	}
+	enclaveSPK, _, _, err := p.Enclave()
+	if err != nil {
+		return err
+	}
+	_, _, feeNeed, err := p.Node.LockFeeNeed(potAsset, potValue, rfaPerVb)
+	if err != nil {
+		return err
+	}
+	p.Node.selectMu.Lock()
+	defer p.Node.selectMu.Unlock()
+	if _, err := p.selectEnclaveCoins(enclaveSPK, value); err != nil {
+		return err
+	}
+	if _, err := p.Node.selectWalletCoins(potAsset, feeNeed); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ReserveLock selects and reserves the enclave coins and locked wallet coins
+// that a seller lock needs, before the seller commits to swap terms. Callers
+// must call Release on the returned reservation on every exit path.
+func (p *Party) ReserveLock(value uint64, potAsset string, potValue, rfaPerVb uint64) (*LockReservation, error) {
+	if err := p.validateLockRequest(value, potAsset, potValue, rfaPerVb); err != nil {
+		return nil, err
+	}
+	enclaveSPK, _, _, err := p.Enclave()
+	if err != nil {
+		return nil, err
+	}
+	_, _, feeNeed, err := p.Node.LockFeeNeed(potAsset, potValue, rfaPerVb)
+	if err != nil {
+		return nil, err
+	}
+	p.Node.selectMu.Lock()
+	defer p.Node.selectMu.Unlock()
+	enclaveCoins, err := p.selectEnclaveCoins(enclaveSPK, value)
+	if err != nil {
+		return nil, err
+	}
+	feeCoins, err := p.Node.selectWalletCoins(potAsset, feeNeed)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.Node.LockTemp(feeCoins); err != nil {
+		return nil, err
+	}
+	p.Node.reserve(enclaveCoins, feeCoins)
+	return &LockReservation{
+		party:        p,
+		enclaveSPK:   append([]byte(nil), enclaveSPK...),
+		enclaveCoins: enclaveCoins,
+		feeCoins:     feeCoins,
+		potAsset:     potAsset,
+		potValue:     potValue,
+		value:        value,
+		rfaPerVb:     rfaPerVb,
+	}, nil
+}
+
+// LockReserved moves value of the asset from the seller's enclave into the HTLC,
+// with the pot beside it, spending the coins held by resv.
+func (p *Party) LockReserved(t SwapTerms, resv *LockReservation) (locked *Locked, retErr error) {
+	if p == nil || p.Node == nil || p.Node.Chain == nil || p.Policy == nil || p.Key == nil {
+		return nil, fmt.Errorf("restricted party is incomplete")
+	}
 	if t.SellerAID != p.AID {
 		return nil, fmt.Errorf("the lock is the seller's")
 	}
+	if resv == nil {
+		return nil, fmt.Errorf("lock reservation is required")
+	}
+	if resv.party != p {
+		return nil, fmt.Errorf("lock reservation belongs to another party")
+	}
+	if t.Value != resv.value || t.PotAsset != resv.potAsset || t.PotValue != resv.potValue {
+		return nil, fmt.Errorf("swap terms do not match lock reservation")
+	}
+
+	resv.mu.Lock()
+	if resv.released {
+		resv.mu.Unlock()
+		return nil, fmt.Errorf("lock reservation has been released")
+	}
+	if resv.spent {
+		resv.mu.Unlock()
+		return nil, fmt.Errorf("lock reservation has already been used")
+	}
+	if resv.inUse {
+		resv.mu.Unlock()
+		return nil, fmt.Errorf("lock reservation is already in use")
+	}
+	resv.inUse = true
+	pick := cloneCoins(resv.enclaveCoins)
+	feeCoins := cloneCoins(resv.feeCoins)
+	rfaPerVb := resv.rfaPerVb
+	enclaveSPK := bytes.Clone(resv.enclaveSPK)
+	resv.mu.Unlock()
+
+	broadcastOK := false
+	defer func() {
+		var doClean, enclaveDone bool
+		var cleanFee, cleanEnclave []Coin
+		var node *Node
+		resv.mu.Lock()
+		resv.inUse = false
+		if broadcastOK {
+			resv.spent = true
+		}
+		if resv.released && !resv.cleaning && !resv.cleaned {
+			resv.cleaning = true
+			doClean = true
+			enclaveDone = resv.enclaveUnreserved
+			cleanFee = resv.feeCoins
+			cleanEnclave = resv.enclaveCoins
+			node = resv.party.Node
+		}
+		resv.mu.Unlock()
+		if doClean {
+			if cerr := resv.finishCleanup(node, broadcastOK, enclaveDone, cleanEnclave, cleanFee); cerr != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("release lock reservation: %w", cerr))
+			}
+		}
+	}()
+
+	// Re-price fees against the current published exchange rate before building;
+	// if rates moved, use the fresh fees so long as the reserved inputs cover them.
+	lockFee, refundFee, freshTotal, ferr := p.Node.LockFeeNeed(t.PotAsset, t.PotValue, rfaPerVb)
+	if ferr != nil {
+		return nil, ferr
+	}
+	var haveF uint64
+	for _, c := range feeCoins {
+		nextHave, aerr := addUint64(haveF, c.Value)
+		if aerr != nil {
+			return nil, fmt.Errorf("reserved fee coins: %w", aerr)
+		}
+		haveF = nextHave
+	}
+	if haveF < freshTotal {
+		return nil, fmt.Errorf("the reserved fee coins hold %d of %s, short of current requirement %d", haveF, t.PotAsset, freshTotal)
+	}
+
 	if t.Payout == nil {
 		v1, err := p.Node.NewV1Script()
 		if err != nil {
@@ -196,97 +514,67 @@ func (p *Party) Lock(t SwapTerms, rfaPerVb uint64) (*Locked, error) {
 		}
 		t.Payout = v1
 	}
-	enclaveSPK, _, _, err := p.Enclave()
-	if err != nil {
-		return nil, err
-	}
 	s, err := p.Rebuild(t)
 	if err != nil {
 		return nil, err
+	}
+	enc, err := covenant.EnclaveTree(XOnly(p.Key), s.PolicyX, s.IssuerX)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(enc.ScriptPubKey, enclaveSPK) {
+		return nil, fmt.Errorf("the policy server's enclave for %s is not the one this key builds", p.AID)
 	}
 	genesis, err := p.gen()
 	if err != nil {
 		return nil, err
 	}
-	refundFee, err := p.Node.FeeAtoms(t.PotAsset, 400, rfaPerVb)
-	if err != nil {
-		return nil, err
-	}
-	reserve := 2 * refundFee
-	lockFee, err := p.Node.FeeAtoms(t.PotAsset, 900, rfaPerVb)
-	if err != nil {
-		return nil, err
-	}
-	coins, err := p.Node.EnclaveCoins(enclaveSPK, p.Asset)
-	if err != nil {
-		return nil, err
-	}
-	var pick []Coin
-	var sum uint64
-	for _, c := range coins {
-		if sum >= t.Value {
-			break
-		}
-		pick = append(pick, c)
-		sum += c.Value
-	}
-	feeCoins, err := p.Node.WalletCoins(t.PotAsset, t.PotValue+lockFee+reserve)
-	if err != nil {
-		return nil, err
-	}
-	fail := func(err error) (*Locked, error) {
-		_ = p.Node.Unlock(feeCoins)
-		return nil, err
-	}
 	change, err := p.Node.NewScript()
 	if err != nil {
-		return fail(err)
+		return nil, err
 	}
 	r1, err := p.Node.NewScript()
 	if err != nil {
-		return fail(err)
+		return nil, err
 	}
 	// Two reserve coins, each paying one refund's fee.
 	rs := []Out{{s.PotAsset, refundFee, r1}, {s.PotAsset, refundFee, r1}}
 	u, err := BuildLock(LockPlan{Swap: s, EnclaveCoins: pick, FeeCoins: feeCoins, FeeChange: change, Fee: lockFee, Reserve: rs})
 	if err != nil {
-		return fail(err)
+		return nil, err
 	}
 	txid := u.Txid()
 	ssig, err := SenderSig(p.Key, txid)
 	if err != nil {
-		return fail(err)
+		return nil, err
 	}
 	ins := make([]int, len(pick))
 	for i := range pick {
 		ins[i] = i
 	}
-	raw, _ := u.Hex()
+	raw, err := u.Hex()
+	if err != nil {
+		return nil, err
+	}
 	resp, err := p.Policy.Cosign(CosignRequest{Tx: raw, Asset: p.Asset, SenderAID: p.AID, Inputs: ins, SenderSig: ssig,
 		HTLCOutputs: []HTLCOutput{{Output: 0, BuyerAID: t.BuyerAID, Hash: hex.EncodeToString(t.Hash[:]), TSeq: t.TSeq}}})
 	if err != nil {
-		return fail(err)
+		return nil, err
 	}
-	a, _ := p.Policy.Asset(p.Asset)
-	policyX, issuerX, _ := a.Keys()
-	enc, _ := covenant.EnclaveTree(XOnly(p.Key), policyX, issuerX)
 	tl := enc.Leaves["transfer"]
 	for _, i := range ins {
-		psig, h, err := u.CheckedPolicySig(resp, i, tl.Script, tl.Control, policyX, genesis)
+		psig, h, err := u.CheckedPolicySig(resp, i, tl.Script, tl.Control, s.PolicyX, genesis)
 		if err != nil {
-			return fail(err)
+			return nil, err
 		}
 		usig, err := Sign(p.Key, h)
 		if err != nil {
-			return fail(err)
+			return nil, err
 		}
 		u.Tx.Inputs[i].Witness = EnclaveWitness(psig, usig, tl.Script, tl.Control)
 	}
 	if err := p.Node.SignWallet(u); err != nil {
-		return fail(err)
-	}
-	if _, err := p.Node.Broadcast(u); err != nil {
-		return fail(err)
+		return nil, err
 	}
 	l := &Locked{Terms: t, Txid: txid, HTLCVout: 0, PotVout: 1}
 	for i, o := range u.Tx.Outputs {
@@ -295,8 +583,58 @@ func (p *Party) Lock(t SwapTerms, rfaPerVb uint64) (*Locked, error) {
 			l.Reserve = append(l.Reserve, c)
 		}
 	}
-	_ = p.Node.Lock(l.Reserve)
+	// Serialize broadcast and persistent locking of the newly created refund
+	// reserve outputs with coin selection (including SelectFeeCoins, which scans
+	// unconfirmed wallet outputs) so a concurrent refund cannot claim them in
+	// between.
+	reserveErr, broadcastErr := func() (error, error) {
+		p.Node.selectMu.Lock()
+		defer p.Node.selectMu.Unlock()
+		if _, err := p.Node.Broadcast(u); err != nil {
+			// Reconcile ambiguous transport errors: if the node already holds txid in
+			// mempool or a block, the lock is live on the chain.
+			onChain := p.Node.InMempool(txid)
+			if !onChain {
+				if bh, berr := p.Node.Chain.BlockHashOfTx(txid); berr == nil && bh != "" {
+					onChain = true
+				}
+			}
+			if !onChain {
+				return nil, err
+			}
+		}
+		broadcastOK = true
+		return p.Node.Lock(l.Reserve), nil
+	}()
+	if broadcastErr != nil {
+		return nil, broadcastErr
+	}
+	if reserveErr != nil {
+		return l, &ReserveLockError{Err: reserveErr}
+	}
 	return l, nil
+}
+
+// Lock moves value of the asset from the seller's enclave into the HTLC, with
+// the pot beside it, as one transaction its policy server co-signs. The lock
+// also sets aside two coins of the pot's asset for the refunds' fees.
+func (p *Party) Lock(t SwapTerms, rfaPerVb uint64) (locked *Locked, retErr error) {
+	if p == nil {
+		return nil, fmt.Errorf("restricted party is incomplete")
+	}
+	if t.SellerAID != p.AID {
+		return nil, fmt.Errorf("the lock is the seller's")
+	}
+	resv, err := p.ReserveLock(t.Value, t.PotAsset, t.PotValue, rfaPerVb)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if rerr := resv.Release(); rerr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("release lock reservation: %w", rerr))
+		}
+	}()
+	return p.LockReserved(t, resv)
 }
 
 const (
@@ -363,7 +701,7 @@ func (p *Party) Refund(l *Locked, rfaPerVb uint64) ([]string, error) {
 		}
 		if c == nil {
 			if i < len(l.Reserve) {
-				_ = p.Node.Unlock([]Coin{l.Reserve[i]})
+				_ = p.Node.UnlockUnreserved([]Coin{l.Reserve[i]})
 			}
 			continue
 		}
@@ -390,7 +728,7 @@ func (p *Party) Refund(l *Locked, rfaPerVb uint64) ([]string, error) {
 
 func (p *Party) refundLeg(coin Coin, home []byte, leaf covenant.TapLeaf, tSeq uint32, reserve, prevChange *Coin, rates map[string]uint64, excludeAssets, skipOutpoints map[string]bool, rfaPerVb uint64) (txid string, changeCoin *Coin, err error) {
 	var usableReserve *Coin
-	if reserve != nil {
+	if reserve != nil && !p.Node.isReserved(reserve.Txid, reserve.Vout) {
 		resAsset := strings.ToLower(Display(reserve.Asset))
 		if rate := rates[resAsset]; rate > 0 {
 			unspent, cerr := p.Node.CoinAt(reserve.Txid, reserve.Vout)
@@ -413,10 +751,18 @@ func (p *Party) refundLeg(coin Coin, home []byte, leaf covenant.TapLeaf, tSeq ui
 					}
 				}
 				if canSolo {
-					txid, err = p.Node.Broadcast(u)
-					return txid, nil, err
+					p.Node.selectMu.Lock()
+					reserved := p.Node.isReserved(unspent.Txid, unspent.Vout)
+					if !reserved {
+						txid, err = p.Node.Broadcast(u)
+					}
+					p.Node.selectMu.Unlock()
+					if !reserved {
+						return txid, nil, err
+					}
+				} else {
+					usableReserve = unspent
 				}
-				usableReserve = unspent
 			}
 		}
 	}
@@ -431,6 +777,7 @@ func (p *Party) refundLeg(coin Coin, home []byte, leaf covenant.TapLeaf, tSeq ui
 				err = fmt.Errorf("%w (unlock fallback coins failed: %v)", err, uerr)
 			}
 		}
+		p.Node.unreserve(fb.Coins)
 	}()
 	var haveF uint64
 	for _, fc := range fb.Coins {
@@ -511,7 +858,7 @@ func (p *Party) refundLeg(coin Coin, home []byte, leaf covenant.TapLeaf, tSeq ui
 	}
 	broadcastOK = true
 	if reserve != nil && !fb.UsedExtra {
-		_ = p.Node.Unlock([]Coin{*reserve})
+		_ = p.Node.UnlockUnreserved([]Coin{*reserve})
 	}
 	if changeVal > 0 {
 		changeCoin = &Coin{

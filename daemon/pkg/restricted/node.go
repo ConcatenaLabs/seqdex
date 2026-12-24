@@ -9,9 +9,15 @@ import (
 	"math/big"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aejkcs50/seqdex/daemon/pkg/xchain"
+)
+
+const (
+	lockFeeVBytes   = 900
+	refundFeeVBytes = 400
 )
 
 // Node is the Sequentia node and the wallet a party pays fees and pots from.
@@ -19,6 +25,10 @@ import (
 // scanning the chain, and are signed by the holder's enclave key.
 type Node struct {
 	Chain *xchain.Chain
+
+	selectMu sync.Mutex
+	resvMu   sync.Mutex
+	reserved map[string]struct{}
 }
 
 func (n *Node) rpc() *xchain.RPC { return n.Chain.RPC() }
@@ -103,9 +113,96 @@ func (n *Node) EnclaveCoins(spk []byte, asset string) ([]Coin, error) {
 	return out, nil
 }
 
-// WalletCoins selects confirmed explicit wallet coins of an asset worth at
-// least need, largest first, and locks them so no other spend takes them.
-func (n *Node) WalletCoins(asset string, need uint64) ([]Coin, error) {
+func (n *Node) isReserved(txid string, vout uint32) bool {
+	n.resvMu.Lock()
+	defer n.resvMu.Unlock()
+	_, ok := n.reserved[outpointKey(txid, vout)]
+	return ok
+}
+
+func (n *Node) reserve(sets ...[]Coin) {
+	n.resvMu.Lock()
+	defer n.resvMu.Unlock()
+	if n.reserved == nil {
+		n.reserved = map[string]struct{}{}
+	}
+	for _, cs := range sets {
+		for _, c := range cs {
+			n.reserved[outpointKey(c.Txid, c.Vout)] = struct{}{}
+		}
+	}
+}
+
+func (n *Node) unreserve(sets ...[]Coin) {
+	n.resvMu.Lock()
+	defer n.resvMu.Unlock()
+	for _, cs := range sets {
+		for _, c := range cs {
+			delete(n.reserved, outpointKey(c.Txid, c.Vout))
+		}
+	}
+}
+
+func addUint64(a, b uint64) (uint64, error) {
+	if a > math.MaxUint64-b {
+		return 0, fmt.Errorf("amount overflows uint64")
+	}
+	return a + b, nil
+}
+
+func sortCoinsLargestFirst(cs []Coin) {
+	sort.Slice(cs, func(i, j int) bool {
+		if cs[i].Value != cs[j].Value {
+			return cs[i].Value > cs[j].Value
+		}
+		if cs[i].Txid != cs[j].Txid {
+			return cs[i].Txid < cs[j].Txid
+		}
+		return cs[i].Vout < cs[j].Vout
+	})
+}
+
+// LockFeeNeed prices a seller lock's fees from a single exchange-rate snapshot
+// and returns lockFee, refundFee, and the total pot-asset atoms the wallet must
+// supply (pot + lock fee + two refund fee reserves).
+func (n *Node) LockFeeNeed(potAsset string, potValue, rfaPerVb uint64) (lockFee, refundFee, total uint64, err error) {
+	if potAsset == "" || potValue == 0 || rfaPerVb == 0 {
+		return 0, 0, 0, fmt.Errorf("pot asset, pot value and fee rate are required")
+	}
+	rate, listed, err := n.Chain.FeeExchangeRateErr(potAsset)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if !listed || rate == 0 {
+		return 0, 0, 0, fmt.Errorf("the node accepts no fees in %s", potAsset)
+	}
+	refundFee, err = feeAtomsForRate(rate, refundFeeVBytes, rfaPerVb)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("fee in %s: %w", potAsset, err)
+	}
+	reserve, err := addUint64(refundFee, refundFee)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("refund fee reserve: %w", err)
+	}
+	lockFee, err = feeAtomsForRate(rate, lockFeeVBytes, rfaPerVb)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("fee in %s: %w", potAsset, err)
+	}
+	sub, err := addUint64(potValue, lockFee)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("pot and fee total: %w", err)
+	}
+	total, err = addUint64(sub, reserve)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("pot and fee total: %w", err)
+	}
+	return lockFee, refundFee, total, nil
+}
+
+// selectWalletCoins selects confirmed explicit spendable wallet coins of an
+// asset worth at least need, excluding coins currently reserved in memory.
+// Caller must hold n.selectMu.
+func (n *Node) selectWalletCoins(asset string, need uint64) ([]Coin, error) {
 	var us []struct {
 		Txid         string      `json:"txid"`
 		Vout         uint32      `json:"vout"`
@@ -127,9 +224,15 @@ func (n *Node) WalletCoins(asset string, need uint64) ([]Coin, error) {
 		if u.Asset != asset || !u.Spendable || (u.AmountBlind != "" && strings.Trim(u.AmountBlind, "0") != "") {
 			continue
 		}
+		if n.isReserved(u.Txid, u.Vout) {
+			continue
+		}
 		v, err := atoms(u.Amount)
 		if err != nil {
 			return nil, err
+		}
+		if v == 0 {
+			continue
 		}
 		spk, err := hex.DecodeString(u.ScriptPubKey)
 		if err != nil {
@@ -137,36 +240,67 @@ func (n *Node) WalletCoins(asset string, need uint64) ([]Coin, error) {
 		}
 		cands = append(cands, Coin{Txid: u.Txid, Vout: u.Vout, Asset: a, Value: v, Script: spk})
 	}
-	for i := range cands {
-		for j := i + 1; j < len(cands); j++ {
-			if cands[j].Value > cands[i].Value {
-				cands[i], cands[j] = cands[j], cands[i]
-			}
-		}
-	}
+	sortCoinsLargestFirst(cands)
 	var got []Coin
 	var sum uint64
 	for _, c := range cands {
 		if sum >= need {
 			break
 		}
+		nextSum, err := addUint64(sum, c.Value)
+		if err != nil {
+			return nil, fmt.Errorf("wallet coin sum in %s: %w", asset, err)
+		}
 		got = append(got, c)
-		sum += c.Value
+		sum = nextSum
 	}
 	if sum < need {
 		return nil, fmt.Errorf("the wallet holds %d of %s in explicit confirmed coins, short of %d", sum, asset, need)
 	}
-	return got, n.Lock(got)
+	return got, nil
+}
+
+// WalletCoins selects confirmed explicit wallet coins of an asset worth at
+// least need, largest first, and locks them persistently so no other spend takes them.
+func (n *Node) WalletCoins(asset string, need uint64) ([]Coin, error) {
+	n.selectMu.Lock()
+	defer n.selectMu.Unlock()
+	got, err := n.selectWalletCoins(asset, need)
+	if err != nil {
+		return nil, err
+	}
+	if err := n.Lock(got); err != nil {
+		return nil, err
+	}
+	return got, nil
 }
 
 // Lock keeps coins from the wallet's own spends persistently across restarts
 // (used for reserved refund coins); LockTemp locks coins non-persistently for
 // an in-flight transaction; Unlock gives them back.
-func (n *Node) Lock(cs []Coin) error     { return n.lockunspent(false, cs, true) }
-func (n *Node) LockTemp(cs []Coin) error { return n.lockunspent(false, cs, false) }
-func (n *Node) Unlock(cs []Coin) error   { return n.lockunspent(true, cs, false) }
+func (n *Node) Lock(cs []Coin) error     { return n.lockunspent(false, true, cs) }
+func (n *Node) LockTemp(cs []Coin) error { return n.lockunspent(false, false, cs) }
+func (n *Node) Unlock(cs []Coin) error   { return n.lockunspent(true, false, cs) }
 
-func (n *Node) lockunspent(unlock bool, cs []Coin, persistent bool) error {
+// UnlockUnreserved unlocks only those coins not currently held by an active
+// in-memory LockReservation, serialized under selectMu so a concurrent
+// ReserveLock cannot claim a coin between the check and the unlock.
+func (n *Node) UnlockUnreserved(cs []Coin) error {
+	if len(cs) == 0 {
+		return nil
+	}
+	n.selectMu.Lock()
+	defer n.selectMu.Unlock()
+	var free []Coin
+	for _, c := range cs {
+		if !n.isReserved(c.Txid, c.Vout) {
+			free = append(free, c)
+		}
+	}
+	return n.Unlock(free)
+}
+
+func (n *Node) lockunspent(unlock, persistent bool, cs []Coin) error {
 	if len(cs) == 0 {
 		return nil
 	}
@@ -175,10 +309,23 @@ func (n *Node) lockunspent(unlock bool, cs []Coin, persistent bool) error {
 		ops = append(ops, map[string]interface{}{"txid": c.Txid, "vout": c.Vout})
 	}
 	var ok bool
-	if unlock {
-		return n.rpc().Call(&ok, "lockunspent", true, ops)
+	var err error
+	switch {
+	case unlock:
+		err = n.rpc().Call(&ok, "lockunspent", true, ops)
+	case persistent:
+		// Persistent, so a restart keeps a refund's reserved fee coin set aside.
+		err = n.rpc().Call(&ok, "lockunspent", false, ops, true)
+	default:
+		err = n.rpc().Call(&ok, "lockunspent", false, ops)
 	}
-	return n.rpc().Call(&ok, "lockunspent", false, ops, persistent)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("lockunspent returned false")
+	}
+	return nil
 }
 
 // NewV1Script is a fresh v1 (taproot) script of the wallet: where a pot's
@@ -448,7 +595,11 @@ func (n *Node) FeeAtoms(asset string, vsize, rfaPerVb uint64) (uint64, error) {
 	if !listed || rate == 0 {
 		return 0, fmt.Errorf("the node accepts no fees in %s", asset)
 	}
-	return feeAtomsForRate(rate, vsize, rfaPerVb)
+	fee, err := feeAtomsForRate(rate, vsize, rfaPerVb)
+	if err != nil {
+		return 0, fmt.Errorf("fee in %s: %w", asset, err)
+	}
+	return fee, nil
 }
 
 // FeeRates returns the node's accepted fee assets and their positive exchange
@@ -536,6 +687,8 @@ func (n *Node) SelectFeeCoins(rates map[string]uint64, excludeAssets, skipOutpoi
 	if len(accepted) == 0 {
 		return nil, fmt.Errorf("the node accepts no usable fee assets")
 	}
+	n.selectMu.Lock()
+	defer n.selectMu.Unlock()
 	var us []struct {
 		Txid          string      `json:"txid"`
 		Vout          uint32      `json:"vout"`
@@ -560,7 +713,7 @@ func (n *Node) SelectFeeCoins(rates map[string]uint64, excludeAssets, skipOutpoi
 	if extraLocked != nil && extraLocked.Value > 0 && len(extraLocked.Script) > 0 {
 		ea := strings.ToLower(Display(extraLocked.Asset))
 		ek := outpointKey(extraLocked.Txid, extraLocked.Vout)
-		if rates[ea] > 0 && !excludeAssets[ea] && !skipOutpoints[ek] {
+		if rates[ea] > 0 && !excludeAssets[ea] && !skipOutpoints[ek] && !n.isReserved(extraLocked.Txid, extraLocked.Vout) {
 			extraKey = ek
 			confirmed[ea] = append(confirmed[ea], *extraLocked)
 			allSafe[ea] = append(allSafe[ea], *extraLocked)
@@ -569,7 +722,7 @@ func (n *Node) SelectFeeCoins(rates map[string]uint64, excludeAssets, skipOutpoi
 	if localChange != nil && localChange.Value > 0 && len(localChange.Script) > 0 {
 		la := strings.ToLower(Display(localChange.Asset))
 		lk := outpointKey(localChange.Txid, localChange.Vout)
-		if rates[la] > 0 && !excludeAssets[la] && !skipOutpoints[lk] && lk != extraKey {
+		if rates[la] > 0 && !excludeAssets[la] && !skipOutpoints[lk] && lk != extraKey && !n.isReserved(localChange.Txid, localChange.Vout) {
 			localChangeKey = lk
 			allSafe[la] = append(allSafe[la], *localChange)
 		}
@@ -579,7 +732,7 @@ func (n *Node) SelectFeeCoins(rates map[string]uint64, excludeAssets, skipOutpoi
 			continue
 		}
 		uk := outpointKey(u.Txid, u.Vout)
-		if skipOutpoints[uk] || (extraKey != "" && uk == extraKey) || (localChangeKey != "" && uk == localChangeKey) {
+		if skipOutpoints[uk] || n.isReserved(u.Txid, u.Vout) || (extraKey != "" && uk == extraKey) || (localChangeKey != "" && uk == localChangeKey) {
 			continue
 		}
 		assetHex := strings.ToLower(u.Asset)
@@ -720,6 +873,7 @@ func (n *Node) SelectFeeCoins(rates map[string]uint64, excludeAssets, skipOutpoi
 		}
 		return nil, fmt.Errorf("dust threshold for %s: %w", asset, err)
 	}
+	n.reserve(coins)
 	return &FallbackFee{Asset: asset, Coins: coins, LockedCoins: toLock, UsedExtra: usedExtra, Fee: fee, Dust: dust}, nil
 }
 

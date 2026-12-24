@@ -307,7 +307,7 @@ func ExpirySig(p *Party, txid string, expiresAt int64) (string, error) {
 	var t [8]byte
 	binary.BigEndian.PutUint64(t[:], uint64(expiresAt))
 	msg := chainhash.TaggedHash([]byte("openamp-dvp-v1"), b, t[:])
-	sig, err := schnorr.Sign(p.Key, msg[:])
+	sig, err := schnorr.Sign(clonePrivKey(p.Key), msg[:])
 	if err != nil {
 		return "", err
 	}

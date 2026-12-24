@@ -170,6 +170,24 @@ func (r *RestrictedSwap) fundDeadline(tBtc uint32) (context.Context, context.Can
 	return context.WithDeadline(r.Ctx, at)
 }
 
+func chanRecvCtx(ctx context.Context, in <-chan []byte) XcRecv {
+	return func(timeout time.Duration) ([]byte, error) {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case sealed, ok := <-in:
+			if !ok {
+				return nil, errors.New("session closed")
+			}
+			return sealed, nil
+		case <-ctx.Done():
+			return nil, fmt.Errorf("%w: %v", ErrXcCanceled, ctx.Err())
+		case <-timer.C:
+			return nil, errors.New("courier timeout")
+		}
+	}
+}
+
 // sellerLock waits until our node's anchor reaches the BTC leg's height, then
 // locks the HTLC and pot, and waits for the lock's confirmation.
 //
@@ -178,6 +196,10 @@ func (r *RestrictedSwap) fundDeadline(tBtc uint32) (context.Context, context.Can
 // every anchor wait, so the asset is never locked against a leg a reorg or a
 // replacement removed meanwhile.
 func (r *RestrictedSwap) sellerLock(res *RestrictedResult, terms restricted.SwapTerms, hp int64, reverify func() (int64, error)) (*restricted.Locked, string, error) {
+	return r.sellerLockReserved(res, terms, hp, reverify, nil)
+}
+
+func (r *RestrictedSwap) sellerLockReserved(res *RestrictedResult, terms restricted.SwapTerms, hp int64, reverify func() (int64, error), resv *restricted.LockReservation) (*restricted.Locked, string, error) {
 	ctx, cancel := r.fundDeadline(res.TBtc)
 	defer cancel()
 	for {
@@ -200,9 +222,19 @@ func (r *RestrictedSwap) sellerLock(res *RestrictedResult, terms restricted.Swap
 		return nil, "", err
 	}
 	terms.TSeq = tSeq
-	locked, err := r.Party.Lock(terms, r.RfaPerVb)
+	var locked *restricted.Locked
+	if resv != nil {
+		locked, err = r.Party.LockReserved(terms, resv)
+	} else {
+		locked, err = r.Party.Lock(terms, r.RfaPerVb)
+	}
 	if err != nil {
-		return nil, "", fmt.Errorf("lock: %w", err)
+		var rle *restricted.ReserveLockError
+		if locked != nil && errors.As(err, &rle) {
+			r.logf("warning: %v (lock %s is broadcast; continuing)", rle, locked.Txid)
+		} else {
+			return nil, "", fmt.Errorf("lock: %w", err)
+		}
 	}
 	res.TSeq, res.Locked, res.Terms = tSeq, locked, &locked.Terms
 	r.update(res)
@@ -286,6 +318,9 @@ func (r *RestrictedSwap) sellerSettle(res *RestrictedResult, btcKey *xchain.Key,
 				if err == nil {
 					res.BtcClaimTxid, res.Settled = txid, true
 					r.update(res)
+					if uerr := r.Party.Node.UnlockUnreserved(l.Reserve); uerr != nil {
+						r.logf("unlocking unused refund reserve coins: %v", uerr)
+					}
 					r.logf("claimed the BTC: %s", txid)
 					return nil
 				}
@@ -319,11 +354,20 @@ func (r *RestrictedSwap) sellerSettle(res *RestrictedResult, btcKey *xchain.Key,
 func (r *RestrictedSwap) verifyBuried(verify func() (*xchain.VerifiedBTCLeg, error)) (*xchain.VerifiedBTCLeg, error) {
 	deadline := time.Now().Add(r.Timing.BtcConfWait)
 	for {
+		if r.Ctx.Err() != nil {
+			return nil, fmt.Errorf("%w: %v", ErrXcCanceled, r.Ctx.Err())
+		}
 		v, err := verify()
 		if err == nil || !errors.Is(err, xchain.ErrBTCLegUnconfirmed) || time.Now().After(deadline) {
 			return v, err
 		}
-		time.Sleep(r.Timing.Poll)
+		timer := time.NewTimer(r.Timing.Poll)
+		select {
+		case <-r.Ctx.Done():
+			timer.Stop()
+			return nil, fmt.Errorf("%w: %v", ErrXcCanceled, r.Ctx.Err())
+		case <-timer.C:
+		}
 	}
 }
 
@@ -445,15 +489,15 @@ func RunTakerRestrictedBuy(r *RestrictedSwap, makerAID string, secret []byte, bt
 
 // RunMakerRestrictedSell is the maker selling the asset for BTC. NewOps binds
 // the BTC engine to the taker's hash once it arrives.
-func RunMakerRestrictedSell(r *RestrictedSwap, newOps func(hashH []byte) (XcOps, error), in <-chan []byte, send XcSend) (*RestrictedResult, error) {
+func RunMakerRestrictedSell(r *RestrictedSwap, newOps func(hashH []byte) (XcOps, error), in <-chan []byte, send XcSend) (res *RestrictedResult, retErr error) {
 	if r.Ops == nil {
 		r.Ops = noOps{}
 	}
 	if err := r.defaults(); err != nil {
 		return nil, err
 	}
-	recv := chanRecv(in)
-	res := &RestrictedResult{}
+	recv := chanRecvCtx(r.Ctx, in)
+	res = &RestrictedResult{}
 	req, err := recvXcType(recv, r.Crypter, XcTermsRequest, r.Timing.TermsReqWait)
 	if err != nil {
 		return res, err
@@ -461,6 +505,20 @@ func RunMakerRestrictedSell(r *RestrictedSwap, newOps func(hashH []byte) (XcOps,
 	if err := r.eligible(req.TakerAID, r.Party.AID); err != nil {
 		sendXcFail(r.Crypter, send, "not_eligible", err.Error())
 		return res, err
+	}
+	resv, err := r.Party.ReserveLock(r.Value, r.PotAsset, r.PotAmount, r.RfaPerVb)
+	if err != nil {
+		sendXcFail(r.Crypter, send, "unavailable", err.Error())
+		return res, err
+	}
+	defer func() {
+		if rerr := resv.Release(); rerr != nil {
+			r.logf("releasing lock reservation: %v", rerr)
+			retErr = errors.Join(retErr, fmt.Errorf("release lock reservation: %w", rerr))
+		}
+	}()
+	if r.Ctx.Err() != nil {
+		return res, fmt.Errorf("%w: %v", ErrXcCanceled, r.Ctx.Err())
 	}
 	claimKey, err := xchain.NewKey()
 	if err != nil {
@@ -513,8 +571,8 @@ func RunMakerRestrictedSell(r *RestrictedSwap, newOps func(hashH []byte) (XcOps,
 		}
 		return v.Height, nil
 	}
-	locked, blockHash, err := r.sellerLock(res, restricted.SwapTerms{Hash: h, SellerAID: r.Party.AID, BuyerAID: req.TakerAID,
-		Value: r.Value, PotAsset: r.PotAsset, PotValue: r.PotAmount}, v.Height, reverify)
+	locked, blockHash, err := r.sellerLockReserved(res, restricted.SwapTerms{Hash: h, SellerAID: r.Party.AID, BuyerAID: req.TakerAID,
+		Value: r.Value, PotAsset: r.PotAsset, PotValue: r.PotAmount}, v.Height, reverify, resv)
 	if err != nil {
 		sendXcFail(r.Crypter, send, "lock_failed", err.Error())
 		if locked == nil {
@@ -536,7 +594,7 @@ func RunMakerRestrictedSell(r *RestrictedSwap, newOps func(hashH []byte) (XcOps,
 
 // RunTakerRestrictedSell is the taker selling the asset for BTC to a maker
 // whose account is makerAID; the maker holds s.
-func RunTakerRestrictedSell(r *RestrictedSwap, makerAID string, send XcSend, recv XcRecv) (*RestrictedResult, error) {
+func RunTakerRestrictedSell(r *RestrictedSwap, makerAID string, send XcSend, recv XcRecv) (res *RestrictedResult, retErr error) {
 	if err := r.defaults(); err != nil {
 		return nil, err
 	}
@@ -544,10 +602,23 @@ func RunTakerRestrictedSell(r *RestrictedSwap, makerAID string, send XcSend, rec
 	if err != nil {
 		return nil, err
 	}
-	res := &RestrictedResult{BtcKeyHex: hex.EncodeToString(claimKey.Bytes())}
+	res = &RestrictedResult{BtcKeyHex: hex.EncodeToString(claimKey.Bytes())}
 	r.update(res)
 	if err := r.eligible(makerAID, r.Party.AID); err != nil {
 		return res, err
+	}
+	resv, err := r.Party.ReserveLock(r.Value, r.PotAsset, r.PotAmount, r.RfaPerVb)
+	if err != nil {
+		return res, err
+	}
+	defer func() {
+		if rerr := resv.Release(); rerr != nil {
+			r.logf("releasing lock reservation: %v", rerr)
+			retErr = errors.Join(retErr, fmt.Errorf("release lock reservation: %w", rerr))
+		}
+	}()
+	if r.Ctx.Err() != nil {
+		return res, fmt.Errorf("%w: %v", ErrXcCanceled, r.Ctx.Err())
 	}
 	if err := sendXc(&XcMsg{Type: XcTermsRequest, TakerAID: r.Party.AID, TakerBtcClaimPub: hex.EncodeToString(claimKey.PubKey())}, r.Crypter, send); err != nil {
 		return res, err
@@ -594,8 +665,8 @@ func RunTakerRestrictedSell(r *RestrictedSwap, makerAID string, send XcSend, rec
 		}
 		return v.Height, nil
 	}
-	locked, blockHash, err := r.sellerLock(res, restricted.SwapTerms{Hash: h, SellerAID: r.Party.AID, BuyerAID: makerAID,
-		Value: r.Value, PotAsset: r.PotAsset, PotValue: r.PotAmount}, v.Height, reverify)
+	locked, blockHash, err := r.sellerLockReserved(res, restricted.SwapTerms{Hash: h, SellerAID: r.Party.AID, BuyerAID: makerAID,
+		Value: r.Value, PotAsset: r.PotAsset, PotValue: r.PotAmount}, v.Height, reverify, resv)
 	if err != nil {
 		sendXcFail(r.Crypter, send, "lock_failed", err.Error())
 		if locked == nil {
@@ -633,7 +704,7 @@ func RunMakerRestrictedBuy(r *RestrictedSwap, newOps func(hashH []byte) (XcOps, 
 	if err := r.defaults(); err != nil {
 		return nil, err
 	}
-	recv := chanRecv(in)
+	recv := chanRecvCtx(r.Ctx, in)
 	req, err := recvXcType(recv, r.Crypter, XcTermsRequest, r.Timing.TermsReqWait)
 	if err != nil {
 		return nil, err
