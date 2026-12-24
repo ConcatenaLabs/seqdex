@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"math"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
@@ -321,23 +322,73 @@ func FinishClaim(u *Unsigned, s Swap, secret []byte, policySig []byte, buyer *bt
 }
 
 // RefundPlan sends an HTLC or a pot home after T_seq: the coin at input 0,
-// home at output 0 with its whole value, then a fee coin the refunder set
-// aside for this refund, all of which is the fee. Nobody's key is on the
+// home at output 0 with its whole value, and one or more fee coins of a single
+// accepted fee asset paying the fee (with optional change back to FeeChange).
+// When FeeCoins is empty, FeeCoin is used; when Fee is 0, the fee coins' whole
+// value is the fee (the reserved-coin layout). Nobody's key is on the refunded
 // coin's path.
 type RefundPlan struct {
-	Coin    Coin
-	Home    []byte // the v1 program script the leaf pins
-	Leaf    covenant.TapLeaf
-	FeeCoin Coin // its whole value is the fee: a change output would be dust
-	TSeq    uint32
+	Coin      Coin
+	Home      []byte // the v1 program script the leaf pins
+	Leaf      covenant.TapLeaf
+	FeeCoin   Coin   // reserved coin used when FeeCoins is empty
+	FeeCoins  []Coin // fallback wallet fee coins (all in one accepted asset)
+	Fee       uint64 // fee atoms to pay (0 means sum of fee coins)
+	FeeChange []byte // change script when sum(fee coins) > Fee
+	TSeq      uint32
 }
 
-// BuildRefund lays out a refund; the fee coin's input is left to sign.
+// BuildRefund lays out a refund; the fee inputs are left to sign.
 func BuildRefund(p RefundPlan) (*Unsigned, error) {
-	u, err := Build([]Coin{p.Coin, p.FeeCoin}, []Out{
-		{p.Coin.Asset, p.Coin.Value, p.Home},
-		{p.FeeCoin.Asset, p.FeeCoin.Value, nil},
-	}, p.TSeq)
+	if len(p.Home) == 0 {
+		return nil, fmt.Errorf("refund home script is empty")
+	}
+	feeCoins := p.FeeCoins
+	if len(feeCoins) == 0 {
+		if p.FeeCoin.Txid == "" {
+			return nil, fmt.Errorf("refund requires at least one fee coin")
+		}
+		feeCoins = []Coin{p.FeeCoin}
+	}
+	seen := map[string]bool{outpointKey(p.Coin.Txid, p.Coin.Vout): true}
+	feeAsset := feeCoins[0].Asset
+	var haveF uint64
+	for _, c := range feeCoins {
+		if c.Asset != feeAsset {
+			return nil, fmt.Errorf("fee coin %s:%d has asset %s, want %s", c.Txid, c.Vout, Display(c.Asset), Display(feeAsset))
+		}
+		if c.Value == 0 {
+			return nil, fmt.Errorf("fee coin %s:%d has zero value", c.Txid, c.Vout)
+		}
+		k := outpointKey(c.Txid, c.Vout)
+		if seen[k] {
+			return nil, fmt.Errorf("duplicate input coin %s", k)
+		}
+		seen[k] = true
+		if c.Value > math.MaxUint64-haveF {
+			return nil, fmt.Errorf("fee coins value overflow")
+		}
+		haveF += c.Value
+	}
+	fee := haveF
+	if p.Fee > 0 {
+		if haveF < p.Fee {
+			return nil, fmt.Errorf("the fee coins hold %d, short of the fee %d", haveF, p.Fee)
+		}
+		fee = p.Fee
+	}
+	outs := []Out{{p.Coin.Asset, p.Coin.Value, p.Home}}
+	if ch := haveF - fee; ch > 0 {
+		if len(p.FeeChange) == 0 {
+			return nil, fmt.Errorf("fee change %d requires a change script", ch)
+		}
+		outs = append(outs, Out{feeAsset, ch, p.FeeChange})
+	}
+	outs = append(outs, Out{feeAsset, fee, nil})
+	coins := make([]Coin, 0, 1+len(feeCoins))
+	coins = append(coins, p.Coin)
+	coins = append(coins, feeCoins...)
+	u, err := Build(coins, outs, p.TSeq)
 	if err != nil {
 		return nil, err
 	}

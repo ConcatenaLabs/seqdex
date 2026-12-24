@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
@@ -283,7 +284,9 @@ func OfferedInputs(u *Unsigned, offered []Coin) []int {
 	return ins
 }
 
-func outpointKey(txid string, vout uint32) string { return txid + ":" + strconv.Itoa(int(vout)) }
+func outpointKey(txid string, vout uint32) string {
+	return strings.ToLower(txid) + ":" + strconv.Itoa(int(vout))
+}
 
 func explicitValue(v []byte) (uint64, bool) {
 	if len(v) != 9 || v[0] != 1 {

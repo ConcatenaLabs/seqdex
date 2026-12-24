@@ -305,8 +305,8 @@ func (r *RestrictedSwap) sellerSettle(res *RestrictedResult, btcKey *xchain.Key,
 				if s, _, _ := r.Party.WatchSecret(l); s != nil {
 					continue
 				}
-				r.logf("no claim by T_seq: the HTLC and the pot went home (%v)", txids)
-				return fmt.Errorf("no claim by T_seq; refunded %v", txids)
+				r.logf("no claim by T_seq: the HTLC and the pot went home (%v)", res.Refunds)
+				return fmt.Errorf("no claim by T_seq; refunded %v", res.Refunds)
 			}
 			r.logf("refund: %v; retrying", err)
 		}
