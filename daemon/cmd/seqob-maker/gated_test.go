@@ -361,3 +361,100 @@ func TestResumeGatedKeepsOwedWhenNoAcceptedFallbackCoins(t *testing.T) {
 		t.Fatal("reserve lock should remain intact when refund fails")
 	}
 }
+
+func TestResumeGatedRejectsZeroFeeRate(t *testing.T) {
+	assetHex := strings.Repeat("1a", 32)
+	oldFeeHex := strings.Repeat("2b", 32)
+	expiry := uint32(1_700_000_000)
+
+	pl, tree := makeTestPlaced(t, assetHex, oldFeeHex, expiry)
+	fake := &gatedFakeRPC{
+		medianTime: int64(expiry) + 600,
+		rates:      map[string]int64{oldFeeHex: 100_000_000},
+		chainUTXOs: map[string]map[string]interface{}{
+			fmt.Sprintf("%s:%d", pl.Txid, pl.Vout): {
+				"value":        json.Number("0.00000600"),
+				"asset":        assetHex,
+				"scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(tree.ScriptPubKey)},
+			},
+		},
+		locked: map[string]bool{
+			fmt.Sprintf("%s:%d", pl.Reserve.Txid, pl.Reserve.Vout): true,
+		},
+	}
+	chain, cleanup := fake.start(t)
+	defer cleanup()
+
+	dir := t.TempDir()
+	if err := writeGatedState(dir, &gatedState{Placed: pl, OfferID: "offer-zero-rate"}); err != nil {
+		t.Fatal(err)
+	}
+
+	party := &restricted.Party{Node: &restricted.Node{Chain: chain}}
+	owed := resumeGated(gatedMakerConfig{stateDir: dir, rfaPerVb: 0}, party)
+	if owed != 1 {
+		t.Fatalf("resumeGated with rfaPerVb=0 owed = %d, want 1", owed)
+	}
+	if fake.lockCalls != 0 || len(fake.broadcastTxs) != 0 {
+		t.Fatalf("expected no lock/broadcast activity with rfaPerVb=0, got locks=%d txs=%d", fake.lockCalls, len(fake.broadcastTxs))
+	}
+}
+
+func TestResumeGatedReportsStateWriteFailure(t *testing.T) {
+	assetHex := strings.Repeat("1a", 32)
+	oldFeeHex := strings.Repeat("2b", 32)
+	altFeeHex := strings.Repeat("3c", 32)
+	expiry := uint32(1_700_000_000)
+
+	pl, tree := makeTestPlaced(t, assetHex, oldFeeHex, expiry)
+	altTxid := strings.Repeat("cd", 32)
+	altSPK := hex.EncodeToString(append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x34}, 20)...))
+
+	fake := &gatedFakeRPC{
+		medianTime:       int64(expiry) + 600,
+		rates:            map[string]int64{altFeeHex: 100_000_000},
+		minRelayRfaPerVb: 2,
+		chainUTXOs: map[string]map[string]interface{}{
+			fmt.Sprintf("%s:%d", pl.Txid, pl.Vout): {
+				"value":        json.Number("0.00000600"),
+				"asset":        assetHex,
+				"scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(tree.ScriptPubKey)},
+			},
+		},
+		walletUTXOs: []map[string]interface{}{
+			{
+				"txid":          altTxid,
+				"vout":          uint32(0),
+				"asset":         altFeeHex,
+				"amount":        json.Number("0.00050000"),
+				"scriptPubKey":  altSPK,
+				"spendable":     true,
+				"confirmations": int64(4),
+				"safe":          true,
+			},
+		},
+		locked: map[string]bool{
+			fmt.Sprintf("%s:%d", pl.Reserve.Txid, pl.Reserve.Vout): true,
+		},
+	}
+	chain, cleanup := fake.start(t)
+	defer cleanup()
+
+	dir := t.TempDir()
+	if err := writeGatedState(dir, &gatedState{Placed: pl, OfferID: "offer-ro-dir"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o700) }()
+
+	party := &restricted.Party{Node: &restricted.Node{Chain: chain}}
+	owed := resumeGated(gatedMakerConfig{stateDir: dir, rfaPerVb: 2}, party)
+	if len(fake.broadcastTxs) != 1 {
+		t.Fatalf("broadcastTxs = %d, want 1", len(fake.broadcastTxs))
+	}
+	if owed != 1 {
+		t.Fatalf("expected owed = 1 when state write fails, got %d", owed)
+	}
+}

@@ -378,21 +378,24 @@ one; the relay grants makers no special standing. Its settlement modes:
   trade's respend pays in) are needed. Each lift's state (keys, secret, legs,
   the lock) is written to `-xstate-dir/restricted-<session>.json`.
 - `-mode gated`: a resting offer to sell a restricted (OpenAMP) asset while
-  the maker is away (offer member 30). It moves `-base-amount` of `-base` from
-  the maker's enclave into a gated order through the policy server, priced at
-  `-quote-amount` of `-quote-asset` for the whole, in fills of at least
-  `-min-lot` (default: the whole order), expiring after `-expiry` (between an
-  hour and 30 days). Needs `-xseq-rpc` and `-xseq-wallet` (a descriptor wallet:
-  fills pay a fresh v1 address of it), `-policy-server`, `-openamp-aid`,
-  `-openamp-key`, and `-pot-asset`, the asset that pays the placement's fee
-  and sets aside the refund's. It waits for the placement to confirm, posts
-  the signed offer, and exits; buyers fill it through the policy server. The
-  placement is written to `-xstate-dir/gated-<txid>.json`; with `-resume`, every
-  saved order past its expiry is sent home to the enclave, following it through
-  partial fills (paying the fee from the reserved coin when its asset is
-  accepted and covers `-rfa-per-vb`, or falling back to an accepted fee coin
-  from the wallet), and it exits non-zero while an order still waits for its
-  expiry.
+  the maker is away (offer member 30). Placement moves `-base-amount` of
+  `-base` from the maker's enclave into a gated order through the policy
+  server, priced at `-quote-amount` of `-quote-asset` for the whole, in fills
+  of at least `-min-lot` (default: the whole order), expiring after `-expiry`
+  (between 1h10m and 30d minus 10m). Placement needs `-xseq-rpc`,
+  `-xseq-wallet` (a descriptor wallet: fills pay a fresh v1 address of it),
+  `-policy-server`, `-openamp-aid`, `-openamp-key`, `-pot-asset` (the asset
+  that pays the placement's fee and sets aside the refund's), and `-rfa-per-vb`
+  (`> 0`). It waits for the placement to confirm, posts the signed offer, and
+  exits; buyers fill it through the policy server. The placement is written to
+  `-xstate-dir/gated-<txid>.json`. With `-resume`, only `-xseq-rpc`,
+  `-xseq-wallet`, `-xstate-dir`, and `-rfa-per-vb` (`> 0`) are needed: every
+  saved order whose expiry has passed the chain's median time is sent home to
+  the enclave, following partial fills at `2k+1`, paying the fee from the
+  reserved coin when it is unspent, signable, accepted, and covers
+  `-rfa-per-vb`, or falling back to explicit spendable wallet coins in any
+  accepted non-restricted fee asset. It exits non-zero while any order remains
+  outstanding.
 - `-mode cross`: BTC-for-asset on-chain HTLC swaps. Funds legs from node
   wallets directly: needs `-btc-rpc`/`-btc-wallet`/`-btc-chain`
   (default `testnet4`; also accepts `regtest`, `testnet3`, `testnet`,

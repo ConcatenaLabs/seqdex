@@ -132,6 +132,9 @@ func postOffer(relay string, o *seqobv1.Offer) error {
 }
 
 func runGatedMaker(cfg gatedMakerConfig) {
+	if cfg.rfaPerVb == 0 {
+		fatal("-rfa-per-vb must be > 0")
+	}
 	if cfg.resume {
 		if cfg.seqRPCURL == "" {
 			fatal("-mode gated -resume requires -xseq-rpc")
@@ -202,7 +205,7 @@ func runGatedMaker(cfg gatedMakerConfig) {
 }
 
 // resumeGated sends home every saved order whose expiry has passed, and
-// returns how many still wait for theirs.
+// returns how many orders remain outstanding (unexpired, failed, or unpersisted).
 func resumeGated(cfg gatedMakerConfig, party *restricted.Party) int {
 	paths, err := filepath.Glob(filepath.Join(cfg.stateDir, "gated-*.json"))
 	if err != nil {
@@ -232,11 +235,7 @@ func resumeGated(cfg gatedMakerConfig, party *restricted.Party) int {
 			Key:    party.Key,
 			Asset:  restricted.Display(st.Placed.Order.AssetA),
 		}
-		rfaPerVb := cfg.rfaPerVb
-		if rfaPerVb == 0 {
-			rfaPerVb = restricted.DefaultRefundRfaPerVb
-		}
-		txid, err := pp.RefundGatedAt(st.Placed, rfaPerVb)
+		txid, err := pp.RefundGatedAt(st.Placed, cfg.rfaPerVb)
 		switch {
 		case err != nil:
 			fmt.Printf("resume %s: still owed: %v\n", st.Placed.Txid, err)
@@ -247,9 +246,13 @@ func resumeGated(cfg gatedMakerConfig, party *restricted.Party) int {
 		default:
 			st.Refund, st.Ended = txid, "sent home after the expiry"
 		}
-		_ = writeGatedState(cfg.stateDir, &st)
+		if err := writeGatedState(cfg.stateDir, &st); err != nil {
+			fmt.Printf("resume %s: %s %s (state write failed: %v)\n", st.Placed.Txid, st.Ended, st.Refund, err)
+			owed++
+			continue
+		}
 		fmt.Printf("resume %s: %s %s\n", st.Placed.Txid, st.Ended, st.Refund)
 	}
-	fmt.Printf("resume: %d gated order(s) still wait for their expiry\n", owed)
+	fmt.Printf("resume: %d gated order(s) still outstanding\n", owed)
 	return owed
 }

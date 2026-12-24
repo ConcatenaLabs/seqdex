@@ -72,6 +72,9 @@ func (p *Party) GatedOrder(t GatedTerms, makerProg []byte, expiry uint32) (coven
 // order: output 0 the order, then the asset's change home to the enclave, the
 // reserve coin for the refund's fee, the fee asset's change, and the fee.
 func (p *Party) PlaceGated(t GatedTerms, rfaPerVb uint64) (*Placed, error) {
+	if rfaPerVb == 0 {
+		return nil, fmt.Errorf("fee rate must be positive")
+	}
 	now := p.Node.Now()
 	if e := int64(t.Expiry); e < now.Add(MinGatedAhead).Unix() || e > now.Add(MaxGatedAhead).Unix() {
 		return nil, fmt.Errorf("the expiry %d must be between %s and %s ahead", t.Expiry, MinGatedAhead, MaxGatedAhead)
@@ -224,19 +227,21 @@ func (p *Party) PlaceGated(t GatedTerms, rfaPerVb uint64) (*Placed, error) {
 const DefaultRefundRfaPerVb uint64 = 2
 
 // RefundGated sends what is left of a gated order home to the maker's enclave
-// once its expiry has passed, using DefaultRefundRfaPerVb. It returns "" when
-// the order is gone (filled whole, or already sent home).
+// once the chain's median time has passed its expiry, pricing fees at
+// DefaultRefundRfaPerVb. It returns "" when the order is gone (filled whole,
+// or already sent home).
 func (p *Party) RefundGated(pl *Placed) (string, error) {
 	return p.RefundGatedAt(pl, DefaultRefundRfaPerVb)
 }
 
 // RefundGatedAt sends what is left of a gated order home to the maker's
-// enclave once its expiry has passed: the order at input 0, its whole value at
-// output 0, paid from the reserved coin when that coin is unspent, its asset
-// is still accepted for fees by the node, and its value covers the fee at
-// rfaPerVb; otherwise it falls back to explicit wallet coins of any accepted
-// fee asset. It returns "" when the order is gone (filled whole, or already
-// sent home).
+// enclave once the chain's median time has strictly passed its expiry: the
+// order at input 0, its whole value at output 0, paid from the reserved coin
+// when that coin is unspent, signable by this wallet, its asset is accepted
+// for fees by the node, and its value covers the fee at rfaPerVb (> 0);
+// otherwise it falls back to explicit spendable wallet coins in any accepted
+// non-restricted fee asset. It returns "" when the order is gone (filled
+// whole, or already sent home).
 func (p *Party) RefundGatedAt(pl *Placed, rfaPerVb uint64) (string, error) {
 	if p == nil || p.Node == nil || p.Node.Chain == nil {
 		return "", fmt.Errorf("restricted party is incomplete")
@@ -244,15 +249,23 @@ func (p *Party) RefundGatedAt(pl *Placed, rfaPerVb uint64) (string, error) {
 	if pl == nil {
 		return "", fmt.Errorf("placed gated order is nil")
 	}
-	if now := p.Node.Now(); now.Unix() < int64(pl.Order.Expiry) {
-		return "", fmt.Errorf("the refund opens at the expiry %d (now %d)", pl.Order.Expiry, now.Unix())
+	if rfaPerVb == 0 {
+		return "", fmt.Errorf("fee rate must be positive")
+	}
+	mtp, err := p.Node.MedianTime()
+	if err != nil {
+		return "", err
+	}
+	if mtp <= int64(pl.Order.Expiry) {
+		return "", fmt.Errorf("the refund opens at the expiry %d (median time %d)", pl.Order.Expiry, mtp)
 	}
 	tree, err := pl.Order.Tree()
 	if err != nil {
 		return "", err
 	}
 	// A partial fill leaves the remainder at the same script at 2k+1 of the
-	// fill: follow the order's coin down the chain of fills.
+	// fill (where k is the order's input index): follow the order's coin down
+	// the chain of fills.
 	txid, vout := pl.Txid, pl.Vout
 	for i := 0; i < 1000; i++ {
 		c, err := p.Node.CoinAt(txid, vout)
@@ -286,14 +299,20 @@ func (p *Party) RefundGatedAt(pl *Placed, rfaPerVb uint64) (string, error) {
 			rtxid, _, err := p.refundLeg(*c, home, leaf, pl.Order.Expiry, reserve, nil, rates, excludeAssets, skipOutpoints, rfaPerVb)
 			return rtxid, err
 		}
-		spender, _, err := p.Node.SpendWitness(txid, vout)
+		spender, witness, err := p.Node.SpendWitness(txid, vout)
 		if err != nil {
 			return "", err
 		}
 		if spender == "" {
 			return "", fmt.Errorf("%s:%d is neither unspent nor spent on the chain", txid, vout)
 		}
-		next, ok, err := p.remainderOf(spender, tree.ScriptPubKey)
+		if !covenant.GatedFillPath(witness, pl.Order.PolicyX) {
+			if pl.Reserve.Txid != "" {
+				_ = p.Node.UnlockUnreserved([]Coin{pl.Reserve})
+			}
+			return "", nil
+		}
+		next, ok, err := p.remainderOf(spender, txid, vout, tree.ScriptPubKey, pl.Order.AssetA)
 		if err != nil {
 			return "", err
 		}
@@ -308,12 +327,18 @@ func (p *Party) RefundGatedAt(pl *Placed, rfaPerVb uint64) (string, error) {
 	return "", fmt.Errorf("the order's chain of fills is longer than followed")
 }
 
-// remainderOf finds the output of tx at the order's script: a partial fill's
-// remainder.
-func (p *Party) remainderOf(txid string, spk []byte) (uint32, bool, error) {
+// remainderOf finds the covenant-defined partial-fill remainder output at
+// 2k+1 (where k is the input index spending prevTxid:prevVout) matching both
+// the order's scriptPubKey and explicit asset.
+func (p *Party) remainderOf(txid, prevTxid string, prevVout uint32, spk []byte, assetA [32]byte) (uint32, bool, error) {
 	var raw struct {
+		Vin []struct {
+			Txid string `json:"txid"`
+			Vout uint32 `json:"vout"`
+		} `json:"vin"`
 		Vout []struct {
 			N            uint32 `json:"n"`
+			Asset        string `json:"asset"`
 			ScriptPubKey struct {
 				Hex string `json:"hex"`
 			} `json:"scriptPubKey"`
@@ -322,11 +347,27 @@ func (p *Party) remainderOf(txid string, spk []byte) (uint32, bool, error) {
 	if err := p.Node.rpc().Call(&raw, "getrawtransaction", txid, true); err != nil {
 		return 0, false, err
 	}
-	want := hex.EncodeToString(spk)
+	inIdx := -1
+	for k, in := range raw.Vin {
+		if in.Txid == prevTxid && in.Vout == prevVout {
+			inIdx = k
+			break
+		}
+	}
+	if inIdx < 0 {
+		return 0, false, fmt.Errorf("%s does not spend %s:%d", txid, prevTxid, prevVout)
+	}
+	remVout := uint32(2*inIdx + 1)
+	wantSPK := hex.EncodeToString(spk)
+	wantAsset := strings.ToLower(Display(assetA))
 	for _, o := range raw.Vout {
-		if o.ScriptPubKey.Hex == want {
+		if o.N != remVout {
+			continue
+		}
+		if o.ScriptPubKey.Hex == wantSPK && strings.EqualFold(o.Asset, wantAsset) {
 			return o.N, true, nil
 		}
+		return 0, false, nil
 	}
 	return 0, false, nil
 }

@@ -202,7 +202,7 @@ func main() {
 	spendFee := flag.Uint64("spend-fee", 1000, "cross: HTLC spend fee target in native sats (converted per-asset via the fee market)")
 	btcFeeRate := flag.Float64("btc-fee-rate", 0, "cross: the least sat/vB a BTC HTLC funding, claim or refund pays; it pays the live going rate, never under this (0: the chain's floor)")
 	xstateDir := flag.String("xstate-dir", "xmaker-sessions", "cross: directory for per-lift session state (keys/legs; the recovery material)")
-	resume := flag.Bool("resume", false, "instead of serving, finish every non-terminal session in -xstate-dir (post-restart on-chain claim/refund: cross, submarine, submarine-reverse, subasset, subasset-sell) and exit; pass -maker-priv for sub-asset BUY claims")
+	resume := flag.Bool("resume", false, "instead of serving, finish every non-terminal session in -xstate-dir (post-restart on-chain claim/refund: cross, submarine, submarine-reverse, subasset, subasset-sell, gated) and exit; pass -maker-priv for sub-asset BUY claims")
 	lnSocket := flag.String("ln-socket", "", "lightning/pureln: the maker's SeqLN-on-Bitcoin lightning-rpc unix socket (BTC leg; required for -mode lightning and -mode pureln)")
 	subAnchor := flag.Int64("sub-anchor-depth", 3, "lightning: Bitcoin-anchor depth the maker requires on the taker's asset funding before it pays the invoice (>=2; the submarine cross-leg safety gate)")
 	max0conf := flag.Uint64("max-0conf", 0, "lightning: 0-conf LP-fronting cap (asset atoms). Trades whose on-chain asset leg is <= this settle INSTANTLY (skip the anchor-bury wait); the maker/taker fronts the Bitcoin-reorg risk. Advertised in the offer's LightningTerms. 0 = disabled (always anchor-gate).")
@@ -217,7 +217,7 @@ func main() {
 	openampKey := flag.String("openamp-key", "", "restricted: the account's enclave key (32-byte hex); SEQOB_OPENAMP_KEY")
 	potAsset := flag.String("pot-asset", "", "restricted: the fee pot's asset (display hex), one the producers accept; it pays the pot and the Sequentia fees")
 	potAmount := flag.Uint64("pot-amount", 20000, "restricted: the fee pot's atoms (the buyer's claim fee)")
-	rfaPerVb := flag.Uint64("rfa-per-vb", 2, "restricted: the Sequentia fee rate in reference atoms per vbyte")
+	rfaPerVb := flag.Uint64("rfa-per-vb", 2, "restricted/gated: the Sequentia fee rate in reference atoms per vbyte (> 0)")
 	minLot := flag.Uint64("min-lot", 0, "gated: the least a fill takes, in base atoms (0 = the whole order)")
 	flag.Parse()
 	minBTCConfSet := false
@@ -250,6 +250,11 @@ func main() {
 	}
 
 	if strings.ToLower(*mode) == "gated" {
+		if *resume {
+			runGatedMaker(gatedMakerConfig{seqRPCURL: *xseqRPCURL, seqWallet: *xseqWallet,
+				stateDir: *xstateDir, rfaPerVb: *rfaPerVb, resume: true})
+			return
+		}
 		var ek *btcec.PrivateKey
 		if *openampKey != "" {
 			ek = hexKey(*openampKey)
@@ -258,7 +263,7 @@ func main() {
 			offerID: *offerID, seqRPCURL: *xseqRPCURL, seqWallet: *xseqWallet, stateDir: *xstateDir,
 			policyServer: strings.TrimRight(*policyServer, "/"), aid: *openampAID, enclaveKey: ek,
 			asset: *base, assetB: *quoteAsset, value: *baseAmt, want: *quoteAmt, minLot: *minLot, expiry: *expiry,
-			feeAsset: *potAsset, rfaPerVb: *rfaPerVb, resume: *resume})
+			feeAsset: *potAsset, rfaPerVb: *rfaPerVb, resume: false})
 		return
 	}
 	if strings.ToLower(*mode) == "restricted" {

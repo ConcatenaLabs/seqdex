@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"encoding/hex"
 	"strings"
+	"sync"
 	"testing"
-	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 
@@ -138,6 +138,14 @@ func newGatedRefundFixture(t *testing.T) *gatedRefundFixture {
 	}
 }
 
+func fillWitnessHex(tree *covenant.GatedTree) []string {
+	return []string{
+		hex.EncodeToString(bytes.Repeat([]byte{0x5a}, 64)),
+		hex.EncodeToString(tree.FillLeaf),
+		hex.EncodeToString(tree.FillControl),
+	}
+}
+
 func TestRefundGatedUsesReserveWhenFeeAssetAccepted(t *testing.T) {
 	fx := newGatedRefundFixture(t)
 	defer fx.cleanup()
@@ -208,14 +216,16 @@ func TestRefundGatedFallbackWhenFeeAssetDropped(t *testing.T) {
 	defer fx.cleanup()
 
 	// Original placement fee asset is dropped; only altAssetHex is accepted.
+	const altRate = uint64(50_000_000) // 0.5:1 -> 2 atoms per rfa
+	const inputVal = uint64(50_000)
 	fx.node.labels["alt"] = fx.altAssetHex
-	fx.node.rates["alt"] = 50_000_000 // 0.5:1 -> 2 atoms per rfa
+	fx.node.rates["alt"] = int64(altRate)
 	feeCoinTxid := strings.Repeat("c1", 32)
 	fx.node.addWalletUTXO(fakeUTXO{
 		Txid:          feeCoinTxid,
 		Vout:          0,
 		Asset:         fx.altAssetHex,
-		Value:         50_000,
+		Value:         inputVal,
 		ScriptPubKey:  hex.EncodeToString(p2wpkhSPK(0x31)),
 		Spendable:     true,
 		Confirmations: 3,
@@ -263,75 +273,224 @@ func TestRefundGatedFallbackWhenFeeAssetDropped(t *testing.T) {
 	if a0 != fx.assetHex || v0 != 600 || !bytes.Equal(tx.Outputs[0].Script, wantHome) {
 		t.Fatalf("output 0 = (%s, %d), want (%s, 600)", a0, v0, fx.assetHex)
 	}
-	// 350 base + 70 P2WPKH = 420 vB; at 2 rfa/vB and 0.5:1 rate => 1680 atoms fee.
-	const wantFee = uint64(1680)
-	a1, v1 := outputAssetAndValue(t, tx.Outputs[1])
-	if a1 != fx.altAssetHex || v1 != 50_000-wantFee || len(tx.Outputs[1].Script) == 0 {
-		t.Fatalf("change output = (%s, %d, len=%d), want (%s, %d, non-empty)", a1, v1, len(tx.Outputs[1].Script), fx.altAssetHex, 50_000-wantFee)
+	a1, chgVal := outputAssetAndValue(t, tx.Outputs[1])
+	a2, feeVal := outputAssetAndValue(t, tx.Outputs[2])
+	if a1 != fx.altAssetHex || len(tx.Outputs[1].Script) == 0 {
+		t.Fatalf("change output = (%s, %d, len=%d), want non-empty script in %s", a1, chgVal, len(tx.Outputs[1].Script), fx.altAssetHex)
 	}
-	a2, v2 := outputAssetAndValue(t, tx.Outputs[2])
-	if a2 != fx.altAssetHex || v2 != wantFee || len(tx.Outputs[2].Script) != 0 {
-		t.Fatalf("fee output = (%s, %d, len=%d), want (%s, %d, 0)", a2, v2, len(tx.Outputs[2].Script), fx.altAssetHex, wantFee)
+	if a2 != fx.altAssetHex || len(tx.Outputs[2].Script) != 0 {
+		t.Fatalf("fee output = (%s, %d, len=%d), want empty script in %s", a2, feeVal, len(tx.Outputs[2].Script), fx.altAssetHex)
+	}
+	if chgVal+feeVal != inputVal {
+		t.Fatalf("fee asset not conserved: change=%d + fee=%d != input=%d", chgVal, feeVal, inputVal)
+	}
+	minFee, err := feeAtomsForRate(altRate, uint64(tx.VirtualSize()), DefaultRefundRfaPerVb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if feeVal < minFee {
+		t.Fatalf("fee %d < minFee %d for signed vsize %d", feeVal, minFee, tx.VirtualSize())
+	}
+	dust, err := feeAtomsForRate(altRate, 30, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chgVal < dust {
+		t.Fatalf("change %d below dust floor %d", chgVal, dust)
 	}
 }
 
 func TestRefundGatedFallbackFollowsPartialFill(t *testing.T) {
-	fx := newGatedRefundFixture(t)
-	defer fx.cleanup()
+	t.Run("follows-2k+1-for-input-0", func(t *testing.T) {
+		fx := newGatedRefundFixture(t)
+		defer fx.cleanup()
 
-	// Spend original placement coin in a partial fill that leaves 400 atoms at fillTxid:1.
-	fillTxid := strings.Repeat("d1", 32)
-	delete(fx.node.chainUTXOs, outpointKey(fx.placed.Txid, fx.placed.Vout))
-	fx.node.mempool = []string{fillTxid}
-	fx.node.rawTxs[fillTxid] = map[string]interface{}{
-		"vin": []map[string]interface{}{
-			{"txid": fx.placed.Txid, "vout": fx.placed.Vout, "txinwitness": []string{}},
-		},
-		"vout": []map[string]interface{}{
-			{"n": 0, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(p2trSPK(0x99))}},
-			{"n": 1, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(fx.tree.ScriptPubKey)}},
-		},
-	}
-	fx.node.addChainUTXO(Coin{
-		Txid:   fillTxid,
-		Vout:   1,
-		Asset:  fx.placed.Order.AssetA,
-		Value:  400,
-		Script: fx.tree.ScriptPubKey,
+		// Spend original placement coin at input 0 in a partial fill leaving 400 at vout 1.
+		fillTxid := strings.Repeat("d1", 32)
+		delete(fx.node.chainUTXOs, outpointKey(fx.placed.Txid, fx.placed.Vout))
+		fx.node.mempool = []string{fillTxid}
+		fx.node.rawTxs[fillTxid] = map[string]interface{}{
+			"vin": []map[string]interface{}{
+				{"txid": fx.placed.Txid, "vout": fx.placed.Vout, "txinwitness": fillWitnessHex(fx.tree)},
+			},
+			"vout": []map[string]interface{}{
+				{"n": 0, "asset": fx.feeAssetHex, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(p2trSPK(0x99))}},
+				{"n": 1, "asset": fx.assetHex, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(fx.tree.ScriptPubKey)}},
+			},
+		}
+		fx.node.addChainUTXO(Coin{
+			Txid:   fillTxid,
+			Vout:   1,
+			Asset:  fx.placed.Order.AssetA,
+			Value:  400,
+			Script: fx.tree.ScriptPubKey,
+		})
+
+		// Drop placement fee asset; accept altAssetHex.
+		fx.node.rates[fx.altAssetHex] = 100_000_000
+		feeTxid := strings.Repeat("d2", 32)
+		fx.node.addWalletUTXO(fakeUTXO{
+			Txid:          feeTxid,
+			Vout:          0,
+			Asset:         fx.altAssetHex,
+			Value:         50_000,
+			ScriptPubKey:  hex.EncodeToString(p2wpkhSPK(0x32)),
+			Spendable:     true,
+			Confirmations: 4,
+		})
+
+		txid, err := fx.party.RefundGated(fx.placed)
+		if err != nil {
+			t.Fatalf("RefundGated after partial fill failed: %v", err)
+		}
+		if txid == "" || len(fx.node.broadcastTxs) != 1 {
+			t.Fatalf("expected 1 broadcast tx, got txid=%q broadcasts=%d", txid, len(fx.node.broadcastTxs))
+		}
+		tx := fx.node.broadcastTxs[0]
+		if op0 := InputOutpoint(tx.Inputs[0]); op0.Txid != fillTxid || op0.Vout != 1 {
+			t.Fatalf("input 0 = %+v, want remainder %s:1", op0, fillTxid)
+		}
+		wantHome := append([]byte{0x51, 0x20}, fx.placed.Order.MakerEnclave[:]...)
+		a0, v0 := outputAssetAndValue(t, tx.Outputs[0])
+		if a0 != fx.assetHex || v0 != 400 || !bytes.Equal(tx.Outputs[0].Script, wantHome) {
+			t.Fatalf("output 0 = (%s, %d), want (%s, 400)", a0, v0, fx.assetHex)
+		}
+		if fx.node.isLocked(fx.placed.Reserve.Txid, fx.placed.Reserve.Vout) {
+			t.Fatal("unused reserve coin should be unlocked after partial-fill fallback refund")
+		}
 	})
 
-	// Drop placement fee asset; accept altAssetHex.
-	fx.node.rates[fx.altAssetHex] = 100_000_000
-	feeTxid := strings.Repeat("d2", 32)
-	fx.node.addWalletUTXO(fakeUTXO{
-		Txid:          feeTxid,
-		Vout:          0,
-		Asset:         fx.altAssetHex,
-		Value:         50_000,
-		ScriptPubKey:  hex.EncodeToString(p2wpkhSPK(0x32)),
-		Spendable:     true,
-		Confirmations: 4,
+	t.Run("follows-2k+1-for-nonzero-input-ignoring-decoy-vout-1", func(t *testing.T) {
+		fx := newGatedRefundFixture(t)
+		defer fx.cleanup()
+
+		// Order is spent at input k=1; covenant remainder is at 2*1+1 = 3.
+		// Output 1 has a decoy matching script and asset (e.g. another order in the same tx).
+		fillTxid := strings.Repeat("d3", 32)
+		delete(fx.node.chainUTXOs, outpointKey(fx.placed.Txid, fx.placed.Vout))
+		fx.node.mempool = []string{fillTxid}
+		fx.node.rawTxs[fillTxid] = map[string]interface{}{
+			"vin": []map[string]interface{}{
+				{"txid": strings.Repeat("01", 32), "vout": 0, "txinwitness": []string{}},
+				{"txid": fx.placed.Txid, "vout": fx.placed.Vout, "txinwitness": fillWitnessHex(fx.tree)},
+			},
+			"vout": []map[string]interface{}{
+				{"n": 0, "asset": fx.feeAssetHex, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(p2trSPK(0x90))}},
+				{"n": 1, "asset": fx.assetHex, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(fx.tree.ScriptPubKey)}},
+				{"n": 2, "asset": fx.feeAssetHex, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(p2trSPK(0x91))}},
+				{"n": 3, "asset": fx.assetHex, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(fx.tree.ScriptPubKey)}},
+			},
+		}
+		fx.node.addChainUTXO(Coin{
+			Txid:   fillTxid,
+			Vout:   1,
+			Asset:  fx.placed.Order.AssetA,
+			Value:  999,
+			Script: fx.tree.ScriptPubKey,
+		})
+		fx.node.addChainUTXO(Coin{
+			Txid:   fillTxid,
+			Vout:   3,
+			Asset:  fx.placed.Order.AssetA,
+			Value:  350,
+			Script: fx.tree.ScriptPubKey,
+		})
+
+		fx.node.rates[fx.altAssetHex] = 100_000_000
+		fx.node.addWalletUTXO(fakeUTXO{
+			Txid:          strings.Repeat("d4", 32),
+			Vout:          0,
+			Asset:         fx.altAssetHex,
+			Value:         50_000,
+			ScriptPubKey:  hex.EncodeToString(p2wpkhSPK(0x34)),
+			Spendable:     true,
+			Confirmations: 4,
+		})
+
+		txid, err := fx.party.RefundGated(fx.placed)
+		if err != nil {
+			t.Fatalf("RefundGated for input k=1 failed: %v", err)
+		}
+		if txid == "" || len(fx.node.broadcastTxs) != 1 {
+			t.Fatalf("expected 1 broadcast tx, got txid=%q broadcasts=%d", txid, len(fx.node.broadcastTxs))
+		}
+		tx := fx.node.broadcastTxs[0]
+		if op0 := InputOutpoint(tx.Inputs[0]); op0.Txid != fillTxid || op0.Vout != 3 {
+			t.Fatalf("input 0 = %+v, want covenant remainder %s:3 (not decoy vout 1)", op0, fillTxid)
+		}
+		_, v0 := outputAssetAndValue(t, tx.Outputs[0])
+		if v0 != 350 {
+			t.Fatalf("output 0 value = %d, want 350", v0)
+		}
 	})
 
-	txid, err := fx.party.RefundGated(fx.placed)
-	if err != nil {
-		t.Fatalf("RefundGated after partial fill failed: %v", err)
-	}
-	if txid == "" || len(fx.node.broadcastTxs) != 1 {
-		t.Fatalf("expected 1 broadcast tx, got txid=%q broadcasts=%d", txid, len(fx.node.broadcastTxs))
-	}
-	tx := fx.node.broadcastTxs[0]
-	if op0 := InputOutpoint(tx.Inputs[0]); op0.Txid != fillTxid || op0.Vout != 1 {
-		t.Fatalf("input 0 = %+v, want remainder %s:1", op0, fillTxid)
-	}
-	wantHome := append([]byte{0x51, 0x20}, fx.placed.Order.MakerEnclave[:]...)
-	a0, v0 := outputAssetAndValue(t, tx.Outputs[0])
-	if a0 != fx.assetHex || v0 != 400 || !bytes.Equal(tx.Outputs[0].Script, wantHome) {
-		t.Fatalf("output 0 = (%s, %d), want (%s, 400)", a0, v0, fx.assetHex)
-	}
-	if fx.node.isLocked(fx.placed.Reserve.Txid, fx.placed.Reserve.Vout) {
-		t.Fatal("unused reserve coin should be unlocked after partial-fill fallback refund")
-	}
+	t.Run("non-fill-spend-with-decoy-output-stops", func(t *testing.T) {
+		fx := newGatedRefundFixture(t)
+		defer fx.cleanup()
+
+		// A refund/clawback witness (not GatedFillPath) must never follow a decoy output.
+		spendTxid := strings.Repeat("d5", 32)
+		delete(fx.node.chainUTXOs, outpointKey(fx.placed.Txid, fx.placed.Vout))
+		fx.node.mempool = []string{spendTxid}
+		fx.node.rawTxs[spendTxid] = map[string]interface{}{
+			"vin": []map[string]interface{}{
+				{
+					"txid": fx.placed.Txid,
+					"vout": fx.placed.Vout,
+					"txinwitness": []string{
+						hex.EncodeToString(fx.tree.RefundLeaf),
+						hex.EncodeToString(fx.tree.RefundControl),
+					},
+				},
+			},
+			"vout": []map[string]interface{}{
+				{"n": 0, "asset": fx.assetHex, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(p2trSPK(0x92))}},
+				{"n": 1, "asset": fx.assetHex, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(fx.tree.ScriptPubKey)}},
+			},
+		}
+		fx.node.addChainUTXO(Coin{
+			Txid:   spendTxid,
+			Vout:   1,
+			Asset:  fx.placed.Order.AssetA,
+			Value:  400,
+			Script: fx.tree.ScriptPubKey,
+		})
+
+		txid, err := fx.party.RefundGated(fx.placed)
+		if err != nil || txid != "" {
+			t.Fatalf("expected (\"\", nil) for non-fill spend, got (%q, %v)", txid, err)
+		}
+		if fx.node.isLocked(fx.placed.Reserve.Txid, fx.placed.Reserve.Vout) {
+			t.Fatal("reserve coin should be unlocked when order was spent on a non-fill path")
+		}
+	})
+
+	t.Run("full-fill-with-wrong-asset-at-2k+1-stops", func(t *testing.T) {
+		fx := newGatedRefundFixture(t)
+		defer fx.cleanup()
+
+		// Fill witness at input 0, but output 1 has the wrong asset -> full fill, no remainder.
+		fillTxid := strings.Repeat("d6", 32)
+		delete(fx.node.chainUTXOs, outpointKey(fx.placed.Txid, fx.placed.Vout))
+		fx.node.mempool = []string{fillTxid}
+		fx.node.rawTxs[fillTxid] = map[string]interface{}{
+			"vin": []map[string]interface{}{
+				{"txid": fx.placed.Txid, "vout": fx.placed.Vout, "txinwitness": fillWitnessHex(fx.tree)},
+			},
+			"vout": []map[string]interface{}{
+				{"n": 0, "asset": fx.feeAssetHex, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(p2trSPK(0x93))}},
+				{"n": 1, "asset": fx.altAssetHex, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(fx.tree.ScriptPubKey)}},
+			},
+		}
+
+		txid, err := fx.party.RefundGated(fx.placed)
+		if err != nil || txid != "" {
+			t.Fatalf("expected (\"\", nil) when vout 1 has wrong asset, got (%q, %v)", txid, err)
+		}
+		if fx.node.isLocked(fx.placed.Reserve.Txid, fx.placed.Reserve.Vout) {
+			t.Fatal("reserve coin should be unlocked after full fill")
+		}
+	})
 }
 
 func TestRefundGatedFallbackUnlocksCoinsOnFailure(t *testing.T) {
@@ -513,17 +672,47 @@ func TestRefundGatedErrorsWithoutLeakingLocks(t *testing.T) {
 		}
 	})
 
-	t.Run("before-expiry", func(t *testing.T) {
+	t.Run("before-expiry-mtp-below-while-wall-passed", func(t *testing.T) {
 		fx := newGatedRefundFixture(t)
 		defer fx.cleanup()
 
-		fx.placed.Order.Expiry = uint32(time.Now().Add(time.Hour).Unix())
+		// Even though wall-clock time is past expiry, MTP is still below expiry (BIP 113).
+		fx.node.medianTime = int64(fx.placed.Order.Expiry) - 10
 		_, err := fx.party.RefundGated(fx.placed)
 		if err == nil || !strings.Contains(err.Error(), "opens at the expiry") {
 			t.Fatalf("expected expiry error, got: %v", err)
 		}
 		if fx.node.rpcCalls["getfeeexchangerates"] != 0 || fx.node.lockCalls != 0 {
 			t.Fatalf("unexpected RPC/lock activity before expiry: rates=%d locks=%d", fx.node.rpcCalls["getfeeexchangerates"], fx.node.lockCalls)
+		}
+	})
+
+	t.Run("before-expiry-mtp-equals-expiry", func(t *testing.T) {
+		fx := newGatedRefundFixture(t)
+		defer fx.cleanup()
+
+		// BIP 113 finality requires MTP strictly greater than nLockTime.
+		fx.node.medianTime = int64(fx.placed.Order.Expiry)
+		_, err := fx.party.RefundGated(fx.placed)
+		if err == nil || !strings.Contains(err.Error(), "opens at the expiry") {
+			t.Fatalf("expected expiry error when MTP == Expiry, got: %v", err)
+		}
+		if fx.node.rpcCalls["getfeeexchangerates"] != 0 || fx.node.lockCalls != 0 {
+			t.Fatalf("unexpected RPC/lock activity at MTP == Expiry: rates=%d locks=%d", fx.node.rpcCalls["getfeeexchangerates"], fx.node.lockCalls)
+		}
+	})
+
+	t.Run("mtp-rpc-failure", func(t *testing.T) {
+		fx := newGatedRefundFixture(t)
+		defer fx.cleanup()
+
+		fx.node.medianTimeErr = "node warming up"
+		_, err := fx.party.RefundGated(fx.placed)
+		if err == nil || !strings.Contains(err.Error(), "node warming up") {
+			t.Fatalf("expected getblockchaininfo error propagation, got: %v", err)
+		}
+		if fx.node.rpcCalls["getfeeexchangerates"] != 0 || fx.node.lockCalls != 0 {
+			t.Fatalf("unexpected RPC/lock activity after MTP RPC failure: rates=%d locks=%d", fx.node.rpcCalls["getfeeexchangerates"], fx.node.lockCalls)
 		}
 	})
 
@@ -553,6 +742,20 @@ func TestRefundGatedErrorsWithoutLeakingLocks(t *testing.T) {
 		}
 	})
 
+	t.Run("zero-rfa-per-vb-rejected-even-when-reserve-accepted", func(t *testing.T) {
+		fx := newGatedRefundFixture(t)
+		defer fx.cleanup()
+
+		fx.node.rates[fx.feeAssetHex] = 100_000_000
+		_, err := fx.party.RefundGatedAt(fx.placed, 0)
+		if err == nil || !strings.Contains(err.Error(), "fee rate must be positive") {
+			t.Fatalf("expected positive fee rate error, got: %v", err)
+		}
+		if fx.node.rpcCalls["getblockchaininfo"] != 0 || fx.node.lockCalls != 0 {
+			t.Fatalf("expected immediate rejection for rfaPerVb=0; calls=%v", fx.node.rpcCalls)
+		}
+	})
+
 	t.Run("zero-rfa-per-vb-fallback-error", func(t *testing.T) {
 		fx := newGatedRefundFixture(t)
 		defer fx.cleanup()
@@ -579,14 +782,30 @@ func TestRefundGatedErrorsWithoutLeakingLocks(t *testing.T) {
 }
 
 func TestRefundGatedReserveEdgeCases(t *testing.T) {
+	t.Run("mtp-one-second-past-expiry-succeeds", func(t *testing.T) {
+		fx := newGatedRefundFixture(t)
+		defer fx.cleanup()
+
+		fx.node.medianTime = int64(fx.placed.Order.Expiry) + 1
+		fx.node.rates[fx.feeAssetHex] = 100_000_000
+		txid, err := fx.party.RefundGated(fx.placed)
+		if err != nil || txid == "" {
+			t.Fatalf("expected success at MTP == Expiry+1, got (%q, %v)", txid, err)
+		}
+	})
+
 	t.Run("undersized-reserve-topped-up-with-same-asset", func(t *testing.T) {
 		fx := newGatedRefundFixture(t)
 		defer fx.cleanup()
 
-		// Reserve (800 atoms) is accepted, but at rfaPerVb=10 (~2800 atoms needed)
-		// it cannot pay solo; topup (4150 atoms) is just shy of paying solo
-		// (420 vB * 10 = 4200), so SelectFeeCoins must combine topup + reserve
-		// (4950 >= 490 vB * 10 = 4900) without re-locking or unlocking reserve.
+		// At rfaPerVb=10 and 1:1 rate, even the ~294-vB actual solo tx needs ~2940 atoms.
+		// Neither reserve (2200) nor topup (2800) can cover even the actual signed tx alone,
+		// while together (5000 >= 490 vB * 10 = 4900) they cover the combined refund.
+		fx.placed.Reserve.Value = 2_200
+		resKey := outpointKey(fx.placed.Reserve.Txid, fx.placed.Reserve.Vout)
+		fx.node.chainUTXOs[resKey].Value = 2_200
+		fx.node.walletUTXOs[resKey].Value = 2_200
+
 		fx.node.rates[fx.feeAssetHex] = 100_000_000
 		fx.node.minRelayRfaPerVb = 10
 		topupTxid := strings.Repeat("a1", 32)
@@ -594,7 +813,7 @@ func TestRefundGatedReserveEdgeCases(t *testing.T) {
 			Txid:          topupTxid,
 			Vout:          0,
 			Asset:         fx.feeAssetHex,
-			Value:         4_150,
+			Value:         2_800,
 			ScriptPubKey:  hex.EncodeToString(p2wpkhSPK(0x41)),
 			Spendable:     true,
 			Confirmations: 4,
@@ -647,6 +866,54 @@ func TestRefundGatedReserveEdgeCases(t *testing.T) {
 		}
 		if fx.node.isLocked(fx.placed.Reserve.Txid, fx.placed.Reserve.Vout) {
 			t.Fatal("unused undersized reserve coin was not unlocked after switching to alt asset")
+		}
+	})
+
+	t.Run("unsignable-reserve-falls-back-to-wallet-coin", func(t *testing.T) {
+		fx := newGatedRefundFixture(t)
+		defer fx.cleanup()
+
+		// Reserve is unspent and its asset IS accepted, but this wallet cannot sign it
+		// (e.g. a third party running a keyless refund with the original Placed state).
+		fx.node.rates[fx.feeAssetHex] = 100_000_000
+		fx.node.rates[fx.altAssetHex] = 100_000_000
+		fx.node.unsignable = map[string]bool{
+			outpointKey(fx.placed.Reserve.Txid, fx.placed.Reserve.Vout): true,
+		}
+		altTxid := strings.Repeat("a7", 32)
+		fx.node.addWalletUTXO(fakeUTXO{
+			Txid:          altTxid,
+			Vout:          0,
+			Asset:         fx.altAssetHex,
+			Value:         20_000,
+			ScriptPubKey:  hex.EncodeToString(p2wpkhSPK(0x47)),
+			Spendable:     true,
+			Confirmations: 3,
+		})
+
+		txid, err := fx.party.RefundGated(fx.placed)
+		if err != nil {
+			t.Fatalf("RefundGated with unsignable reserve failed: %v", err)
+		}
+		if txid == "" || len(fx.node.broadcastTxs) != 1 {
+			t.Fatalf("expected 1 broadcast tx, got txid=%q broadcasts=%d", txid, len(fx.node.broadcastTxs))
+		}
+		if op1 := InputOutpoint(fx.node.broadcastTxs[0].Inputs[1]); op1.Txid != altTxid || op1.Vout != 0 {
+			t.Fatalf("input 1 = %+v, want fallback coin %s:0", op1, altTxid)
+		}
+	})
+
+	t.Run("unsignable-reserve-without-fallback-reports-both-errors", func(t *testing.T) {
+		fx := newGatedRefundFixture(t)
+		defer fx.cleanup()
+
+		fx.node.rates[fx.feeAssetHex] = 100_000_000
+		fx.node.unsignable = map[string]bool{
+			outpointKey(fx.placed.Reserve.Txid, fx.placed.Reserve.Vout): true,
+		}
+		_, err := fx.party.RefundGated(fx.placed)
+		if err == nil || !strings.Contains(err.Error(), "no explicit spendable coins") || !strings.Contains(err.Error(), "reserve signing failed") {
+			t.Fatalf("expected combined fallback + reserve-signing error, got: %v", err)
 		}
 	})
 
@@ -720,10 +987,10 @@ func TestRefundGatedReserveEdgeCases(t *testing.T) {
 		fx.node.mempool = []string{spendTxid}
 		fx.node.rawTxs[spendTxid] = map[string]interface{}{
 			"vin": []map[string]interface{}{
-				{"txid": fx.placed.Txid, "vout": fx.placed.Vout, "txinwitness": []string{}},
+				{"txid": fx.placed.Txid, "vout": fx.placed.Vout, "txinwitness": fillWitnessHex(fx.tree)},
 			},
 			"vout": []map[string]interface{}{
-				{"n": 0, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(p2trSPK(0x88))}},
+				{"n": 0, "asset": fx.feeAssetHex, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(p2trSPK(0x88))}},
 			},
 		}
 
@@ -749,10 +1016,10 @@ func TestRefundGatedReserveEdgeCases(t *testing.T) {
 		fx.node.mempool = []string{spendTxid}
 		fx.node.rawTxs[spendTxid] = map[string]interface{}{
 			"vin": []map[string]interface{}{
-				{"txid": fx.placed.Txid, "vout": fx.placed.Vout, "txinwitness": []string{}},
+				{"txid": fx.placed.Txid, "vout": fx.placed.Vout, "txinwitness": fillWitnessHex(fx.tree)},
 			},
 			"vout": []map[string]interface{}{
-				{"n": 0, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(p2trSPK(0x89))}},
+				{"n": 0, "asset": fx.feeAssetHex, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(p2trSPK(0x89))}},
 			},
 		}
 		fx.party.Node.reserve([]Coin{fx.placed.Reserve})
@@ -821,6 +1088,62 @@ func TestRefundGatedRespectsInMemoryReservations(t *testing.T) {
 	}
 	if !fx.node.isLocked(fx.placed.Reserve.Txid, fx.placed.Reserve.Vout) {
 		t.Fatal("RefundGated unlocked pl.Reserve while held by an active in-memory reservation")
+	}
+}
+
+func TestRefundGatedConcurrentReservationInterleaving(t *testing.T) {
+	fx := newGatedRefundFixture(t)
+	defer fx.cleanup()
+
+	fx.node.rates[fx.feeAssetHex] = 100_000_000
+	fx.node.rates[fx.altAssetHex] = 100_000_000
+	altTxid := strings.Repeat("b9", 32)
+	fx.node.addWalletUTXO(fakeUTXO{
+		Txid:          altTxid,
+		Vout:          0,
+		Asset:         fx.altAssetHex,
+		Value:         20_000,
+		ScriptPubKey:  hex.EncodeToString(p2wpkhSPK(0x69)),
+		Spendable:     true,
+		Confirmations: 6,
+	})
+
+	// While RefundGated is signing the solo-reserve tx, another goroutine
+	// reserves pl.Reserve under selectMu. RefundGated must detect the concurrent
+	// reservation before broadcast, fall back to altTxid, and leave pl.Reserve locked.
+	var once sync.Once
+	var wg sync.WaitGroup
+	fx.node.onSign = func() {
+		once.Do(func() {
+			done := make(chan struct{})
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				fx.party.Node.selectMu.Lock()
+				fx.party.Node.reserve([]Coin{fx.placed.Reserve})
+				fx.party.Node.selectMu.Unlock()
+				close(done)
+			}()
+			<-done
+		})
+	}
+	defer func() {
+		wg.Wait()
+		fx.party.Node.unreserve([]Coin{fx.placed.Reserve})
+	}()
+
+	txid, err := fx.party.RefundGated(fx.placed)
+	if err != nil {
+		t.Fatalf("RefundGated during concurrent reservation failed: %v", err)
+	}
+	if txid == "" || len(fx.node.broadcastTxs) != 1 {
+		t.Fatalf("expected 1 broadcast tx, got txid=%q broadcasts=%d", txid, len(fx.node.broadcastTxs))
+	}
+	if op1 := InputOutpoint(fx.node.broadcastTxs[0].Inputs[1]); op1.Txid != altTxid || op1.Vout != 0 {
+		t.Fatalf("input 1 = %+v, want fallback %s:0 after concurrent reserve race", op1, altTxid)
+	}
+	if !fx.node.isLocked(fx.placed.Reserve.Txid, fx.placed.Reserve.Vout) {
+		t.Fatal("RefundGated unlocked pl.Reserve while held by a concurrent reservation")
 	}
 }
 
