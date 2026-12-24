@@ -155,6 +155,9 @@ func (b *elementsBTCBackend) VerifyBTCLeg(
 		}
 		return nil, fmt.Errorf("%w: %v", ErrBTCLegInvalid, err)
 	}
+	if minConf < 0 {
+		return nil, fmt.Errorf("%w: minConf %d is negative", ErrBTCLegInvalid, minConf)
+	}
 	if confs < minConf {
 		return nil, fmt.Errorf("%w: btc-leg has %d confirmations, need %d", ErrBTCLegUnconfirmed, confs, minConf)
 	}

@@ -13,7 +13,10 @@ package client
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"math/big"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -32,6 +35,8 @@ type subasState struct {
 	btcTxid      string
 	btcAmount    uint64
 	btcConfs     int
+	lockConfs    int  // initial confs set by LockBTCLeg (default MinBTCLegDepth when !lockConfsSet)
+	lockConfsSet bool // true when lockConfs is explicitly set (including 0)
 	btcClaimedBy []byte // P used to claim the BTC HTLC (maker)
 	btcRefunded  bool
 
@@ -151,7 +156,11 @@ func (o *fakeSubAsTakerOps) LockBTCLeg(claimPub, refundPub []byte, amountCoins s
 	defer o.st.mu.Unlock()
 	o.st.btcTxid = "btc-htlc-deadbeef"
 	o.st.btcAmount = coinsToAtoms(amountCoins)
-	o.st.btcConfs = 1 // instantly confirmed in the fake
+	if o.st.lockConfsSet {
+		o.st.btcConfs = o.st.lockConfs
+	} else {
+		o.st.btcConfs = MinBTCLegDepth // buried to the required depth in the fake
+	}
 	return &xchain.LegLock{
 		Script:   []byte{0x51}, // fake redeem script
 		Funded:   &xchain.FundedHTLC{TxID: o.st.btcTxid, Vout: 0, Amount: o.st.btcAmount},
@@ -248,7 +257,7 @@ func TestSubAssetHandshake(t *testing.T) {
 			BtcAmount:     btcSats,
 			AssetAmount:   assetAtoms,
 			BtcLocktime:   tBtc,
-			MinBTCConf:    1,
+			MinBTCConf:    MinBTCLegDepth,
 			HoldTimeout:   3 * time.Second,
 			Timing:        XcTiming{TermsReqWait: 2 * time.Second, BtcFundWait: 3 * time.Second, SeqLockWait: 3 * time.Second, Poll: 5 * time.Millisecond},
 		}, net.toMaker, net.makerSend)
@@ -259,7 +268,7 @@ func TestSubAssetHandshake(t *testing.T) {
 		Crypter:     tc,
 		BtcAmount:   btcSats,
 		AssetAmount: assetAtoms,
-		MinBTCConf:  1,
+		MinBTCConf:  MinBTCLegDepth,
 		Timing:      XcTiming{TermsWait: 2 * time.Second, BtcConfWait: 3 * time.Second, SeqLockWait: 3 * time.Second, Poll: 5 * time.Millisecond},
 	}, net.takerSend, net.takerRecv)
 	wg.Wait()
@@ -326,7 +335,7 @@ func TestSubAssetPartialFill(t *testing.T) {
 			BtcAmount:     offerBtc, // the maker advertises the WHOLE offer
 			AssetAmount:   offerAsset,
 			BtcLocktime:   tBtc,
-			MinBTCConf:    1,
+			MinBTCConf:    MinBTCLegDepth,
 			HoldTimeout:   3 * time.Second,
 			Timing:        XcTiming{TermsReqWait: 2 * time.Second, BtcFundWait: 3 * time.Second, SeqLockWait: 3 * time.Second, Poll: 5 * time.Millisecond},
 		}, net.toMaker, net.makerSend)
@@ -337,7 +346,7 @@ func TestSubAssetPartialFill(t *testing.T) {
 		Crypter:     tc,
 		BtcAmount:   takeBtc, // the taker locks the PROPORTIONAL BTC for its slice
 		AssetAmount: takeAsset,
-		MinBTCConf:  1,
+		MinBTCConf:  MinBTCLegDepth,
 		Timing:      XcTiming{TermsWait: 2 * time.Second, BtcConfWait: 3 * time.Second, SeqLockWait: 3 * time.Second, Poll: 5 * time.Millisecond},
 	}, net.takerSend, net.takerRecv)
 	wg.Wait()
@@ -383,7 +392,7 @@ func TestSubAssetPartialRejectsWrongBtc(t *testing.T) {
 		_, makerErr = RunMakerSubAsset(MakerSubAssetParams{
 			NewMakerOps:   func(hashH []byte) SubAssetMakerOps { return &fakeSubAsMakerOps{st: st} },
 			AssetLNNodeID: "02fakenode", Crypter: mc,
-			BtcAmount: offerBtc, AssetAmount: offerAsset, BtcLocktime: tBtc, MinBTCConf: 1,
+			BtcAmount: offerBtc, AssetAmount: offerAsset, BtcLocktime: tBtc, MinBTCConf: MinBTCLegDepth,
 			HoldTimeout: 3 * time.Second,
 			Timing:      XcTiming{TermsReqWait: 2 * time.Second, BtcFundWait: 3 * time.Second, SeqLockWait: 3 * time.Second, Poll: 5 * time.Millisecond},
 		}, net.toMaker, net.makerSend)
@@ -395,7 +404,7 @@ func TestSubAssetPartialRejectsWrongBtc(t *testing.T) {
 	_, takerErr := RunTakerSubAsset(TakerSubAssetParams{
 		Ops: &fakeSubAsTakerOps{st: st}, Crypter: tc,
 		BtcAmount:   uint64(50_000), // WRONG: proportional would be 100_000
-		AssetAmount: takeAsset, MinBTCConf: 1,
+		AssetAmount: takeAsset, MinBTCConf: MinBTCLegDepth,
 		Timing: XcTiming{TermsWait: 2 * time.Second, BtcConfWait: 3 * time.Second, SeqLockWait: 3 * time.Second, Poll: 5 * time.Millisecond},
 	}, net.takerSend, net.takerRecv)
 	wg.Wait()
@@ -460,6 +469,7 @@ func TestSubAssetTakerRejectsBadAmount(t *testing.T) {
 			BtcAmount:     btcSats + 5000, // != taker's expectation
 			AssetAmount:   assetAtoms,
 			BtcLocktime:   200,
+			MinBTCConf:    MinBTCLegDepth,
 			Timing:        XcTiming{TermsReqWait: 2 * time.Second, BtcFundWait: 2 * time.Second},
 		}, net.toMaker, net.makerSend)
 	}()
@@ -536,4 +546,310 @@ func TestSubAssetTakerRefundsWhenMakerNeverPays(t *testing.T) {
 func mustPub(t *testing.T) []byte {
 	t.Helper()
 	return mustKey(t).PubKey()
+}
+
+func TestValidateSubAssetMinBTCConf(t *testing.T) {
+	cases := []struct {
+		name      string
+		min       int
+		want      int
+		wantFloor bool
+		wantErr   string
+	}{
+		{name: "negative", min: -1, wantErr: "negative"},
+		{name: "zero rejected", min: 0, wantFloor: true},
+		{name: "one rejected", min: 1, wantFloor: true},
+		{name: "two accepted", min: 2, want: 2},
+		{name: "deeper accepted", min: 6, want: 6},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ValidateSubAssetMinBTCConf(tc.min)
+			if tc.wantFloor || tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("ValidateSubAssetMinBTCConf(%d) = %d, nil; want error", tc.min, got)
+				}
+				if tc.wantFloor && !errors.Is(err, ErrSubAssetMinBTCConf) {
+					t.Fatalf("err = %v, want ErrSubAssetMinBTCConf", err)
+				}
+				if tc.wantErr != "" {
+					if !strings.Contains(err.Error(), tc.wantErr) {
+						t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
+					}
+					if errors.Is(err, ErrSubAssetMinBTCConf) {
+						t.Fatalf("negative depth must not wrap ErrSubAssetMinBTCConf: %v", err)
+					}
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("ValidateSubAssetMinBTCConf(%d) = %d, %v; want %d", tc.min, got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestSubAssetMakerRejectsInsufficientMinBTCConf(t *testing.T) {
+	st := &subasState{btcTip: 100}
+	_, mc := testCrypters(t)
+
+	for _, tc := range []struct {
+		name      string
+		minConf   int
+		wantFloor bool
+		wantSub   string
+	}{
+		{name: "negative", minConf: -1, wantSub: "negative"},
+		{name: "zero", minConf: 0, wantFloor: true},
+		{name: "one", minConf: 1, wantFloor: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := RunMakerSubAsset(MakerSubAssetParams{
+				NewMakerOps:   func(hashH []byte) SubAssetMakerOps { return &fakeSubAsMakerOps{st: st} },
+				AssetLNNodeID: "02fakenode",
+				Crypter:       mc,
+				BtcAmount:     200_000,
+				AssetAmount:   100_000,
+				BtcLocktime:   200,
+				MinBTCConf:    tc.minConf,
+			}, nil, nil)
+			if err == nil {
+				t.Fatalf("RunMakerSubAsset accepted MinBTCConf=%d", tc.minConf)
+			}
+			if tc.wantFloor && !errors.Is(err, ErrSubAssetMinBTCConf) {
+				t.Fatalf("MinBTCConf=%d err = %v, want ErrSubAssetMinBTCConf", tc.minConf, err)
+			}
+			if tc.wantSub != "" && !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("MinBTCConf=%d err = %v, want substring %q", tc.minConf, err, tc.wantSub)
+			}
+		})
+	}
+}
+
+// TestSubAssetMakerRefusesInsufficientlyConfirmedBTCLeg verifies that the maker
+// never pays the irreversible asset Lightning invoice while the taker's BTC leg
+// sits at 0 confirmations (mempool replacement risk) or 1 confirmation
+// (single-block reorg risk).
+func TestSubAssetMakerRefusesInsufficientlyConfirmedBTCLeg(t *testing.T) {
+	for _, confs := range []int{0, 1} {
+		t.Run(fmt.Sprintf("confs=%d", confs), func(t *testing.T) {
+			st := &subasState{btcTip: 100, lockConfs: confs, lockConfsSet: true}
+			tc, mc := testCrypters(t)
+			net := newFakeXcNet()
+
+			const assetAtoms = uint64(100_000)
+			const btcSats = uint64(200_000)
+			const tBtc = uint32(200)
+
+			var makerRes *MakerSubAssetResult
+			var makerErr error
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				makerRes, makerErr = RunMakerSubAsset(MakerSubAssetParams{
+					NewMakerOps:   func(hashH []byte) SubAssetMakerOps { return &fakeSubAsMakerOps{st: st} },
+					AssetLNNodeID: "02fakenode",
+					Crypter:       mc,
+					BtcAmount:     btcSats,
+					AssetAmount:   assetAtoms,
+					BtcLocktime:   tBtc,
+					MinBTCConf:    MinBTCLegDepth,
+					HoldTimeout:   500 * time.Millisecond,
+					Timing:        XcTiming{TermsReqWait: 2 * time.Second, BtcFundWait: 2 * time.Second, SeqLockWait: 80 * time.Millisecond, Poll: 5 * time.Millisecond},
+				}, net.toMaker, net.makerSend)
+			}()
+
+			// Taker announces immediately at 0-conf, mirroring the LSP/wallet announce path.
+			_, takerErr := RunTakerSubAsset(TakerSubAssetParams{
+				Ops:         &fakeSubAsTakerOps{st: st},
+				Crypter:     tc,
+				BtcAmount:   btcSats,
+				AssetAmount: assetAtoms,
+				MinBTCConf:  0,
+				Timing:      XcTiming{TermsWait: 2 * time.Second, BtcConfWait: 2 * time.Second, SeqLockWait: 500 * time.Millisecond, Poll: 5 * time.Millisecond},
+			}, net.takerSend, net.takerRecv)
+			wg.Wait()
+
+			if makerErr == nil {
+				t.Fatalf("maker settled against %d-conf BTC leg", confs)
+			}
+			if !errors.Is(makerErr, xchain.ErrBTCLegUnconfirmed) {
+				t.Fatalf("maker err = %v, want ErrBTCLegUnconfirmed", makerErr)
+			}
+			if takerErr == nil {
+				t.Fatalf("taker succeeded despite maker refusing %d-conf BTC leg", confs)
+			}
+			if makerRes != nil && makerRes.Settled {
+				t.Fatalf("maker reported settled against %d-conf leg", confs)
+			}
+			st.mu.Lock()
+			paid := st.makerPaid
+			claimed := st.btcClaimedBy
+			st.mu.Unlock()
+			if paid {
+				t.Fatalf("maker paid asset over LN against %d-conf BTC leg", confs)
+			}
+			if len(claimed) != 0 {
+				t.Fatalf("maker claimed BTC despite refusing %d-conf leg", confs)
+			}
+		})
+	}
+}
+
+// TestSubAssetMakerWaitsUntilTwoConfsThenSettles verifies the taker may announce
+// at 0-conf while the maker holds off paying over LN until the BTC leg reaches
+// 2 confirmations, then settles cleanly.
+func TestSubAssetMakerWaitsUntilTwoConfsThenSettles(t *testing.T) {
+	st := &subasState{btcTip: 100, lockConfs: 0, lockConfsSet: true}
+	tc, mc := testCrypters(t)
+	net := newFakeXcNet()
+
+	const assetAtoms = uint64(100_000)
+	const btcSats = uint64(200_000)
+	const tBtc = uint32(200)
+
+	var makerRes *MakerSubAssetResult
+	var makerErr error
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		makerRes, makerErr = RunMakerSubAsset(MakerSubAssetParams{
+			NewMakerOps:   func(hashH []byte) SubAssetMakerOps { return &fakeSubAsMakerOps{st: st} },
+			AssetLNNodeID: "02fakenode",
+			Crypter:       mc,
+			BtcAmount:     btcSats,
+			AssetAmount:   assetAtoms,
+			BtcLocktime:   tBtc,
+			MinBTCConf:    MinBTCLegDepth,
+			HoldTimeout:   3 * time.Second,
+			Timing:        XcTiming{TermsReqWait: 2 * time.Second, BtcFundWait: 2 * time.Second, SeqLockWait: 2 * time.Second, Poll: 5 * time.Millisecond},
+		}, net.toMaker, net.makerSend)
+	}()
+
+	// Mine the BTC leg from 0 -> 1 -> 2 confs after it is broadcast, asserting
+	// the maker has NOT paid over LN at 0 or 1 confirmations.
+	mineErrCh := make(chan error, 1)
+	go func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			st.mu.Lock()
+			funded := st.btcTxid != ""
+			st.mu.Unlock()
+			if funded {
+				break
+			}
+			time.Sleep(3 * time.Millisecond)
+		}
+		time.Sleep(30 * time.Millisecond)
+		st.mu.Lock()
+		if st.makerPaid {
+			st.mu.Unlock()
+			mineErrCh <- errors.New("maker paid at 0 confs")
+			return
+		}
+		st.btcConfs = 1
+		st.mu.Unlock()
+
+		time.Sleep(30 * time.Millisecond)
+		st.mu.Lock()
+		if st.makerPaid {
+			st.mu.Unlock()
+			mineErrCh <- errors.New("maker paid at 1 conf")
+			return
+		}
+		st.btcConfs = 2
+		st.mu.Unlock()
+		mineErrCh <- nil
+	}()
+
+	takerRes, takerErr := RunTakerSubAsset(TakerSubAssetParams{
+		Ops:         &fakeSubAsTakerOps{st: st},
+		Crypter:     tc,
+		BtcAmount:   btcSats,
+		AssetAmount: assetAtoms,
+		MinBTCConf:  0,
+		Timing:      XcTiming{TermsWait: 2 * time.Second, BtcConfWait: 2 * time.Second, SeqLockWait: 2 * time.Second, Poll: 5 * time.Millisecond},
+	}, net.takerSend, net.takerRecv)
+	wg.Wait()
+
+	if merr := <-mineErrCh; merr != nil {
+		t.Fatal(merr)
+	}
+	if takerErr != nil {
+		t.Fatalf("taker: %v", takerErr)
+	}
+	if makerErr != nil {
+		t.Fatalf("maker: %v", makerErr)
+	}
+	if !makerRes.Settled || !takerRes.Received {
+		t.Fatalf("swap did not settle once BTC leg reached 2 confs: maker=%+v taker=%+v", makerRes, takerRes)
+	}
+}
+
+// shallowVerifyMakerOps wraps fakeSubAsMakerOps and erroneously returns nil
+// error from VerifyBTCLeg with Confirmations < minConf, exercising the driver's
+// defense-in-depth check on verified.Confirmations.
+type shallowVerifyMakerOps struct {
+	*fakeSubAsMakerOps
+}
+
+func (o *shallowVerifyMakerOps) VerifyBTCLeg(hashH, makerClaimPub, takerRefundPub, providedScript []byte, btcLocktime uint32,
+	txid string, vout uint32, amount uint64, minConf int) (*xchain.VerifiedBTCLeg, error) {
+	o.st.mu.Lock()
+	defer o.st.mu.Unlock()
+	return &xchain.VerifiedBTCLeg{
+		Leg:           &xchain.LegLock{Script: providedScript, Funded: &xchain.FundedHTLC{TxID: txid, Vout: vout, Amount: amount}, Locktime: btcLocktime},
+		Height:        o.st.btcTip,
+		Confirmations: o.st.btcConfs, // 1 < minConf (2), returned without error
+	}, nil
+}
+
+func TestSubAssetMakerDefenseInDepthRejectsShallowVerifiedLeg(t *testing.T) {
+	st := &subasState{btcTip: 100, lockConfs: 1, lockConfsSet: true}
+	tc, mc := testCrypters(t)
+	net := newFakeXcNet()
+
+	const assetAtoms = uint64(100_000)
+	const btcSats = uint64(200_000)
+	const tBtc = uint32(200)
+
+	var makerErr error
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, makerErr = RunMakerSubAsset(MakerSubAssetParams{
+			NewMakerOps:   func(hashH []byte) SubAssetMakerOps { return &shallowVerifyMakerOps{&fakeSubAsMakerOps{st: st}} },
+			AssetLNNodeID: "02fakenode",
+			Crypter:       mc,
+			BtcAmount:     btcSats,
+			AssetAmount:   assetAtoms,
+			BtcLocktime:   tBtc,
+			MinBTCConf:    MinBTCLegDepth,
+			HoldTimeout:   500 * time.Millisecond,
+			Timing:        XcTiming{TermsReqWait: 2 * time.Second, BtcFundWait: 2 * time.Second, SeqLockWait: 80 * time.Millisecond, Poll: 5 * time.Millisecond},
+		}, net.toMaker, net.makerSend)
+	}()
+
+	_, _ = RunTakerSubAsset(TakerSubAssetParams{
+		Ops:         &fakeSubAsTakerOps{st: st},
+		Crypter:     tc,
+		BtcAmount:   btcSats,
+		AssetAmount: assetAtoms,
+		MinBTCConf:  0,
+		Timing:      XcTiming{TermsWait: 2 * time.Second, BtcConfWait: 2 * time.Second, SeqLockWait: 500 * time.Millisecond, Poll: 5 * time.Millisecond},
+	}, net.takerSend, net.takerRecv)
+	wg.Wait()
+
+	if !errors.Is(makerErr, xchain.ErrBTCLegUnconfirmed) {
+		t.Fatalf("maker err = %v, want ErrBTCLegUnconfirmed", makerErr)
+	}
+	st.mu.Lock()
+	paid := st.makerPaid
+	st.mu.Unlock()
+	if paid {
+		t.Fatal("maker paid over LN when VerifyBTCLeg returned Confirmations < MinBTCConf")
+	}
 }

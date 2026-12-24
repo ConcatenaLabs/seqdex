@@ -100,10 +100,37 @@ func buildSubAssetOffer(cfg subAssetMakerConfig, assetLnNodeID string) *seqobv1.
 	return o
 }
 
+// resolveSubAssetMinBTCConf determines the confirmation depth for -mode subasset.
+// Omitting -min-btc-conf defaults to client.MinBTCLegDepth (2); explicit values
+// below 2 and -allow-zero-conf are rejected fail-closed.
+func resolveSubAssetMinBTCConf(flagVal int, flagSet, allowZeroConf bool) (int, error) {
+	if allowZeroConf {
+		return 0, fmt.Errorf("-mode subasset does not support -allow-zero-conf (requires at least %d confirmations)", client.MinBTCLegDepth)
+	}
+	if !flagSet {
+		return client.MinBTCLegDepth, nil
+	}
+	minConf, err := client.ValidateSubAssetMinBTCConf(flagVal)
+	if err != nil {
+		return 0, fmt.Errorf("-mode subasset: %w", err)
+	}
+	return minConf, nil
+}
+
+func validateSubAssetMakerConfig(cfg subAssetMakerConfig) error {
+	if _, err := client.ValidateSubAssetMinBTCConf(cfg.minBTCConf); err != nil {
+		return fmt.Errorf("-mode subasset: %w", err)
+	}
+	return nil
+}
+
 // runSubAssetMaker posts a sub-asset offer and serves swaps. It needs no Ocean
 // wallet and no Sequentia node: the asset leg is the maker's SeqLN-on-Sequentia
 // node, and the BTC it receives lands on-chain in the maker's bitcoind wallet.
 func runSubAssetMaker(cfg subAssetMakerConfig) {
+	if err := validateSubAssetMakerConfig(cfg); err != nil {
+		fatal("%v", err)
+	}
 	if cfg.assetLnSock == "" {
 		fatal("-mode subasset requires -asset-ln-socket (the maker's SeqLN-on-Sequentia lightning-rpc)")
 	}
