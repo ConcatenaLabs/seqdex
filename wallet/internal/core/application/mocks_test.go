@@ -7,10 +7,10 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/stretchr/testify/mock"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/application"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
 	"github.com/aejkcs50/seqdex/wallet/pkg/seqnet"
+	"github.com/stretchr/testify/mock"
 )
 
 // ports.BlockchainScanner
@@ -18,12 +18,20 @@ type mockBcScanner struct {
 	mock.Mock
 	chTxs   chan *domain.Transaction
 	chUtxos chan []*domain.Utxo
+
+	mu      sync.Mutex
+	stopped bool
+	done    chan struct{}
+	closed  chan struct{}
+	sendWG  sync.WaitGroup
 }
 
 func newMockedBcScanner() *mockBcScanner {
 	return &mockBcScanner{
 		chTxs:   make(chan *domain.Transaction),
 		chUtxos: make(chan []*domain.Utxo),
+		done:    make(chan struct{}),
+		closed:  make(chan struct{}),
 	}
 }
 
@@ -33,39 +41,75 @@ func (m *mockBcScanner) WatchForAccount(
 	accountName string, staringBlock uint32, addrInfo []domain.AddressInfo,
 ) {
 	addresses := application.AddressesInfo(addrInfo).Addresses()
-	if len(addresses) > 0 {
-		utxos := randomUtxos(accountNamespace, addresses)
-		m.chUtxos <- utxos
+	if len(addresses) == 0 {
+		return
+	}
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return
+	}
+	m.sendWG.Add(1)
+	m.mu.Unlock()
+	defer m.sendWG.Done()
 
-		for _, u := range utxos {
-			tx := randomTx(accountName, u.TxID)
-			m.chTxs <- tx
+	utxos := randomUtxos(accountNamespace, addresses)
+	select {
+	case m.chUtxos <- utxos:
+	case <-m.done:
+		return
+	}
+
+	for _, u := range utxos {
+		tx := randomTx(u.TxID, accountName)
+		select {
+		case m.chTxs <- tx:
+		case <-m.done:
+			return
 		}
 	}
 }
 func (m *mockBcScanner) WatchForUtxos(
 	accountName string, utxos []domain.UtxoInfo,
 ) {
-	if len(utxos) > 0 {
-		list := make([]*domain.Utxo, 0, len(utxos))
-		for _, u := range utxos {
-			list = append(list, &domain.Utxo{
-				UtxoKey:         u.Key(),
-				Value:           u.Value,
-				Asset:           u.Asset,
-				Script:          u.Script,
-				AssetBlinder:    u.AssetBlinder,
-				ValueBlinder:    u.ValueBlinder,
-				SpentStatus:     u.SpentStatus,
-				ConfirmedStatus: u.ConfirmedStatus,
-				AccountName:     u.AccountName,
-			})
-		}
-		m.chUtxos <- list
+	if len(utxos) == 0 {
+		return
+	}
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return
+	}
+	m.sendWG.Add(1)
+	m.mu.Unlock()
+	defer m.sendWG.Done()
 
-		for _, u := range utxos {
-			tx := randomTx(accountName, u.TxID)
-			m.chTxs <- tx
+	list := make([]*domain.Utxo, 0, len(utxos))
+	for _, u := range utxos {
+		list = append(list, &domain.Utxo{
+			UtxoKey:         u.Key(),
+			Value:           u.Value,
+			Asset:           u.Asset,
+			Script:          u.Script,
+			AssetBlinder:    u.AssetBlinder,
+			ValueBlinder:    u.ValueBlinder,
+			SpentStatus:     u.SpentStatus,
+			ConfirmedStatus: u.ConfirmedStatus,
+			AccountName:     u.AccountName,
+		})
+	}
+	select {
+	case m.chUtxos <- list:
+	case <-m.done:
+		return
+	}
+
+	for _, u := range utxos {
+		tx := randomTx(u.TxID, accountName)
+		select {
+		case m.chTxs <- tx:
+		case <-m.done:
+			return
 		}
 	}
 }
@@ -90,8 +134,20 @@ func (m *mockBcScanner) RestoreAccount(
 }
 
 func (m *mockBcScanner) StopWatchForAccount(accountName string) {
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		<-m.closed
+		return
+	}
+	m.stopped = true
+	close(m.done)
+	m.mu.Unlock()
+
+	m.sendWG.Wait()
 	close(m.chTxs)
 	close(m.chUtxos)
+	close(m.closed)
 }
 
 func (m *mockBcScanner) GetUtxoChannel(accountName string) chan []*domain.Utxo {
