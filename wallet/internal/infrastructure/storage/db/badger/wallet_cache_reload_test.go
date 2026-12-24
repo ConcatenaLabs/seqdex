@@ -2,8 +2,7 @@ package dbbadger_test
 
 import (
 	"context"
-	"os"
-	"path/filepath"
+	"errors"
 	"sync/atomic"
 	"testing"
 
@@ -14,8 +13,8 @@ import (
 )
 
 // storeWithWallet is a store on disk holding a wallet with account "a", opened again so that
-// nothing of the wallet is kept in memory yet: the first read reads the file.
-func storeWithWallet(t *testing.T) (ports.RepoManager, domain.WalletRepository, string) {
+// nothing of the wallet is kept in memory yet: the first read loads from the store.
+func storeWithWallet(t *testing.T) (ports.RepoManager, domain.WalletRepository) {
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -30,10 +29,10 @@ func storeWithWallet(t *testing.T) (ports.RepoManager, domain.WalletRepository, 
 	rm, err = dbbadger.NewRepoManager(dir, nil)
 	require.NoError(t, err)
 	t.Cleanup(rm.Close)
-	return rm, rm.WalletRepository(), filepath.Join(dir, "wallet.state")
+	return rm, rm.WalletRepository()
 }
 
-// holdFirstRead holds the first read of the wallet's file between reading it and keeping what
+// holdFirstRead holds the first cold read of the wallet between loading it and keeping what
 // it read. It returns a channel closed once that read is held, and the function that lets it go.
 func holdFirstRead(repo domain.WalletRepository) (held chan struct{}, letGo func()) {
 	held, release := make(chan struct{}), make(chan struct{})
@@ -47,12 +46,12 @@ func holdFirstRead(repo domain.WalletRepository) (held chan struct{}, letGo func
 	return held, func() { close(release) }
 }
 
-// A read of the file that began before a write, and ends after a later write failed and
+// A read in flight that began before a write, and ends after a later write failed and
 // dropped what was kept, does not put back the wallet it read: the next read sees the write.
-// Kept, the old wallet would also be what the next write starts from and writes over the file.
+// Kept, the old wallet would also be what the next write starts from and writes over the store.
 func TestAReadInFlightDoesNotPutBackAnOlderWalletAfterAFailedWrite(t *testing.T) {
 	ctx := context.Background()
-	_, repo, state := storeWithWallet(t)
+	_, repo := storeWithWallet(t)
 	held, letGo := holdFirstRead(repo)
 
 	done := make(chan error, 1)
@@ -64,13 +63,13 @@ func TestAReadInFlightDoesNotPutBackAnOlderWalletAfterAFailedWrite(t *testing.T)
 
 	_, err := repo.CreateAccount(ctx, "b", 1, false) // written, and kept
 	require.NoError(t, err)
-	// the next write fails before it replaces the file: where it writes is a directory
-	require.NoError(t, os.Mkdir(state+".tmp", 0o700))
+	// the next write fails before it commits
+	dbbadger.SetWalletWriteHook(repo, func() error { return errors.New("injected write error") })
 	err = repo.UpdateWallet(ctx, func(w *domain.Wallet) (*domain.Wallet, error) {
 		return w, w.SetLabelForAccount("b", "never written")
 	})
 	require.Error(t, err)
-	require.NoError(t, os.Remove(state+".tmp"))
+	dbbadger.SetWalletWriteHook(repo, nil)
 
 	letGo()
 	require.NoError(t, <-done)
@@ -82,7 +81,7 @@ func TestAReadInFlightDoesNotPutBackAnOlderWalletAfterAFailedWrite(t *testing.T)
 	_, err = w.GetAccount("never written")
 	require.ErrorIs(t, err, domain.ErrAccountNotFound)
 
-	// and a write after it starts from the file's wallet: both accounts are still there
+	// and a write after it starts from the stored wallet: both accounts are still there
 	_, err = repo.DeriveNextExternalAddressesForAccount(ctx, "a", 1)
 	require.NoError(t, err)
 	w, err = repo.GetWallet(ctx)
@@ -91,11 +90,11 @@ func TestAReadInFlightDoesNotPutBackAnOlderWalletAfterAFailedWrite(t *testing.T)
 	require.NoError(t, err, "a write started from the older wallet and wrote it over account b")
 }
 
-// A read of the file in flight across a reset does not put the wallet back: after the reset
+// A read in flight across a reset does not put the wallet back: after the reset
 // there is none, and a new one can be made.
 func TestAReadInFlightDoesNotPutBackTheWalletAfterAReset(t *testing.T) {
 	ctx := context.Background()
-	rm, repo, _ := storeWithWallet(t)
+	rm, repo := storeWithWallet(t)
 	held, letGo := holdFirstRead(repo)
 
 	done := make(chan error, 1)

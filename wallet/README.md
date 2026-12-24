@@ -67,16 +67,15 @@ Elements code, untouched. What changed:
   asset; swap-side any-asset fees live in the daemon module's `CompleteSwap`.
 - Robustness fixes: non-200 / JSON-RPC-error node responses return errors
   instead of panicking; `importaddress` with `rescan=false` in `GetUtxos`.
-- **The wallet's state in a file of its own**: the wallet (every account and
-  every address it derived) is one value of a few megabytes. In badger every
-  version of it stayed in the value log until a memtable flush, which pointers
-  to it almost never trigger, so a store grew without bound. On disk it is kept
-  in `<datadir>/<network>/db/wallet.state`, written beside itself and renamed
-  over the old one; a store that holds it only in badger is read from there
-  until its first change moves it. A change that changes nothing stored (an
-  unlock, a lock) is not written at all. Every five minutes the daemon also
-  collects the badger value logs, file after file while each has half its bytes
-  discarded.
+- **Per-key wallet state**: the wallet is stored in `<datadir>/<network>/db/wallet`
+  under separate keys for wallet metadata, each account's metadata and derivation
+  indices, and each derived address script. Deriving an address writes only its
+  address key and its account's updated index in a synced transaction rather than
+  rewriting the whole wallet. A change that modifies no stored fields (an unlock,
+  a lock) writes nothing. A store holding a legacy `<datadir>/<network>/db/wallet.state`
+  file or single-key wallet record migrates once at open and archives the file as
+  `wallet.state.migrated`. Every five minutes the daemon also collects the badger
+  value logs, file after file while each has half its bytes discarded.
 - **An account's reads cost its own coins**: the badger store keeps an index of
   each account's unspent coins, written in the same transaction as every coin,
   so a balance, spendable-coin or locked-coin read walks that account's
@@ -90,10 +89,10 @@ Elements code, untouched. What changed:
   build once with `OCEAN_REBUILD_ACCOUNT_INDEX=true`. These reads leave out
   each coin's range and surjection proofs, which only a spend needs (it reads
   its coins by key), and a balance is summed as the coins are read.
-- **Memory bounded whatever the store holds**: the wallet is decoded from its
-  file once and kept; each request works on a copy that costs the number of
-  accounts, not the number of addresses, and every write of the file replaces
-  what is kept. At most `OCEAN_REQUESTS_PARALLEL` requests that read a whole
+- **Memory bounded whatever the store holds**: the wallet is loaded from its
+  store once and kept; each request works on a copy that costs the number of
+  accounts, not the number of addresses, and every committed write updates what
+  is kept. At most `OCEAN_REQUESTS_PARALLEL` requests that read a whole
   account (a balance, a list of coins or addresses, a coin selection, a spend)
   run at once; one over the bound waits while its caller is there, at most
   `OCEAN_REQUEST_WAIT_SECONDS`, and is then refused with `RESOURCE_EXHAUSTED`,
