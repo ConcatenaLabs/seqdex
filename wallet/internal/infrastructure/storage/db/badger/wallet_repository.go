@@ -31,7 +31,9 @@ type walletRepository struct {
 	// One write of the wallet at a time: each write reads the stored wallet, mutates
 	// it, and commits its per-key diff to Badger. A write waits its turn only while
 	// its caller is there, and at most writeWait.
-	writeLock chan struct{}
+	writeLock      chan struct{}
+	writeRefused   atomic.Uint64
+	writeAbandoned atomic.Uint64
 
 	// One-time migration guard for callers that construct walletRepository directly
 	// without going through NewRepoManager.
@@ -415,18 +417,42 @@ func (r *walletRepository) insertWallet(
 	return nil
 }
 
-// writeWait is the longest a write of the wallet waits for the one before it.
-var writeWait = 30 * time.Second
+// writeWaitNanos is the longest a write of the wallet waits for the one before it.
+var writeWaitNanos atomic.Int64
+
+func init() {
+	writeWaitNanos.Store(int64(30 * time.Second))
+}
 
 // SetWalletWriteWait sets the longest a write of the wallet waits for the one before it.
 func SetWalletWriteWait(d time.Duration) {
 	if d > 0 {
-		writeWait = d
+		writeWaitNanos.Store(int64(d))
 	}
 }
 
 // ErrWalletBusy is what a write gets when the writes before it took longer than writeWait.
 var ErrWalletBusy = errors.New("the wallet is busy with other writes: try again")
+
+func (r *walletRepository) recordWriteAbandoned(waited time.Duration, cause error) {
+	n := r.writeAbandoned.Add(1)
+	if n&(n-1) == 0 { // the 1st, 2nd, 4th, 8th...
+		log.Warningf(
+			"wallet repository: write abandoned after waiting %s for write lock (%v; abandoned=%d)",
+			waited.Round(time.Millisecond), cause, n,
+		)
+	}
+}
+
+func (r *walletRepository) recordWriteRefused(waited time.Duration) {
+	n := r.writeRefused.Add(1)
+	if n&(n-1) == 0 { // the 1st, 2nd, 4th, 8th...
+		log.Warningf(
+			"wallet repository: write refused after waiting %s for write lock (refused=%d)",
+			waited.Round(time.Millisecond), n,
+		)
+	}
+}
 
 // takeWriteLock waits for the wallet's write lock while the caller is there, at most
 // writeWait. A derivation asked for by a client that has gone derives nothing.
@@ -434,14 +460,36 @@ func (r *walletRepository) takeWriteLock(ctx context.Context) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	t := time.NewTimer(writeWait)
+	select {
+	case r.writeLock <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-r.writeLock
+			return nil, err
+		}
+		return func() { <-r.writeLock }, nil
+	default:
+	}
+	wait := time.Duration(writeWaitNanos.Load())
+	waitStart := time.Now()
+	t := time.NewTimer(wait)
 	defer t.Stop()
 	select {
 	case r.writeLock <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-r.writeLock
+			r.recordWriteAbandoned(time.Since(waitStart), err)
+			return nil, err
+		}
 		return func() { <-r.writeLock }, nil
 	case <-ctx.Done():
+		r.recordWriteAbandoned(time.Since(waitStart), ctx.Err())
 		return nil, ctx.Err()
 	case <-t.C:
+		if err := ctx.Err(); err != nil {
+			r.recordWriteAbandoned(time.Since(waitStart), err)
+			return nil, err
+		}
+		r.recordWriteRefused(time.Since(waitStart))
 		return nil, ErrWalletBusy
 	}
 }

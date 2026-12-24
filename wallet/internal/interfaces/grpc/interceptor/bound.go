@@ -3,8 +3,10 @@ package grpc_interceptor
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"time"
 
+	log "github.com/sirupsen/logrus"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -25,15 +27,39 @@ var heavyMethods = map[string]bool{
 	"/ocean.v1.TransactionService/Burn":        true,
 }
 
+type heavyBoundConfig struct {
+	limit int
+	wait  time.Duration
+	slots chan struct{}
+}
+
+// HeavyRequestStatsSnapshot is an approximate concurrent snapshot of the
+// heavy-request bound counters (each field is read via an independent atomic load).
+type HeavyRequestStatsSnapshot struct {
+	Limit     int
+	Running   int64
+	Waiting   int64
+	Refused   uint64
+	Abandoned uint64
+}
+
 var (
-	heavyParallel = 16
-	heavyWait     = 30 * time.Second
-	heavySlots    = make(chan struct{}, heavyParallel)
+	heavyBound     atomic.Pointer[heavyBoundConfig]
+	heavyRunning   atomic.Int64
+	heavyWaiting   atomic.Int64
+	heavyRefused   atomic.Uint64
+	heavyAbandoned atomic.Uint64
 )
 
+func init() {
+	SetHeavyRequestBound(16, 30*time.Second)
+}
+
 // SetHeavyRequestBound sets how many of the heavy requests run at once (n, at least 1) and how
-// long one waits for its turn (wait) before it is refused with codes.ResourceExhausted, which a
-// client retries. Called before the server starts.
+// long one waits for its turn (wait) before it is refused with codes.ResourceExhausted.
+// Idempotent read RPCs are retried with bounded backoff by ocean-wallet clients; non-idempotent
+// mutating and coin-locking RPCs (SelectUtxos, Transfer, Mint, Burn) are left to callers.
+// Called before the server starts.
 func SetHeavyRequestBound(n int, wait time.Duration) {
 	if n < 1 {
 		n = 1
@@ -41,8 +67,50 @@ func SetHeavyRequestBound(n int, wait time.Duration) {
 	if wait <= 0 {
 		wait = time.Second
 	}
-	heavyParallel, heavyWait = n, wait
-	heavySlots = make(chan struct{}, n)
+	heavyBound.Store(&heavyBoundConfig{
+		limit: n,
+		wait:  wait,
+		slots: make(chan struct{}, n),
+	})
+	heavyRefused.Store(0)
+	heavyAbandoned.Store(0)
+}
+
+// HeavyRequestStats returns an approximate concurrent snapshot of the current
+// heavy-request concurrency and refusal counts.
+func HeavyRequestStats() HeavyRequestStatsSnapshot {
+	cfg := heavyBound.Load()
+	return HeavyRequestStatsSnapshot{
+		Limit:     cfg.limit,
+		Running:   heavyRunning.Load(),
+		Waiting:   heavyWaiting.Load(),
+		Refused:   heavyRefused.Load(),
+		Abandoned: heavyAbandoned.Load(),
+	}
+}
+
+func isPowerOfTwo(n uint64) bool {
+	return n > 0 && n&(n-1) == 0
+}
+
+func recordHeavyRefused(method string, waited time.Duration, limit int, waiting int64) {
+	n := heavyRefused.Add(1)
+	if isPowerOfTwo(n) { // the 1st, 2nd, 4th, 8th...
+		log.Warningf(
+			"grpc: heavy request %s refused after waiting %s (running=%d/%d, waiting=%d, refused=%d)",
+			method, waited.Round(time.Millisecond), heavyRunning.Load(), limit, waiting, n,
+		)
+	}
+}
+
+func recordHeavyAbandoned(method string, waited time.Duration, limit int, waiting int64, cause error) {
+	n := heavyAbandoned.Add(1)
+	if isPowerOfTwo(n) { // the 1st, 2nd, 4th, 8th...
+		log.Warningf(
+			"grpc: heavy request %s abandoned after waiting %s (%v; running=%d/%d, waiting=%d, abandoned=%d)",
+			method, waited.Round(time.Millisecond), cause, heavyRunning.Load(), limit, waiting, n,
+		)
+	}
 }
 
 func callOrShutdownErr(ctx, shutdownCtx context.Context) error {
@@ -53,6 +121,67 @@ func callOrShutdownErr(ctx, shutdownCtx context.Context) error {
 		return shutdownCtx.Err()
 	}
 	return nil
+}
+
+func isShutdownErr(shutdownCtx context.Context) bool {
+	return shutdownCtx != nil && shutdownCtx.Err() != nil
+}
+
+func acquireHeavySlot(
+	ctx, shutdownCtx context.Context,
+	shutdownDone <-chan struct{},
+	cfg *heavyBoundConfig,
+	method string,
+) error {
+	select {
+	case cfg.slots <- struct{}{}:
+		if err := callOrShutdownErr(ctx, shutdownCtx); err != nil {
+			<-cfg.slots
+			return status.FromContextError(err).Err()
+		}
+		return nil
+	default:
+	}
+
+	waitStart := time.Now()
+	heavyWaiting.Add(1)
+	t := time.NewTimer(cfg.wait)
+	defer t.Stop()
+	select {
+	case cfg.slots <- struct{}{}:
+		waiting := heavyWaiting.Add(-1)
+		if err := callOrShutdownErr(ctx, shutdownCtx); err != nil {
+			<-cfg.slots
+			if !isShutdownErr(shutdownCtx) {
+				recordHeavyAbandoned(method, time.Since(waitStart), cfg.limit, waiting, ctx.Err())
+			}
+			return status.FromContextError(err).Err()
+		}
+		return nil
+	case <-shutdownDone:
+		heavyWaiting.Add(-1)
+		return status.FromContextError(shutdownCtx.Err()).Err()
+	case <-ctx.Done():
+		waiting := heavyWaiting.Add(-1)
+		if isShutdownErr(shutdownCtx) {
+			return status.FromContextError(shutdownCtx.Err()).Err()
+		}
+		recordHeavyAbandoned(method, time.Since(waitStart), cfg.limit, waiting, ctx.Err())
+		return status.FromContextError(ctx.Err()).Err()
+	case <-t.C:
+		waiting := heavyWaiting.Add(-1)
+		if isShutdownErr(shutdownCtx) {
+			return status.FromContextError(shutdownCtx.Err()).Err()
+		}
+		if err := ctx.Err(); err != nil {
+			recordHeavyAbandoned(method, time.Since(waitStart), cfg.limit, waiting, err)
+			return status.FromContextError(err).Err()
+		}
+		recordHeavyRefused(method, time.Since(waitStart), cfg.limit, waiting)
+		return status.Error(codes.ResourceExhausted, fmt.Sprintf(
+			"the wallet is busy: %d requests that read an account are running and this one waited %s; try again",
+			cfg.limit, cfg.wait))
+	}
 }
 
 // boundHeavy runs a heavy request once one of the slots is free. A request waits while its
@@ -77,30 +206,13 @@ func boundHeavyWithShutdown(shutdownCtx context.Context) grpc.UnaryServerInterce
 		if err := callOrShutdownErr(ctx, shutdownCtx); err != nil {
 			return nil, status.FromContextError(err).Err()
 		}
-		slots := heavySlots
-		select {
-		case slots <- struct{}{}:
-		default:
-			t := time.NewTimer(heavyWait)
-			select {
-			case slots <- struct{}{}:
-				t.Stop()
-			case <-ctx.Done():
-				t.Stop()
-				return nil, status.FromContextError(ctx.Err()).Err()
-			case <-shutdownDone:
-				t.Stop()
-				return nil, status.FromContextError(shutdownCtx.Err()).Err()
-			case <-t.C:
-				return nil, status.Error(codes.ResourceExhausted, fmt.Sprintf(
-					"the wallet is busy: %d requests that read an account are running and this one waited %s; try again",
-					cap(slots), heavyWait))
-			}
+		cfg := heavyBound.Load()
+		if err := acquireHeavySlot(ctx, shutdownCtx, shutdownDone, cfg, info.FullMethod); err != nil {
+			return nil, err
 		}
-		defer func() { <-slots }()
-		if err := callOrShutdownErr(ctx, shutdownCtx); err != nil {
-			return nil, status.FromContextError(err).Err()
-		}
+		defer func() { <-cfg.slots }()
+		heavyRunning.Add(1)
+		defer heavyRunning.Add(-1)
 		return handler(ctx, req)
 	}
 }

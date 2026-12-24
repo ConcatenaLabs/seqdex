@@ -98,9 +98,13 @@ Elements code, untouched. What changed:
   is kept. At most `OCEAN_REQUESTS_PARALLEL` requests that read a whole
   account (a balance, a list of coins or addresses, a coin selection, a spend)
   run at once; one over the bound waits while its caller is there, at most
-  `OCEAN_REQUEST_WAIT_SECONDS`, and is then refused with `RESOURCE_EXHAUSTED`,
-  for the client to retry. A write of the wallet (a derived address) waits the
-  same way for the one before it. Coin selection ("smallest subset") finds the
+  `OCEAN_REQUEST_WAIT_SECONDS`, and is then refused with `RESOURCE_EXHAUSTED`
+  (idempotent read RPCs are retried with bounded backoff by the daemon's
+  `ocean-wallet` client; mutating and coin-locking RPCs are left to callers).
+  Refusals and caller-abandoned waits are logged at warning level sparsely
+  (1st, 2nd, 4th, 8th, ...), and current counts appear in the periodic profiler
+  statistics line. A write of the wallet (a derived address) waits the same way
+  for the one before it. Coin selection ("smallest subset") finds the
   fewest coins covering the target in one pass over the account's coins
   sorted by value. Each badger database's caches are sized in
   `internal/infrastructure/storage/db/badger/repo_manager.go`.

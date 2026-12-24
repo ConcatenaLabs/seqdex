@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -71,11 +72,23 @@ var (
 func main() {
 	log.SetLevel(log.Level(logLevel))
 
+	dbbadger.SetStoreReadsParallel(storeReads)
+	dbbadger.SetWalletWriteWait(requestWait)
+	grpc_interceptor.SetHeavyRequestBound(requestsParallel, requestWait)
+	dbbadger.SetRebuildAccountIndex(rebuildIndex)
+
 	if profilerEnabled := !noProfiler; profilerEnabled {
 		profilerSvc, err := profiler.NewService(profiler.ServiceOpts{
 			Port:          profilerPort,
 			StatsInterval: statsInterval,
 			Datadir:       profilerDir,
+			ExtraStats: func() string {
+				st := grpc_interceptor.HeavyRequestStats()
+				return fmt.Sprintf(
+					"heavy requests running: %d/%d, waiting: %d, refused: %d, abandoned: %d",
+					st.Running, st.Limit, st.Waiting, st.Refused, st.Abandoned,
+				)
+			},
 		})
 		if err != nil {
 			log.WithError(err).Fatal("profiler: error while starting")
@@ -95,10 +108,6 @@ func main() {
 		ExtraIPs:     tlsExtraIPs,
 		ExtraDomains: tlsExtraDomains,
 	}
-	dbbadger.SetStoreReadsParallel(storeReads)
-	dbbadger.SetWalletWriteWait(requestWait)
-	grpc_interceptor.SetHeavyRequestBound(requestsParallel, requestWait)
-	dbbadger.SetRebuildAccountIndex(rebuildIndex)
 	repoManagerConfig := dbConfigFromType()
 	appCfg := &appconfig.AppConfig{
 		Version:                 version,
