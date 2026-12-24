@@ -3,7 +3,6 @@ package restricted
 import (
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -231,6 +230,59 @@ func TestNodeTxStatusFinality(t *testing.T) {
 		}
 		if !ts.Certified || !ts.Final(2) {
 			t.Fatalf("legacy descendant certificate should certify b1: %+v", ts)
+		}
+	})
+
+	t.Run("legacy descendant lookup RPC error is propagated", func(t *testing.T) {
+		_, err := run(t, mockRPC{
+			rawTx: map[string]interface{}{"blockhash": "b1", "confirmations": 2},
+			headers: map[string]map[string]interface{}{
+				"b1": {"confirmations": 2, "height": 100, "anchorheight": 500, "poscertified": false},
+			},
+			blockHashes:  map[int64]string{}, // height 101 missing -> getblockhash RPC error
+			anchorStatus: map[string]interface{}{"anchorheight": 502, "anchorstatus": "ok"},
+		})
+		if err == nil {
+			t.Fatal("expected error when descendant getblockhash fails, got nil")
+		}
+	})
+
+	t.Run("missing anchorheight on anchored node blocks finality", func(t *testing.T) {
+		ts, err := run(t, mockRPC{
+			rawTx: map[string]interface{}{"blockhash": "b1", "confirmations": 5},
+			headers: map[string]map[string]interface{}{
+				"b1": {"confirmations": 5, "height": 100, "poscertified": true},
+			},
+			anchorStatus: map[string]interface{}{"anchorheight": 505, "anchorstatus": "ok"},
+		})
+		if err != nil {
+			t.Fatalf("TxStatus error: %v", err)
+		}
+		if !ts.BlockAnchorMissing || ts.Final(2) {
+			t.Fatalf("missing block anchorheight must block finality: %+v", ts)
+		}
+	})
+
+	t.Run("pre-upgrade node without certification fields still requires anchor burial", func(t *testing.T) {
+		tsShallow, err := run(t, mockRPC{
+			rawTx: map[string]interface{}{"blockhash": "b1", "confirmations": 1},
+			headers: map[string]map[string]interface{}{
+				"b1": {"confirmations": 1, "height": 100, "anchorheight": 500},
+			},
+			anchorStatus: map[string]interface{}{"anchorheight": 501, "anchorstatus": "ok"},
+		})
+		if err != nil || tsShallow.CertPresent || tsShallow.Final(2) {
+			t.Fatalf("shallow pre-upgrade block must not be final: ts=%+v err=%v", tsShallow, err)
+		}
+		tsBuried, err := run(t, mockRPC{
+			rawTx: map[string]interface{}{"blockhash": "b1", "confirmations": 3},
+			headers: map[string]map[string]interface{}{
+				"b1": {"confirmations": 3, "height": 100, "anchorheight": 500},
+			},
+			anchorStatus: map[string]interface{}{"anchorheight": 502, "anchorstatus": "ok"},
+		})
+		if err != nil || tsBuried.CertPresent || !tsBuried.Final(2) {
+			t.Fatalf("buried pre-upgrade block should be final: ts=%+v err=%v", tsBuried, err)
 		}
 	})
 
@@ -538,6 +590,80 @@ func TestNodeRespendFeeFallbackAndLockCleanup(t *testing.T) {
 			t.Fatalf("unexpected self-funded outputs: home=%d fee=%d (coin=%d)", outVal, feeVal, payCoin.Value)
 		}
 	})
-}
 
-var _ = fmt.Sprintf
+	t.Run("small same-asset coin combines with wallet fee coin", func(t *testing.T) {
+		f := newFakeSeqNode(1_700_000_000)
+		f.rates[acceptedFeeHex] = 100_000_000
+		smallCoin := Coin{
+			Txid:   strings.Repeat("a2", 32),
+			Vout:   0,
+			Asset:  acceptedFee,
+			Value:  1000, // too small to cover 1200*2 fee alone
+			Script: p2wpkhSPK(0x15),
+		}
+		f.addChainUTXO(smallCoin)
+		f.addWalletUTXO(fakeUTXO{
+			Txid:          strings.Repeat("f4", 32),
+			Vout:          0,
+			Asset:         acceptedFeeHex,
+			Value:         5_000_000,
+			ScriptPubKey:  hex.EncodeToString(p2trSPK(0x25)),
+			Spendable:     true,
+			Confirmations: 6,
+		})
+		chain, stop := f.start(t)
+		defer stop()
+		node := &Node{Chain: chain}
+
+		rt, err := node.Respend(smallCoin, acceptedFeeHex, 2, 1200)
+		if err != nil || rt == "" {
+			t.Fatalf("combined same-asset respend failed: txid=%q err=%v", rt, err)
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.broadcastTxs) != 1 || len(f.broadcastTxs[0].Inputs) != 2 {
+			t.Fatalf("expected 2-input combined respend, got %d txs", len(f.broadcastTxs))
+		}
+	})
+
+	t.Run("operational SelectFeeCoins error is not swallowed on fallback", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				ID     interface{} `json:"id"`
+				Method string      `json:"method"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.Header().Set("Content-Type", "application/json")
+			switch req.Method {
+			case "getfeeexchangerates":
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"id":     req.ID,
+					"result": map[string]int64{acceptedFeeHex: 100_000_000, assetBHex: 100_000_000},
+				})
+			case "dumpassetlabels":
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{"id": req.ID, "result": map[string]string{}})
+			case "listunspent":
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"id":    req.ID,
+					"error": map[string]interface{}{"code": -28, "message": "wallet loading"},
+				})
+			default:
+				t.Errorf("unexpected rpc %s after operational listunspent failure", req.Method)
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"id":    req.ID,
+					"error": map[string]interface{}{"code": -1, "message": "unexpected"},
+				})
+			}
+		}))
+		defer srv.Close()
+		u, _ := url.Parse(srv.URL)
+		host, portStr, _ := net.SplitHostPort(u.Host)
+		port, _ := strconv.Atoi(portStr)
+		node := &Node{Chain: xchain.NewChain(xchain.NewRPC(host, port, "u", "p"), "")}
+
+		_, err := node.Respend(payCoin, acceptedFeeHex, 2, 1200)
+		if err == nil || !strings.Contains(err.Error(), "wallet loading") {
+			t.Fatalf("expected operational listunspent error to propagate, got %v", err)
+		}
+	})
+}

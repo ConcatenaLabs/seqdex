@@ -288,13 +288,14 @@ func RunMakerRestrictedDvP(d *RestrictedDvP, sell bool, recv []byte, in <-chan [
 		return "", err
 	}
 	txid := u.Txid()
+	var sellerExp int64
 	if sell {
-		exp := p.Node.Now().Add(d.Expiry).Unix()
-		sigs, es, err := p.SellerSigs(u, sellerIns, exp)
+		sellerExp = p.Node.Now().Add(d.Expiry).Unix()
+		sigs, es, err := p.SellerSigs(u, sellerIns, sellerExp)
 		if err != nil {
 			return "", err
 		}
-		if err := sendXc(&XcMsg{Type: XcDvpSigned, UserSigs: sigs, ExpiresAt: exp, ExpirySig: es}, d.Crypter, send); err != nil {
+		if err := sendXc(&XcMsg{Type: XcDvpSigned, UserSigs: sigs, ExpiresAt: sellerExp, ExpirySig: es}, d.Crypter, send); err != nil {
 			return "", err
 		}
 	} else {
@@ -308,7 +309,7 @@ func RunMakerRestrictedDvP(d *RestrictedDvP, sell bool, recv []byte, in <-chan [
 		}
 	}
 	d.logf("signed the trade %s; waiting for it to be mined", txid)
-	return d.awaitTrade(u, txid, sell, mine)
+	return d.awaitTrade(u, txid, sell, sellerExp, mine)
 }
 
 // awaitTrade waits for a signed trade to become final (its confirming block
@@ -319,7 +320,7 @@ func RunMakerRestrictedDvP(d *RestrictedDvP, sell bool, recv []byte, in <-chan [
 // of the trade or respend becomes final; any trade that may still be mined or
 // is confirmed but not yet final is reported pending (ErrDvPPending), never
 // done and never failed.
-func (d *RestrictedDvP) awaitTrade(u *restricted.Unsigned, txid string, sell bool, mine []restricted.Coin) (string, error) {
+func (d *RestrictedDvP) awaitTrade(u *restricted.Unsigned, txid string, sell bool, sellerExp int64, mine []restricted.Coin) (string, error) {
 	p := d.Party
 	sleepUntil := func(deadline time.Time) {
 		rem := time.Until(deadline)
@@ -333,8 +334,10 @@ func (d *RestrictedDvP) awaitTrade(u *restricted.Unsigned, txid string, sell boo
 	}
 
 	seen := false
-	seenInChain := false
-	initialDeadline := time.Now().Add(d.Wait)
+	confirmedBlock := ""
+	start := time.Now()
+	initialDeadline := start.Add(d.Wait)
+	maxDeadline := start.Add(d.Wait + 3*d.FinalityWait)
 	var finalityDeadline time.Time
 	var lastStatus restricted.TxStatus
 	var lastErr error
@@ -345,9 +348,12 @@ func (d *RestrictedDvP) awaitTrade(u *restricted.Unsigned, txid string, sell boo
 		if err == nil {
 			if ts.InChain {
 				seen = true
-				if !seenInChain {
-					seenInChain = true
+				if ts.BlockHash != confirmedBlock {
+					confirmedBlock = ts.BlockHash
 					finalityDeadline = time.Now().Add(d.FinalityWait)
+					if finalityDeadline.After(maxDeadline) {
+						finalityDeadline = maxDeadline
+					}
 					d.logf("trade %s confirmed in %s; waiting for certification and anchor depth %d", txid, ts.BlockHash, d.MinAnchorDepth)
 				}
 				if ts.Final(d.MinAnchorDepth) {
@@ -365,7 +371,7 @@ func (d *RestrictedDvP) awaitTrade(u *restricted.Unsigned, txid string, sell boo
 			}
 		}
 		deadline := initialDeadline
-		if seenInChain {
+		if confirmedBlock != "" {
 			deadline = finalityDeadline
 		}
 		if !time.Now().Before(deadline) {
@@ -410,39 +416,60 @@ func (d *RestrictedDvP) awaitTrade(u *restricted.Unsigned, txid string, sell boo
 		rt, rerr := p.Node.Respend(mine[0], d.FeeAsset, d.RfaPerVb, dvpFeeVBytes)
 		if rerr == nil {
 			d.logf("respent coin of trade %s home in %s; waiting for finality", txid, rt)
-			rtInitialDeadline := time.Now().Add(d.Wait)
+			rtStart := time.Now()
+			rtInitialDeadline := rtStart.Add(d.Wait)
+			rtMaxDeadline := rtStart.Add(d.Wait + 3*d.FinalityWait)
 			var rtFinalityDeadline time.Time
-			rtSeenInChain := false
+			txBlock, rtBlock := "", ""
+			var lastTxErr, lastRtErr error
+			extendFinality := func() {
+				next := time.Now().Add(d.FinalityWait)
+				if next.After(rtMaxDeadline) {
+					next = rtMaxDeadline
+				}
+				if next.After(rtFinalityDeadline) {
+					rtFinalityDeadline = next
+				}
+			}
 			for {
-				if tsTx, errTx := p.Node.TxStatus(txid); errTx == nil {
+				tsTx, errTx := p.Node.TxStatus(txid)
+				lastTxErr = errTx
+				if errTx == nil {
 					if tsTx.Final(d.MinAnchorDepth) {
 						return txid, nil
 					}
-					if tsTx.InChain && !rtSeenInChain {
-						rtSeenInChain = true
-						rtFinalityDeadline = time.Now().Add(d.FinalityWait)
+					if tsTx.InChain && tsTx.BlockHash != txBlock {
+						txBlock = tsTx.BlockHash
+						extendFinality()
 					}
 				}
-				if tsRt, errRt := p.Node.TxStatus(rt); errRt == nil {
+				tsRt, errRt := p.Node.TxStatus(rt)
+				lastRtErr = errRt
+				if errRt == nil {
 					if tsRt.Final(d.MinAnchorDepth) {
-						if tsTx, errTx := p.Node.TxStatus(txid); errTx == nil && !tsTx.InChain && !tsTx.InMempool {
-							_ = p.Node.AbandonTransaction(txid)
+						if errTx == nil && !tsTx.InChain && !tsTx.InMempool {
+							if aerr := p.Node.AbandonTransaction(txid); aerr != nil {
+								d.logf("abandoning trade %s after respend %s finalized failed: %v", txid, rt, aerr)
+							}
 						}
 						return "", fmt.Errorf("the trade %s was not mined; its coin was respent home in %s, so it never can be", txid, rt)
 					}
-					if tsRt.InChain && !rtSeenInChain {
-						rtSeenInChain = true
-						rtFinalityDeadline = time.Now().Add(d.FinalityWait)
+					if tsRt.InChain && tsRt.BlockHash != rtBlock {
+						rtBlock = tsRt.BlockHash
+						extendFinality()
 					}
 				}
 				end := rtInitialDeadline
-				if rtSeenInChain {
+				if txBlock != "" || rtBlock != "" {
 					end = rtFinalityDeadline
 				}
 				if !time.Now().Before(end) {
 					break
 				}
 				sleepUntil(end)
+			}
+			if lastTxErr != nil || lastRtErr != nil {
+				return "", fmt.Errorf("%w: could not confirm finality of trade %s (err=%v) or respend %s (err=%v)", ErrDvPPending, txid, lastTxErr, rt, lastRtErr)
 			}
 			return "", fmt.Errorf("%w: the trade %s is not final, nor yet the respend %s of its coin; either may be", ErrDvPPending, txid, rt)
 		}
@@ -468,6 +495,9 @@ func (d *RestrictedDvP) awaitTrade(u *restricted.Unsigned, txid string, sell boo
 	if sell {
 		if seen {
 			return "", fmt.Errorf("the trade %s was not mined; an input was spent elsewhere", txid)
+		}
+		if sellerExp > 0 && p.Node.Now().Unix() < sellerExp {
+			return "", fmt.Errorf("%w: the trade %s was not mined yet; its signatures do not expire until %d", ErrDvPPending, txid, sellerExp)
 		}
 		// The server refuses the trade from the expiry on, and it never
 		// broadcast it.

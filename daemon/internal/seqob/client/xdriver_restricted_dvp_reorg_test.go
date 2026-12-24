@@ -80,6 +80,7 @@ type dvpMockEnv struct {
 	nextAddr     int
 
 	// Hooks and fault injection.
+	signedReady      chan struct{}     // if non-nil, getrawtransaction waits for this before invoking onGetRawTx
 	onGetRawTx       func(txid string) // called under mu on every getrawtransaction
 	rawTxErr         string
 	broadcastErr     string
@@ -193,6 +194,23 @@ func newDvPMockEnv(t *testing.T) (*dvpMockEnv, *restricted.Party) {
 		defer e.mu.Unlock()
 
 		switch req.Method {
+		case "getblockhash":
+			reply(strings.Repeat("01", 32), "")
+
+		case "scantxoutset":
+			var out []map[string]interface{}
+			for _, u := range e.chainUTXOs {
+				if u.asset == e.assetHex && u.spkHex == hex.EncodeToString(e.makerEnclave) {
+					out = append(out, map[string]interface{}{
+						"txid":   u.txid,
+						"vout":   u.vout,
+						"asset":  u.asset,
+						"amount": json.Number(fmt.Sprintf("%d.%08d", u.value/100_000_000, u.value%100_000_000)),
+					})
+				}
+			}
+			reply(map[string]interface{}{"success": true, "unspents": out}, "")
+
 		case "getblockchaininfo":
 			reply(map[string]interface{}{"mediantime": time.Now().Unix()}, "")
 
@@ -393,6 +411,11 @@ func newDvPMockEnv(t *testing.T) (*dvpMockEnv, *restricted.Party) {
 			reply(txid, "")
 
 		case "getrawtransaction":
+			if ch := e.signedReady; ch != nil {
+				e.mu.Unlock()
+				<-ch
+				e.mu.Lock()
+			}
 			var txid string
 			_ = json.Unmarshal(req.Params[0], &txid)
 			if e.onGetRawTx != nil {
@@ -573,6 +596,10 @@ func (e *dvpMockEnv) runPayerMakerHandshake(
 		Log:            func(f string, a ...interface{}) { t.Logf(f, a...) },
 	}
 
+	e.mu.Lock()
+	e.signedReady = make(chan struct{})
+	e.mu.Unlock()
+
 	type makerRes struct {
 		txid string
 		err  error
@@ -636,6 +663,133 @@ func (e *dvpMockEnv) runPayerMakerHandshake(
 	if onSigned != nil {
 		onSigned(u.Txid(), payTxid+":0")
 	}
+	close(e.signedReady)
+	res := <-done
+	return res.txid, res.err
+}
+
+// runSellerMakerHandshake drives RunMakerRestrictedDvP as a selling maker
+// (sell=true) through the courier handshake and invokes onSigned(txid) before
+// releasing the maker's polling loop.
+func (e *dvpMockEnv) runSellerMakerHandshake(
+	t *testing.T,
+	party *restricted.Party,
+	expiry, wait, finalityWait time.Duration,
+	onSigned func(txid string),
+) (string, error) {
+	t.Helper()
+
+	sellTxid := strings.Repeat("50", 32)
+	takerPayTxid := strings.Repeat("60", 32)
+	takerFeeTxid := strings.Repeat("70", 32)
+	makerRecv := append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x91}, 20)...)
+	takerPaySPK := append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x92}, 20)...)
+	takerFeeSPK := append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x93}, 20)...)
+
+	e.mu.Lock()
+	e.chainUTXOs[sellTxid+":0"] = &dvpUTXO{
+		txid: sellTxid, vout: 0, asset: e.assetHex, value: 100,
+		spkHex: hex.EncodeToString(e.makerEnclave), confirmations: 6,
+	}
+	e.chainUTXOs[takerPayTxid+":0"] = &dvpUTXO{
+		txid: takerPayTxid, vout: 0, asset: e.assetBHex, value: 100_000_000,
+		spkHex: hex.EncodeToString(takerPaySPK), confirmations: 6,
+	}
+	e.chainUTXOs[takerFeeTxid+":0"] = &dvpUTXO{
+		txid: takerFeeTxid, vout: 0, asset: e.prefFeeHex, value: 1_000_000,
+		spkHex: hex.EncodeToString(takerFeeSPK), confirmations: 6,
+	}
+	e.signedReady = make(chan struct{})
+	e.mu.Unlock()
+
+	mk, _ := btcec.NewPrivateKey()
+	tk, _ := btcec.NewPrivateKey()
+	mc, err := NewCrypter(mk, tk.PubKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc, err := NewCrypter(tk, mk.PubKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	toMaker := make(chan []byte, 16)
+	toTaker := make(chan []byte, 16)
+	tSend := func(b []byte) error { toMaker <- b; return nil }
+	tRecv := chanRecv(toTaker)
+	mSend := func(b []byte) error { toTaker <- b; return nil }
+
+	d := &RestrictedDvP{
+		Party:          party,
+		Crypter:        mc,
+		Value:          100,
+		Price:          20_000_000,
+		AssetB:         e.assetBHex,
+		FeeAsset:       e.prefFeeHex,
+		RfaPerVb:       2,
+		Expiry:         expiry,
+		Wait:           wait,
+		FinalityWait:   finalityWait,
+		MinAnchorDepth: 2,
+		Timing:         XcTiming{Poll: 10 * time.Millisecond, TermsReqWait: 5 * time.Second},
+		Log:            func(f string, a ...interface{}) { t.Logf(f, a...) },
+	}
+
+	type makerRes struct {
+		txid string
+		err  error
+	}
+	done := make(chan makerRes, 1)
+	go func() {
+		txid, err := RunMakerRestrictedDvP(d, true, makerRecv, toMaker, mSend)
+		done <- makerRes{txid, err}
+	}()
+
+	if err := sendXc(&XcMsg{Type: XcDvpRequest, TakerAID: e.takerAID, SeqAmount: 100}, tc, tSend); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recvXcType(tRecv, tc, XcDvpCoins, 5*time.Second); err != nil {
+		t.Fatalf("recv dvp_coins: %v", err)
+	}
+	a, _ := restricted.ReverseHex(e.assetHex)
+	b, _ := restricted.ReverseHex(e.assetBHex)
+	fa, _ := restricted.ReverseHex(e.prefFeeHex)
+	u, err := restricted.BuildDvP(restricted.DvP{
+		Asset:         a,
+		Value:         100,
+		AssetB:        b,
+		Price:         20_000_000,
+		SellerEnclave: e.makerEnclave,
+		BuyerEnclave:  e.takerEnclave,
+		SellerRecv:    makerRecv,
+		SellerCoins:   []restricted.Coin{{Txid: sellTxid, Vout: 0, Asset: a, Value: 100, Script: e.makerEnclave}},
+		BuyerCoins:    []restricted.Coin{{Txid: takerPayTxid, Vout: 0, Asset: b, Value: 100_000_000, Script: takerPaySPK}},
+		BuyerChange:   takerPaySPK,
+		FeeCoins:      []restricted.Coin{{Txid: takerFeeTxid, Vout: 0, Asset: fa, Value: 1_000_000, Script: takerFeeSPK}},
+		FeeAsset:      fa,
+		Fee:           3000,
+		FeeChange:     takerFeeSPK,
+	})
+	if err != nil {
+		t.Fatalf("BuildDvP: %v", err)
+	}
+	raw, err := u.Hex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sendXc(&XcMsg{Type: XcDvpTx, DvpTx: raw}, tc, tSend); err != nil {
+		t.Fatal(err)
+	}
+	sm, err := recvXcType(tRecv, tc, XcDvpSigned, 5*time.Second)
+	if err != nil {
+		t.Fatalf("recv dvp_signed: %v", err)
+	}
+	if len(sm.UserSigs) == 0 {
+		t.Fatal("seller returned no user sigs")
+	}
+	if onSigned != nil {
+		onSigned(u.Txid())
+	}
+	close(e.signedReady)
 	res := <-done
 	return res.txid, res.err
 }
@@ -646,7 +800,7 @@ func (e *dvpMockEnv) runPayerMakerHandshake(
 func TestRestrictedDvPUnfinalizedBlockNotReportedFinal(t *testing.T) {
 	t.Run("1-conf uncertified block", func(t *testing.T) {
 		e, party := newDvPMockEnv(t)
-		txid, err := e.runPayerMakerHandshake(t, party, 80*time.Millisecond, 80*time.Millisecond, func(tradeTxid, payKey string) {
+		txid, err := e.runPayerMakerHandshake(t, party, 200*time.Millisecond, 200*time.Millisecond, func(tradeTxid, payKey string) {
 			e.mu.Lock()
 			defer e.mu.Unlock()
 			e.blocks["b1"] = &dvpBlockState{height: 100, confirmations: 1, anchorHeight: 500, certified: false}
@@ -668,7 +822,7 @@ func TestRestrictedDvPUnfinalizedBlockNotReportedFinal(t *testing.T) {
 
 	t.Run("1-conf certified block with unburied anchor", func(t *testing.T) {
 		e, party := newDvPMockEnv(t)
-		txid, err := e.runPayerMakerHandshake(t, party, 80*time.Millisecond, 80*time.Millisecond, func(tradeTxid, payKey string) {
+		txid, err := e.runPayerMakerHandshake(t, party, 200*time.Millisecond, 200*time.Millisecond, func(tradeTxid, payKey string) {
 			e.mu.Lock()
 			defer e.mu.Unlock()
 			e.blocks["b1"] = &dvpBlockState{height: 100, confirmations: 1, anchorHeight: 500, certified: true}
@@ -996,4 +1150,47 @@ func TestRestrictedDvPTransientRPCErrorDoesNotTriggerFalseEviction(t *testing.T)
 	if len(e.broadcastedTxs) != 0 || len(e.abandonedCalls) != 0 {
 		t.Fatalf("transient RPC error must not trigger respend/abandon: broadcast=%v abandoned=%v", e.broadcastedTxs, e.abandonedCalls)
 	}
+}
+
+// 7. Seller-side finality and expiry safety: an unfinalized 1-conf block stays
+// pending, a trade whose signatures have not yet expired stays pending when
+// Wait < Expiry, and a certified + anchor-buried block reports final cleanly.
+func TestRestrictedDvPSellerFinalityAndExpiry(t *testing.T) {
+	t.Run("seller 1-conf uncertified stays pending", func(t *testing.T) {
+		e, party := newDvPMockEnv(t)
+		got, err := e.runSellerMakerHandshake(t, party, 5*time.Minute, 150*time.Millisecond, 150*time.Millisecond, func(txid string) {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			e.blocks["b1"] = &dvpBlockState{height: 100, confirmations: 1, anchorHeight: 500, certified: false}
+			e.txs[txid] = &dvpTxState{blockHash: "b1", confirmations: 1}
+			e.anchorHeight = 505
+		})
+		if err == nil || !errors.Is(err, ErrDvPPending) || got != "" {
+			t.Fatalf("want ErrDvPPending for uncertified seller trade, got txid=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("seller absent before signature expiry stays pending", func(t *testing.T) {
+		e, party := newDvPMockEnv(t)
+		got, err := e.runSellerMakerHandshake(t, party, 5*time.Minute, 100*time.Millisecond, 100*time.Millisecond, nil)
+		if err == nil || !errors.Is(err, ErrDvPPending) || got != "" {
+			t.Fatalf("want ErrDvPPending when Wait < Expiry and tx absent, got txid=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("seller certified and buried reports final", func(t *testing.T) {
+		e, party := newDvPMockEnv(t)
+		var tradeID string
+		got, err := e.runSellerMakerHandshake(t, party, 5*time.Minute, 2*time.Second, 2*time.Second, func(txid string) {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			tradeID = txid
+			e.blocks["b1"] = &dvpBlockState{height: 100, confirmations: 3, anchorHeight: 500, certified: true}
+			e.txs[txid] = &dvpTxState{blockHash: "b1", confirmations: 3}
+			e.anchorHeight = 502
+		})
+		if err != nil || got != tradeID {
+			t.Fatalf("want final seller trade %q, got txid=%q err=%v", tradeID, got, err)
+		}
+	})
 }

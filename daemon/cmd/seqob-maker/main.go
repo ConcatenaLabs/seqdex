@@ -176,7 +176,7 @@ func main() {
 	guardBps := flag.Float64("guard-bps", 10, "samechain -guard-feed: the margin, in basis points of the mid")
 	guardEvery := flag.Duration("guard-every", 20*time.Second, "samechain -guard-feed: how often the feed is read")
 	quoteAge := flag.Duration("max-quote-age", 0, "retire for a re-price no later than this after posting, regardless of -expiry (0 = only at expiry); the supervisor re-runs at the current price")
-	minAnchor := flag.Uint("min-anchor-depth", 0, "Bitcoin-anchor confs before FILLED (0 = 0-conf tolerant)")
+	minAnchor := flag.Uint("min-anchor-depth", 0, "Bitcoin-anchor confs before FILLED (0 = 0-conf tolerant for samechain; restricted asset-quote floors at 2)")
 	confidential := flag.Bool("confidential", false, "post a confidential offer (blinded settlement); default explicit — Sequentia is transparent by default, confidentiality is opt-in")
 	msats := flag.Uint64("msats-per-byte", 150, "network fee rate (milli-sat/vByte). The default keeps ~50%% headroom over the node's floor: a fee that clears the floor by a hair at build time strands the tx once the fee asset's published rate dips before confirmation")
 	offerID := flag.String("offer-id", "", "offer id (random 16-byte hex if empty)")
@@ -267,6 +267,9 @@ func main() {
 		return
 	}
 	if strings.ToLower(*mode) == "restricted" {
+		if *minAnchor > math.MaxUint32 {
+			fatal("-min-anchor-depth %d exceeds uint32", *minAnchor)
+		}
 		mk := loadOrGenKey(*makerPriv)
 		rc := restrictedMakerConfig{
 			cross: crossMakerConfig{relay: strings.TrimRight(*relay, "/"), makerKey: mk,

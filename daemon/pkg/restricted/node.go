@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -15,6 +16,11 @@ import (
 	"github.com/aejkcs50/seqdex/daemon/internal/posfinality"
 	"github.com/aejkcs50/seqdex/daemon/pkg/xchain"
 )
+
+// errNoFeeCoins marks that SelectFeeCoins found no explicit spendable wallet
+// coins covering the required fee in any candidate asset (distinct from RPC or
+// lockunspent operational errors).
+var errNoFeeCoins = errors.New("no explicit spendable fee coins")
 
 const (
 	lockFeeVBytes    = 900
@@ -627,7 +633,11 @@ func (n *Node) TxStatus(txid string) (TxStatus, error) {
 			ts.HeaderDepth = hdr.AnchorDepth
 			ts.Certified, ts.CertPresent = hdr.Verdict()
 			if hdr.PosFinal == nil && ts.CertPresent && !ts.Certified {
-				ts.Certified = n.certifiedAbove(hdr.Height, hdr.Confirmations)
+				cert, cerr := n.certifiedAbove(hdr.Height, hdr.Confirmations)
+				if cerr != nil {
+					return ts, cerr
+				}
+				ts.Certified = cert
 			}
 			st, aerr := n.Chain.GetAnchorStatus()
 			if aerr != nil {
@@ -668,7 +678,7 @@ func (n *Node) TxStatus(txid string) (TxStatus, error) {
 
 // certifiedAbove looks for a legacy descendant certificate. At the activation
 // boundary the first explicit verdict already accounts for later proofs.
-func (n *Node) certifiedAbove(height, confirmations int64) bool {
+func (n *Node) certifiedAbove(height, confirmations int64) (bool, error) {
 	top := height + confirmations - 1
 	if top > height+certLookback {
 		top = height + certLookback
@@ -676,17 +686,17 @@ func (n *Node) certifiedAbove(height, confirmations int64) bool {
 	for h := height + 1; h <= top; h++ {
 		var bh string
 		if err := n.rpc().Call(&bh, "getblockhash", h); err != nil {
-			return false
+			return false, err
 		}
 		var hdr posfinality.Header
 		if err := n.rpc().Call(&hdr, "getblockheader", bh, true); err != nil {
-			return false
+			return false, err
 		}
 		if final, _ := hdr.Verdict(); hdr.PosFinal != nil || final {
-			return final
+			return final, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // AbandonTransaction marks an unconfirmed, non-mempool wallet transaction as
@@ -854,7 +864,7 @@ func (n *Node) SelectFeeCoins(rates map[string]uint64, excludeAssets, skipOutpoi
 	}
 	sort.Strings(accepted)
 	if len(accepted) == 0 {
-		return nil, fmt.Errorf("the node accepts no usable fee assets")
+		return nil, fmt.Errorf("%w: the node accepts no usable fee assets", errNoFeeCoins)
 	}
 	n.selectMu.Lock()
 	defer n.selectMu.Unlock()
@@ -1014,7 +1024,7 @@ func (n *Node) SelectFeeCoins(rates map[string]uint64, excludeAssets, skipOutpoi
 		asset, coins, fee, ok = pick(allSafe)
 	}
 	if !ok {
-		return nil, fmt.Errorf("the wallet holds no explicit spendable coins covering the refund fee in any accepted fee asset (accepted: %s)", strings.Join(accepted, ", "))
+		return nil, fmt.Errorf("%w: the wallet holds no explicit spendable coins covering the refund fee in any accepted fee asset (accepted: %s)", errNoFeeCoins, strings.Join(accepted, ", "))
 	}
 	var toLock []Coin
 	usedExtra := false
@@ -1319,14 +1329,21 @@ func (n *Node) Respend(c Coin, feeAsset string, rfaPerVb, vsize uint64) (string,
 					return txid, serr
 				}
 			}
-			if fb, selErr := n.SelectFeeCoins(map[string]uint64{pref: rate}, nil, skipOutpoints, nil, nil, rfaPerVb, baseVsize, estimatedInputVsize); selErr == nil {
+			fb, selErr := n.SelectFeeCoins(map[string]uint64{pref: rate}, nil, skipOutpoints, nil, nil, rfaPerVb, baseVsize, estimatedInputVsize)
+			if selErr == nil {
 				return respendWithFeeCoins(fb, rate)
+			}
+			if !errors.Is(selErr, errNoFeeCoins) {
+				return "", selErr
 			}
 		}
 	}
 	fb, selErr := n.SelectFeeCoins(rates, nil, skipOutpoints, nil, nil, rfaPerVb, baseVsize, estimatedInputVsize)
 	if selErr == nil {
 		return respendWithFeeCoins(fb, rates[fb.Asset])
+	}
+	if !errors.Is(selErr, errNoFeeCoins) {
+		return "", selErr
 	}
 	if cAsset != pref {
 		if rate := rates[cAsset]; rate > 0 {
