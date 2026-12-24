@@ -90,7 +90,7 @@ func unaryChainWithShutdown(shutdownCtx context.Context) grpc.UnaryServerInterce
 		),
 		unaryLogger,
 		unaryShutdown(shutdownCtx),
-		boundHeavy,
+		boundHeavyWithShutdown(shutdownCtx),
 	)
 }
 
