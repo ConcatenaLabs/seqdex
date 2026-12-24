@@ -1,14 +1,16 @@
 package application_test
 
 import (
+	"context"
 	"encoding/hex"
 	"testing"
+	"time"
 
-	"github.com/stretchr/testify/require"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/application"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/ports"
 	dbbadger "github.com/aejkcs50/seqdex/wallet/internal/infrastructure/storage/db/badger"
+	"github.com/stretchr/testify/require"
 )
 
 func TestAccountService(t *testing.T) {
@@ -20,6 +22,16 @@ func TestAccountService(t *testing.T) {
 	require.NotNil(t, repoManager)
 
 	svc := application.NewAccountService(repoManager, mockedBcScanner)
+	t.Cleanup(func() {
+		mockedBcScanner.StopWatchForAccount(accountName)
+		drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := svc.DrainListeners(drainCtx); err != nil {
+			t.Errorf("drain account listeners: %v", err)
+			return
+		}
+		repoManager.Close()
+	})
 
 	addresses, err := svc.DeriveAddressesForAccount(ctx, accountName, 0)
 	require.Error(t, err)
@@ -45,19 +57,41 @@ func TestAccountService(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, changeAddresses, 1)
 
-	addresses, err = svc.ListAddressesForAccount(ctx, accountName)
-	require.NoError(t, err)
-	require.GreaterOrEqual(t, len(addresses), 2)
+	// Derived external and change addresses emit WalletAccountAddressesDerived
+	// events asynchronously; wait for every mock UTXO batch to finish persisting
+	// before listing and spending all funds.
+	expectedUtxos := len(addresses) + len(changeAddresses)
 
-	utxos, err := svc.ListUtxosForAccount(ctx, accountName, nil)
+	listedAddresses, err := svc.ListAddressesForAccount(ctx, accountName)
 	require.NoError(t, err)
-	require.NotNil(t, utxos)
-	require.NotEmpty(t, utxos.Spendable)
+	require.GreaterOrEqual(t, len(listedAddresses), 2)
+
+	var utxos *application.UtxoInfo
+	var lastErr error
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		utxos, lastErr = svc.ListUtxosForAccount(ctx, accountName, nil)
+		if lastErr == nil && utxos != nil && len(utxos.Spendable) == expectedUtxos {
+			break
+		}
+		if time.Now().After(deadline) {
+			got := 0
+			if utxos != nil {
+				got = len(utxos.Spendable)
+			}
+			t.Fatalf(
+				"timed out waiting for %d spendable utxos (got %d, lastErr=%v)",
+				expectedUtxos, got, lastErr,
+			)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	require.Len(t, utxos.Spendable, expectedUtxos)
 	require.Empty(t, utxos.Locked)
 
 	balance, err := svc.GetBalanceForAccount(ctx, accountName)
 	require.NoError(t, err)
-	require.NotNil(t, balance)
+	require.NotEmpty(t, balance)
 
 	// Cannot delete an account with non-zero balance.
 	err = svc.DeleteAccount(ctx, accountName)
@@ -66,8 +100,13 @@ func TestAccountService(t *testing.T) {
 	// Simulate withdrawing all funds by spending every spendable utxo coming
 	// from ListUtxosForAccount.
 	txid := hex.EncodeToString(make([]byte, 32))
-	_, err = repoManager.UtxoRepository().SpendUtxos(ctx, utxos.Spendable.Keys(), txid)
+	spentCount, err := repoManager.UtxoRepository().SpendUtxos(ctx, utxos.Spendable.Keys(), txid)
 	require.NoError(t, err)
+	require.Equal(t, expectedUtxos, spentCount)
+
+	balance, err = svc.GetBalanceForAccount(ctx, accountName)
+	require.NoError(t, err)
+	require.Empty(t, balance)
 
 	// Now deleting the account should work without errors and remove its UTXOs under namespace.
 	err = svc.DeleteAccount(ctx, accountName)
@@ -88,19 +127,24 @@ func newRepoManagerForAccountService() (ports.RepoManager, error) {
 		mnemonic, password, rootPath, regtest.Name, birthdayBlockHeight, nil,
 	)
 	if err != nil {
+		rm.Close()
 		return nil, err
 	}
 
 	if err := rm.WalletRepository().CreateWallet(ctx, wallet); err != nil {
+		rm.Close()
 		return nil, err
 	}
 
 	if err := rm.WalletRepository().UpdateWallet(
 		ctx, func(w *domain.Wallet) (*domain.Wallet, error) {
-			w.Unlock(password)
+			if err := w.Unlock(password); err != nil {
+				return nil, err
+			}
 			return w, nil
 		},
 	); err != nil {
+		rm.Close()
 		return nil, err
 	}
 
