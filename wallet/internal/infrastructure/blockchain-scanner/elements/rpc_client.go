@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/ioutil"
 	"net"
@@ -55,6 +56,8 @@ type rpcClient struct {
 	httpClient *http.Client
 	timeout    int
 	inFlight   atomic.Int64
+	ctx        context.Context
+	cancel     context.CancelFunc
 }
 
 // rpcRequest represent a RCP request
@@ -74,17 +77,33 @@ type rpcResponse struct {
 func newRpcClient(
 	addr string, timeout int,
 ) (c *rpcClient, err error) {
+	ctx, cancel := context.WithCancel(context.Background())
 	c = &rpcClient{
 		serverAddr: addr,
 		httpClient: newHTTPClient(strings.HasPrefix(addr, "https"), timeout),
 		timeout:    timeout,
+		ctx:        ctx,
+		cancel:     cancel,
 	}
 
 	if _, err := c.call("getblockchaininfo", nil); err != nil {
+		cancel()
 		return nil, fmt.Errorf("failed to connect to node at %s", addr)
 	}
 
 	return
+}
+
+func (c *rpcClient) close() {
+	if c == nil {
+		return
+	}
+	if c.cancel != nil {
+		c.cancel()
+	}
+	if c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
 }
 
 func (c *rpcClient) call(
@@ -119,7 +138,11 @@ func (c *rpcClient) handleRPCRequest(
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(c.timeout)*time.Second)
+	parent := c.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, time.Duration(c.timeout)*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "POST", c.serverAddr, payloadBuffer)
 	if err != nil {
@@ -142,8 +165,10 @@ func (c *rpcClient) handleRPCRequest(
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		transportErr = true
-		if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			err = fmt.Errorf("method %s: request timed out after %ds", method, c.timeout)
+		} else if ctx.Err() != nil {
+			err = fmt.Errorf("method %s: %w", method, ctx.Err())
 		}
 		return
 	}
@@ -152,8 +177,10 @@ func (c *rpcClient) handleRPCRequest(
 	data, err := ioutil.ReadAll(resp.Body)
 	if err != nil {
 		transportErr = true
-		if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			err = fmt.Errorf("method %s: request timed out after %ds", method, c.timeout)
+		} else if ctx.Err() != nil {
+			err = fmt.Errorf("method %s: %w", method, ctx.Err())
 		}
 		return
 	}

@@ -2,10 +2,13 @@ package scanner
 
 import (
 	"sync"
+
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 )
 
 type scanRequestQueue struct {
 	requests []*ScanRequest
+	inFlight uint32
 	mu       sync.Mutex
 	cond     *sync.Cond
 }
@@ -98,16 +101,60 @@ func (queue *scanRequestQueue) isEmpty() bool {
 	return len(queue.requests) == 0
 }
 
-// lowestHeight returns a value while holding the queue lock. Unlike peek, it
-// does not expose a request that a worker can subsequently dequeue and mutate.
+// lowestHeight returns the minimum unscanned block height across all queued
+// requests and any active in-flight pass under a single queue mutex acquisition.
 func (queue *scanRequestQueue) lowestHeight() (uint32, bool) {
 	queue.mu.Lock()
 	defer queue.mu.Unlock()
 	var lowest uint32
-	for i, r := range queue.requests {
-		if i == 0 || r.StartHeight < lowest {
-			lowest = r.StartHeight
+	ok := false
+	for _, r := range queue.requests {
+		if !ok || r.StartHeight < lowest {
+			lowest, ok = r.StartHeight, true
 		}
 	}
-	return lowest, len(queue.requests) > 0
+	if queue.inFlight > 0 {
+		h := queue.inFlight - 1
+		if !ok || h < lowest {
+			lowest, ok = h, true
+		}
+	}
+	return lowest, ok
+}
+
+func (queue *scanRequestQueue) setInFlight(heightPlusOne uint32) {
+	queue.mu.Lock()
+	queue.inFlight = heightPlusOne
+	queue.mu.Unlock()
+}
+
+// finishPass atomically re-enqueues all requests from a pass and clears the
+// in-flight marker under queue.mu so LowestUnscanned never observes a gap where
+// inFlight is cleared before the pass's requests return to the queue.
+func (queue *scanRequestQueue) finishPass(batch []*ScanRequest, nextHeight uint32, lastHash *chainhash.Hash) {
+	queue.mu.Lock()
+	for _, r := range batch {
+		if r.StartHeight < nextHeight {
+			r.StartHeight = nextHeight
+			if lastHash != nil {
+				r.LastBlockHash = lastHash
+			}
+		}
+		queue.requests = append(queue.requests, r)
+	}
+	queue.inFlight = 0
+	if len(batch) > 0 {
+		queue.cond.Signal()
+	}
+	queue.mu.Unlock()
+}
+
+// updateStart updates a queued request's start height and last block hash under
+// the queue mutex so concurrent lowestHeight reads never race with reorg rollbacks.
+func (queue *scanRequestQueue) updateStart(req *ScanRequest, startHeight uint32, lastHash *chainhash.Hash) {
+	queue.mu.Lock()
+	req.StartHeight = startHeight
+	req.LastBlockHash = lastHash
+	queue.inFlight = startHeight + 1
+	queue.mu.Unlock()
 }

@@ -37,6 +37,14 @@ type AccountService struct {
 	listeners     sync.Map
 	transactionMu sync.Mutex
 
+	listenerMu  sync.Mutex
+	stopped     bool
+	drainCh     chan struct{}
+	drainOnce   sync.Once
+	writeCtx    context.Context
+	writeCancel context.CancelFunc
+	listenerWG  sync.WaitGroup
+
 	log  func(format string, a ...interface{})
 	warn func(err error, format string, a ...interface{})
 }
@@ -54,9 +62,77 @@ func NewAccountService(
 		log.WithError(err).Warnf(format, a...)
 	}
 
-	svc := &AccountService{repoManager: repoManager, bcScanner: bcScanner, txQueue: txQueue, log: logFn, warn: warnFn}
+	writeCtx, writeCancel := context.WithCancel(context.Background())
+	svc := &AccountService{
+		repoManager: repoManager,
+		bcScanner:   bcScanner,
+		txQueue:     txQueue,
+		drainCh:     make(chan struct{}),
+		writeCtx:    writeCtx,
+		writeCancel: writeCancel,
+		log:         logFn,
+		warn:        warnFn,
+	}
 	svc.registerHandlerForWalletEvents()
 	return svc
+}
+
+func (as *AccountService) writeContext() context.Context {
+	as.listenerMu.Lock()
+	if as.writeCtx == nil {
+		as.writeCtx, as.writeCancel = context.WithCancel(context.Background())
+	}
+	ctx := as.writeCtx
+	as.listenerMu.Unlock()
+	return ctx
+}
+
+// DrainListeners stops new account listener goroutines from starting and waits
+// until all active UTXO and transaction listener goroutines have finished
+// draining their channels or ctx expires. If ctx expires before listeners finish,
+// active and subsequent listener writes are cancelled so no buffered batch
+// touches the store after shutdown closes it.
+func (as *AccountService) DrainListeners(ctx context.Context) error {
+	as.listenerMu.Lock()
+	as.stopped = true
+	drainCh := as.drainCh
+	if as.writeCtx == nil {
+		as.writeCtx, as.writeCancel = context.WithCancel(context.Background())
+	}
+	cancelWrites := as.writeCancel
+	as.listenerMu.Unlock()
+	if drainCh != nil {
+		as.drainOnce.Do(func() { close(drainCh) })
+	}
+
+	done := make(chan struct{})
+	go func() {
+		as.listenerWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		if cancelWrites != nil {
+			cancelWrites()
+		}
+		return ctx.Err()
+	}
+}
+
+func (as *AccountService) startListener(fn func()) {
+	as.listenerMu.Lock()
+	if as.stopped {
+		as.listenerMu.Unlock()
+		return
+	}
+	as.listenerWG.Add(1)
+	as.listenerMu.Unlock()
+	go func() {
+		defer as.listenerWG.Done()
+		fn()
+	}()
 }
 
 func (as *AccountService) CreateAccountBIP44(
@@ -238,12 +314,11 @@ func (as *AccountService) registerHandlerForWalletEvents() {
 				as.bcScanner.WatchForAccount(
 					account.Namespace, account.BirthdayBlock, addressesInfo,
 				)
-				go as.listenToUtxoChannel(
-					account.Namespace, as.bcScanner.GetUtxoChannel(account.Namespace),
-				)
-				go as.listenToTxChannel(
-					account.Namespace, as.bcScanner.GetTxChannel(account.Namespace),
-				)
+				ns := account.Namespace
+				chUtxos := as.bcScanner.GetUtxoChannel(ns)
+				chTxs := as.bcScanner.GetTxChannel(ns)
+				as.startListener(func() { as.listenToUtxoChannel(ns, chUtxos) })
+				as.startListener(func() { as.listenToTxChannel(ns, chTxs) })
 			}
 		},
 	)
@@ -255,8 +330,9 @@ func (as *AccountService) registerHandlerForWalletEvents() {
 			)
 			chUtxos := as.bcScanner.GetUtxoChannel(event.AccountName)
 			chTxs := as.bcScanner.GetTxChannel(event.AccountName)
-			go as.listenToUtxoChannel(event.AccountName, chUtxos)
-			go as.listenToTxChannel(event.AccountName, chTxs)
+			name := event.AccountName
+			as.startListener(func() { as.listenToUtxoChannel(name, chUtxos) })
+			as.startListener(func() { as.listenToTxChannel(name, chTxs) })
 		},
 	)
 	// Start watching account address as soon as it's derived.
@@ -286,6 +362,9 @@ func (as *AccountService) registerHandlerForWalletEvents() {
 func (as *AccountService) listenToUtxoChannel(
 	accountName string, chUtxos chan []*domain.Utxo,
 ) {
+	if chUtxos == nil {
+		return
+	}
 	if _, loaded := as.listeners.LoadOrStore(chUtxos, struct{}{}); loaded {
 		return
 	}
@@ -293,87 +372,150 @@ func (as *AccountService) listenToUtxoChannel(
 	as.log("start listening to utxo channel for account %s", accountName)
 
 	persisted := true
+	writeCtx := as.writeContext()
 	for utxos := range chUtxos {
+		if writeCtx.Err() != nil {
+			return
+		}
 		if len(utxos) == 0 {
-			if scanner, ok := as.bcScanner.(interface{ AcknowledgeRecovery(string, bool) }); ok {
+			if scanner, ok := as.bcScanner.(interface {
+				AcknowledgeRecoveryForChannel(string, chan []*domain.Utxo, bool)
+			}); ok {
+				scanner.AcknowledgeRecoveryForChannel(accountName, chUtxos, persisted)
+			} else if scanner, ok := as.bcScanner.(interface{ AcknowledgeRecovery(string, bool) }); ok {
 				scanner.AcknowledgeRecovery(accountName, persisted)
 			}
 			continue
 		}
 		time.Sleep(time.Millisecond)
-
-		utxoKeys := make([]domain.UtxoKey, 0, len(utxos))
-		for _, u := range utxos {
-			utxoKeys = append(utxoKeys, u.Key())
+		if writeCtx.Err() != nil {
+			return
 		}
 
-		if utxos[0].IsConfirmedSpent() {
-			count, err := as.repoManager.UtxoRepository().ConfirmSpendUtxos(
-				context.Background(), utxoKeys, utxos[0].SpentStatus,
-			)
-			if err != nil {
-				persisted = false
-				as.warn(
-					err, "error while updating utxos status to confirmed spend for account %s",
-					accountName,
-				)
-			}
-			if count > 0 {
-				as.log("confirmed spend of %d utxos for account %s", count, accountName)
-			}
-			continue
-		}
-
-		if utxos[0].IsSpent() {
-			count, err := as.repoManager.UtxoRepository().SpendUtxos(
-				context.Background(), utxoKeys, utxos[0].SpentStatus.Txid,
-			)
-			if err != nil {
-				persisted = false
-				as.warn(
-					err, "error while updating utxos status to spent for account %s",
-					accountName,
-				)
-			}
-			if count > 0 {
-				as.log("spent %d utxos for account %s", count, accountName)
-			}
-			continue
-		}
-
-		if utxos[0].IsConfirmed() {
-			count, err := as.repoManager.UtxoRepository().ConfirmUtxos(
-				context.Background(), utxoKeys, utxos[0].ConfirmedStatus,
-			)
-			if err != nil {
-				persisted = false
-				as.warn(
-					err, "error while updating utxos status to confirmed for account %s",
-					accountName,
-				)
-			}
-			if count > 0 {
-				as.log("confirmed %d utxo(s) for account %s", count, accountName)
-				continue
-			}
-		}
-
-		count, err := as.repoManager.UtxoRepository().AddUtxos(
-			context.Background(), utxos,
-		)
+		err := as.persistUtxoBatch(writeCtx, accountName, utxos)
 		if err != nil {
 			persisted = false
-			as.warn(err, "error while adding new utxos for account %s", accountName)
 		}
-		if count > 0 {
-			as.log("added %d utxo(s) for account %s", count, accountName)
+		if writeCtx.Err() != nil {
+			return
+		}
+		if scanner, ok := as.bcScanner.(interface {
+			AcknowledgeUtxos(string, chan []*domain.Utxo, error)
+		}); ok {
+			scanner.AcknowledgeUtxos(accountName, chUtxos, err)
 		}
 	}
+}
+
+func (as *AccountService) persistUtxoBatch(
+	ctx context.Context, accountName string, utxos []*domain.Utxo,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	utxoKeys := make([]domain.UtxoKey, 0, len(utxos))
+	for _, u := range utxos {
+		utxoKeys = append(utxoKeys, u.Key())
+	}
+
+	if utxos[0].IsConfirmedSpent() {
+		count, err := as.repoManager.UtxoRepository().ConfirmSpendUtxos(
+			context.Background(), utxoKeys, utxos[0].SpentStatus,
+		)
+		if err != nil {
+			as.warn(
+				err, "error while updating utxos status to confirmed spend for account %s",
+				accountName,
+			)
+			return err
+		}
+		if count > 0 {
+			as.log("confirmed spend of %d utxos for account %s", count, accountName)
+		}
+		return nil
+	}
+
+	if utxos[0].IsSpent() {
+		count, err := as.repoManager.UtxoRepository().SpendUtxos(
+			context.Background(), utxoKeys, utxos[0].SpentStatus.Txid,
+		)
+		if err != nil {
+			as.warn(
+				err, "error while updating utxos status to spent for account %s",
+				accountName,
+			)
+			return err
+		}
+		if count > 0 {
+			as.log("spent %d utxos for account %s", count, accountName)
+		}
+		return nil
+	}
+
+	var firstErr error
+	if utxos[0].IsConfirmed() {
+		count, err := as.repoManager.UtxoRepository().ConfirmUtxos(
+			context.Background(), utxoKeys, utxos[0].ConfirmedStatus,
+		)
+		if err != nil {
+			firstErr = err
+			as.warn(
+				err, "error while updating utxos status to confirmed for account %s",
+				accountName,
+			)
+		}
+		if count > 0 {
+			as.log("confirmed %d utxo(s) for account %s", count, accountName)
+			if count == len(utxos) {
+				return firstErr
+			}
+		}
+		// Skip AddUtxos for confirmation-only payloads (e.g. electrum) that omit
+		// output value/asset/script so partial confirmations never insert incomplete rows.
+		complete := make([]*domain.Utxo, 0, len(utxos))
+		for _, u := range utxos {
+			if isCompleteUtxo(u) {
+				complete = append(complete, u)
+			}
+		}
+		if len(complete) == 0 {
+			return firstErr
+		}
+		utxos = complete
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	count, err := as.repoManager.UtxoRepository().AddUtxos(
+		context.Background(), utxos,
+	)
+	if err != nil {
+		if firstErr == nil {
+			firstErr = err
+		}
+		as.warn(err, "error while adding new utxos for account %s", accountName)
+	}
+	if count > 0 {
+		as.log("added %d utxo(s) for account %s", count, accountName)
+	}
+	return firstErr
+}
+
+func isCompleteUtxo(u *domain.Utxo) bool {
+	return len(u.Script) > 0 ||
+		u.Asset != "" ||
+		len(u.AssetCommitment) > 0 ||
+		u.Value > 0 ||
+		len(u.ValueCommitment) > 0
 }
 
 func (as *AccountService) listenToTxChannel(
 	accountName string, chTxs chan *domain.Transaction,
 ) {
+	if chTxs == nil {
+		return
+	}
 	if _, loaded := as.listeners.LoadOrStore(chTxs, struct{}{}); loaded {
 		return
 	}
@@ -388,57 +530,73 @@ func (as *AccountService) listenToTxChannel(
 	// funds from one account to another.
 	// In such cases, the queue takes care of updating a tx if it's already
 	// queued, instead of doing this operation against the repo (can be slower).
+	writeCtx := as.writeContext()
 	for tx := range chTxs {
-		if scanner, ok := as.bcScanner.(interface{ AcknowledgeTransaction(string, error) }); ok {
-			err := as.persistTransaction(tx)
+		if writeCtx.Err() != nil {
+			return
+		}
+		if scanner, ok := as.bcScanner.(interface {
+			AcknowledgeTransactionForChannel(string, chan *domain.Transaction, error)
+		}); ok {
+			err := as.persistTransaction(writeCtx, tx)
 			if err != nil {
 				as.warn(err, "cannot persist transaction %s", tx.TxID)
+			}
+			if writeCtx.Err() != nil {
+				return
+			}
+			scanner.AcknowledgeTransactionForChannel(accountName, chTxs, err)
+			continue
+		}
+		if scanner, ok := as.bcScanner.(interface{ AcknowledgeTransaction(string, error) }); ok {
+			err := as.persistTransaction(writeCtx, tx)
+			if err != nil {
+				as.warn(err, "cannot persist transaction %s", tx.TxID)
+			}
+			if writeCtx.Err() != nil {
+				return
 			}
 			scanner.AcknowledgeTransaction(accountName, err)
 			continue
 		}
 		if as.txQueue.len() <= 0 {
-			go func() {
-				time.Sleep(time.Second)
-				as.storeQueuedTransactions()
-			}()
+			drainCh := as.drainCh
+			as.startListener(func() {
+				timer := time.NewTimer(time.Second)
+				defer timer.Stop()
+				if drainCh != nil {
+					select {
+					case <-timer.C:
+					case <-drainCh:
+					}
+				} else {
+					<-timer.C
+				}
+				as.storeQueuedTransactions(writeCtx)
+			})
 		}
 		as.txQueue.pushBack(tx)
 	}
+	if writeCtx.Err() == nil && as.txQueue != nil && as.txQueue.len() > 0 {
+		as.storeQueuedTransactions(writeCtx)
+	}
 }
 
-func (as *AccountService) storeQueuedTransactions() {
+func (as *AccountService) storeQueuedTransactions(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	txs := as.txQueue.pop()
-	ctx := context.Background()
-	txRepo := as.repoManager.TransactionRepository()
 	for _, tx := range txs {
-		gotTx, _ := txRepo.GetTransaction(ctx, tx.TxID)
+		if ctx.Err() != nil {
+			return
+		}
 		accounts := strings.Join(tx.GetAccounts(), ", ")
-		if gotTx == nil {
-			as.log("received new tx %s from channel", tx.TxID)
-
-			if _, err := txRepo.AddTransaction(ctx, tx); err != nil {
-				as.warn(err, "error while adding new transaction %s", tx.TxID)
-				continue
-			}
-			as.log("added new transaction %s for account(s) %s", tx.TxID, accounts)
+		if err := as.persistTransaction(ctx, tx); err != nil {
+			as.warn(err, "error while persisting queued transaction %s for account(s) %s", tx.TxID, accounts)
 			continue
 		}
-
-		if !gotTx.IsConfirmed() && tx.IsConfirmed() {
-			as.log("received confirmed tx %s from channel", tx.TxID)
-
-			if _, err := txRepo.ConfirmTransaction(
-				ctx, tx.TxID, tx.BlockHash, tx.BlockHeight, tx.BlockTime,
-			); err != nil {
-				as.warn(
-					err, "error while confirming transaction %s for account(s) %s",
-					tx.TxID, accounts,
-				)
-				continue
-			}
-			as.log("confirmed transaction %s for account(s) %s", tx.TxID, accounts)
-		}
+		as.log("persisted queued transaction %s for account(s) %s", tx.TxID, accounts)
 	}
 }
 
@@ -468,25 +626,42 @@ func (as *AccountService) birthdayOf(accountName string, known uint32) uint32 {
 	return 0
 }
 
-func (as *AccountService) persistTransaction(tx *domain.Transaction) error {
+func (as *AccountService) persistTransaction(ctx context.Context, tx *domain.Transaction) error {
 	as.transactionMu.Lock()
 	defer as.transactionMu.Unlock()
-	ctx := context.Background()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	repo := as.repoManager.TransactionRepository()
-	added, err := repo.AddTransaction(ctx, tx)
+	// Check ctx.Err() before starting each repository call, but pass
+	// context.Background() into each call so non-transactional backends are
+	// never aborted mid-update between deleting and reinserting child rows.
+	added, err := repo.AddTransaction(context.Background(), tx)
 	if err != nil || added {
 		return err
 	}
-	if err := repo.UpdateTransaction(ctx, tx.TxID, func(stored *domain.Transaction) (*domain.Transaction, error) {
-		for name := range tx.Accounts {
-			stored.AddAccount(name)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := repo.UpdateTransaction(context.Background(), tx.TxID, func(stored *domain.Transaction) (*domain.Transaction, error) {
+		updated := *stored
+		accounts := make(map[string]struct{}, len(stored.Accounts)+len(tx.Accounts))
+		for name := range stored.Accounts {
+			accounts[name] = struct{}{}
 		}
-		return stored, nil
+		for name := range tx.Accounts {
+			accounts[name] = struct{}{}
+		}
+		updated.Accounts = accounts
+		return &updated, nil
 	}); err != nil {
 		return err
 	}
 	if tx.IsConfirmed() {
-		_, err = repo.ConfirmTransaction(ctx, tx.TxID, tx.BlockHash, tx.BlockHeight, tx.BlockTime)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_, err = repo.ConfirmTransaction(context.Background(), tx.TxID, tx.BlockHash, tx.BlockHeight, tx.BlockTime)
 	}
 	return err
 }

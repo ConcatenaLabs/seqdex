@@ -7,12 +7,12 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/vulpemventures/go-elements/address"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/ports"
 	ss_selector "github.com/aejkcs50/seqdex/wallet/internal/infrastructure/coin-selector/smallest-subset"
 	wallet "github.com/aejkcs50/seqdex/wallet/pkg/wallet"
+	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/vulpemventures/go-elements/address"
 )
 
 const (
@@ -260,8 +260,8 @@ func (q *transactionQueue) pushBack(newTx *domain.Transaction) {
 }
 
 func (q *transactionQueue) pop() []*domain.Transaction {
-	q.lock.RLock()
-	defer q.lock.RUnlock()
+	q.lock.Lock()
+	defer q.lock.Unlock()
 
 	txs := make([]*domain.Transaction, len(q.transactions))
 	copy(txs, q.transactions)

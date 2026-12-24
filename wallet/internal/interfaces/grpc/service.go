@@ -30,6 +30,8 @@ type service struct {
 	grpcServer               *grpc.Server
 	chCloseStreamConnections chan (struct{})
 	closeStreams             *sync.Once
+	stopServicesOnce         sync.Once
+	drainListeners           func(context.Context) error
 
 	log  func(format string, a ...interface{})
 	warn func(err error, format string, a ...interface{})
@@ -61,7 +63,12 @@ func NewService(config ServiceConfig, appConfig *appconfig.AppConfig) (*service,
 	}
 	chCloseStreamConnections := make(chan struct{})
 	return &service{
-		config, appConfig, nil, chCloseStreamConnections, &sync.Once{}, logFn, warnFn,
+		config:                   config,
+		appConfig:                appConfig,
+		chCloseStreamConnections: chCloseStreamConnections,
+		closeStreams:             &sync.Once{},
+		log:                      logFn,
+		warn:                     warnFn,
 	}, nil
 }
 
@@ -145,36 +152,71 @@ func (s *service) start() (*grpc.Server, error) {
 // gracefulStopTimeout is how long a stop waits for calls in progress to end before it cuts them.
 const gracefulStopTimeout = 10 * time.Second
 
+// listenerDrainTimeout is how long a stop waits for account scanner listeners
+// to persist buffered coin/tx reports before closing the database.
+const listenerDrainTimeout = 10 * time.Second
+
 // stop ends every notification stream (closing the channel reaches every stream at once; a
 // single send reached one, and GracefulStop then waited for the others, which clients keep
 // open for good, until systemd killed the process), lets calls in progress end within
-// gracefulStopTimeout, then saves where each account's scan has got to and closes the store.
+// gracefulStopTimeout, halts all blockchain scanners, drains every in-flight report through
+// the account listeners, saves final scan checkpoints, and only then closes the store.
 func (s *service) stop(onlyGrpcServer bool) {
-	s.closeStreams.Do(func() {
-		close(s.chCloseStreamConnections)
-		s.log("closed stream connections")
-	})
+	if s.closeStreams != nil {
+		s.closeStreams.Do(func() {
+			if s.chCloseStreamConnections != nil {
+				close(s.chCloseStreamConnections)
+			}
+			s.log("closed stream connections")
+		})
+	}
 
-	done := make(chan struct{})
-	go func() {
-		s.grpcServer.GracefulStop()
-		close(done)
-	}()
-	select {
-	case <-done:
-		s.log("stopped grpc server")
-	case <-time.After(gracefulStopTimeout):
-		s.grpcServer.Stop()
-		s.log("stopped grpc server (calls still running after %s were cut)", gracefulStopTimeout)
+	if s.grpcServer != nil {
+		done := make(chan struct{})
+		go func() {
+			s.grpcServer.GracefulStop()
+			close(done)
+		}()
+		select {
+		case <-done:
+			s.log("stopped grpc server")
+		case <-time.After(gracefulStopTimeout):
+			s.grpcServer.Stop()
+			s.log("stopped grpc server (calls still running after %s were cut)", gracefulStopTimeout)
+		}
 	}
 	if onlyGrpcServer {
 		return
 	}
 
-	s.appConfig.BlockchainScanner().Stop()
-	s.log("stopped blockchain scanner")
-	s.appConfig.RepoManager().Close()
-	s.log("closed connection with db")
+	s.stopServicesOnce.Do(func() {
+		if s.appConfig == nil {
+			return
+		}
+		if scanner := s.appConfig.BlockchainScanner(); scanner != nil {
+			scanner.Stop()
+			s.log("stopped blockchain scanner")
+		}
+
+		drainFn := s.drainListeners
+		if drainFn == nil {
+			drainFn = s.appConfig.DrainListeners
+		}
+		drainCtx, cancel := context.WithTimeout(context.Background(), listenerDrainTimeout)
+		if err := drainFn(drainCtx); err != nil {
+			s.warn(err, "timed out waiting for scanner listeners to drain")
+		}
+		cancel()
+
+		if saver, ok := s.appConfig.BlockchainScanner().(interface{ SaveCheckpoints() }); ok {
+			saver.SaveCheckpoints()
+		}
+
+		if rm := s.appConfig.RepoManager(); rm != nil {
+			rm.Close()
+			s.log("closed connection with db")
+		}
+	})
 }
 
 func (s *service) autoInitAndUnlock() {
@@ -192,10 +234,21 @@ func (s *service) autoUnlock() {
 	ctx := context.Background()
 	wallet := s.appConfig.WalletService()
 	for attempts < 3 {
+		select {
+		case <-s.chCloseStreamConnections:
+			return
+		default:
+		}
 		if err := wallet.Unlock(ctx, s.appConfig.Password); err != nil {
 			attempts++
 			s.warn(err, "failed to auto unlock, retrying...")
-			time.Sleep(100 * time.Millisecond)
+			timer := time.NewTimer(100 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-s.chCloseStreamConnections:
+				timer.Stop()
+				return
+			}
 			continue
 		}
 		s.log("wallet auto unlocked")
@@ -209,13 +262,24 @@ func (s *service) autoInit() {
 	ctx := context.Background()
 	wallet := s.appConfig.WalletService()
 	for attempts < 3 {
+		select {
+		case <-s.chCloseStreamConnections:
+			return
+		default:
+		}
 		mnemonic := strings.Split(s.appConfig.Mnemonic, " ")
 		if err := wallet.CreateWallet(
 			ctx, mnemonic, s.appConfig.Password,
 		); err != nil {
 			attempts++
 			s.warn(err, "failed to auto init, retrying...")
-			time.Sleep(100 * time.Millisecond)
+			timer := time.NewTimer(100 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-s.chCloseStreamConnections:
+				timer.Stop()
+				return
+			}
 			continue
 		}
 		s.log("wallet auto initialized")

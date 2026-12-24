@@ -34,6 +34,9 @@ type service struct {
 
 	quit     chan struct{}
 	stopOnce sync.Once
+	stopped  bool
+	bgWG     sync.WaitGroup
+	saveMu   sync.Mutex
 	// tip, when set, gives the node's tip height in place of the headers repository (tests)
 	tip func() (uint32, error)
 	// checkpoints: each account's scanned height as the last run saved it (CheckpointFile)
@@ -134,13 +137,33 @@ func NewElementsScanner(args ServiceArgs) (ports.BlockchainScanner, error) {
 // Start saves each account's scanned height every minute (CheckpointFile), and once more at
 // Stop. Each account's scanner follows the node's tip by itself.
 func (s *service) Start() {
-	if s.args.CheckpointFile != "" {
+	s.lock.Lock()
+	if s.stopped {
+		s.lock.Unlock()
+		return
+	}
+	if s.quit == nil {
+		s.quit = make(chan struct{})
+	}
+	quit := s.quit
+	startCheckpoints := s.args.CheckpointFile != ""
+	startRebroadcast := s.rebroadcast != nil && s.rpcClient != nil
+	if startCheckpoints {
+		s.bgWG.Add(1)
+	}
+	if startRebroadcast {
+		s.bgWG.Add(1)
+	}
+	s.lock.Unlock()
+
+	if startCheckpoints {
 		go func() {
+			defer s.bgWG.Done()
 			t := time.NewTicker(time.Minute)
 			defer t.Stop()
 			for {
 				select {
-				case <-s.quit:
+				case <-quit:
 					return
 				case <-t.C:
 					s.saveCheckpoints()
@@ -148,17 +171,18 @@ func (s *service) Start() {
 			}
 		}()
 	}
-	if s.rebroadcast != nil && s.rpcClient != nil {
+	if startRebroadcast {
 		interval := s.rebroadcastInterval
 		if interval <= 0 {
 			interval = defaultRebroadcastInterval
 		}
 		go func() {
+			defer s.bgWG.Done()
 			t := time.NewTicker(interval)
 			defer t.Stop()
 			for {
 				select {
-				case <-s.quit:
+				case <-quit:
 					return
 				case <-t.C:
 					s.ReconcileBroadcasts()
@@ -169,12 +193,43 @@ func (s *service) Start() {
 }
 
 func (s *service) Stop() {
-	s.saveCheckpoints()
 	s.stopOnce.Do(func() {
-		if s.quit != nil {
-			close(s.quit)
+		s.lock.Lock()
+		s.stopped = true
+		quit := s.quit
+		scanners := make([]*scannerService, 0, len(s.scanners))
+		for _, sc := range s.scanners {
+			if sc != nil {
+				scanners = append(scanners, sc)
+			}
 		}
+		s.lock.Unlock()
+
+		if quit != nil {
+			close(quit)
+		}
+		s.rpcClient.close()
+
+		var wg sync.WaitGroup
+		for _, sc := range scanners {
+			wg.Add(1)
+			go func(sc *scannerService) {
+				defer wg.Done()
+				sc.stop()
+			}(sc)
+		}
+		wg.Wait()
+		s.bgWG.Wait()
+		s.saveCheckpoints()
 	})
+}
+
+// SaveCheckpoints persists every account's safe checkpoint height to disk.
+// Calling it after account listeners have finished draining advances saved
+// checkpoints past reports persisted during shutdown while still capping at
+// any unacknowledged or failed coin report height.
+func (s *service) SaveCheckpoints() {
+	s.saveCheckpoints()
 }
 
 // checkpointMargin is how far below its saved height an account resumes: a reorg of the
@@ -203,15 +258,19 @@ func (s *service) saveCheckpoints() {
 	if s.args.CheckpointFile == "" {
 		return
 	}
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
 	s.lock.Lock()
 	if s.checkpoints == nil {
 		s.checkpoints = map[string]uint32{}
 	}
 	for name, sc := range s.scanners {
-		if p, ok := sc.svc.(interface{ LowestUnscanned() (uint32, bool) }); ok {
-			if h, ok := p.LowestUnscanned(); ok {
-				s.checkpoints[name] = h
-			}
+		if sc == nil {
+			continue
+		}
+		if h, ok := sc.checkpointHeight(); ok {
+			s.checkpoints[name] = h
 		}
 	}
 	out := make(map[string]uint32, len(s.checkpoints))
@@ -311,14 +370,16 @@ func (s *service) RestoreAccount(
 }
 
 func (s *service) StopWatchForAccount(accountName string) {
-	scannerSvc := s.getOrCreateScanner(accountName, 0)
-	scannerSvc.stop()
-	s.removeScanner(accountName)
 	// a deleted account's saved height goes with it: an account made later under the same name
 	// starts at its own birthday
 	s.lock.Lock()
+	sc := s.scanners[accountName]
+	delete(s.scanners, accountName)
 	delete(s.checkpoints, accountName)
 	s.lock.Unlock()
+	if sc != nil {
+		sc.stop()
+	}
 }
 
 func (s *service) GetUtxos(utxoList []domain.Utxo) ([]domain.Utxo, error) {
@@ -503,10 +564,13 @@ func (s *service) getOrCreateScanner(
 	if scannerSvc, ok := s.scanners[accountName]; ok {
 		// made before the account's birthday was known (by a caller that knows none): it
 		// takes the birthday now, so its watches start there and not at genesis
-		if startingBlock > 0 {
+		if !s.stopped && startingBlock > 0 {
 			scannerSvc.adoptBirthday(startingBlock, resumeHeight(s.checkpoints, accountName, startingBlock))
 		}
 		return scannerSvc
+	}
+	if s.stopped {
+		return newStoppedScannerSvc(accountName)
 	}
 
 	scannerSvc := newScannerSvc(
@@ -612,10 +676,16 @@ func (s *service) RecoveryTime(ctx context.Context, accounts []string) (int64, e
 	return oldest, nil
 }
 func (s *service) AcknowledgeRecovery(account string, persisted bool) {
-	s.lock.Lock()
+	s.AcknowledgeRecoveryForChannel(account, nil, persisted)
+}
+
+// AcknowledgeRecoveryForChannel releases the scanner's recovery barrier only
+// when ch matches the currently registered scanner for account.
+func (s *service) AcknowledgeRecoveryForChannel(account string, ch chan []*domain.Utxo, persisted bool) {
+	s.lock.RLock()
 	sc := s.scanners[account]
-	s.lock.Unlock()
-	if sc == nil {
+	s.lock.RUnlock()
+	if sc == nil || (ch != nil && sc.chUtxos != ch) {
 		return
 	}
 	select {
@@ -625,16 +695,38 @@ func (s *service) AcknowledgeRecovery(account string, persisted bool) {
 }
 
 func (s *service) AcknowledgeTransaction(account string, err error) {
-	s.lock.Lock()
+	s.AcknowledgeTransactionForChannel(account, nil, err)
+}
+
+// AcknowledgeTransactionForChannel releases the scanner's transaction delivery
+// barrier only when ch matches the currently registered scanner for account,
+// preventing a stale listener from acknowledging a replacement scanner.
+func (s *service) AcknowledgeTransactionForChannel(account string, ch chan *domain.Transaction, err error) {
+	s.lock.RLock()
 	sc := s.scanners[account]
-	s.lock.Unlock()
-	if sc == nil {
+	s.lock.RUnlock()
+	if sc == nil || (ch != nil && sc.chTxs != ch) {
 		return
 	}
 	select {
 	case sc.transactionAck <- err:
 	case <-sc.done:
 	}
+}
+
+// AcknowledgeUtxos records that the listener for account has finished handling
+// the oldest in-flight UTXO batch delivered on ch. Matching ch against the
+// current scanner prevents a late acknowledgment from a replaced watch from
+// releasing pending reports on a newer scanner with the same name. A non-nil
+// err pins checkpoints at or below that batch's block height.
+func (s *service) AcknowledgeUtxos(account string, ch chan []*domain.Utxo, err error) {
+	s.lock.RLock()
+	sc := s.scanners[account]
+	s.lock.RUnlock()
+	if sc == nil || (ch != nil && sc.chUtxos != ch) {
+		return
+	}
+	sc.acknowledgeUtxos(err)
 }
 
 // RecoveryHeight is the minimum completed height across every watched account.
