@@ -25,8 +25,45 @@ type service struct {
 	notify  *notify
 }
 
+// readRetryServiceConfig configures bounded gRPC retries with exponential
+// backoff strictly for safe, idempotent unary read RPCs when the wallet daemon
+// reports transient overload (RESOURCE_EXHAUSTED) or disconnects (UNAVAILABLE).
+// Mutating, address-deriving, signing, broadcasting, and coin-locking RPCs
+// (SelectUtxos, LockUtxos, Transfer, Mint, Burn, DeriveAddresses, SignPset,
+// BroadcastTransaction, etc.) are intentionally excluded so callers control
+// whether and how to retry them.
+const readRetryServiceConfig = `{
+  "methodConfig": [{
+    "name": [
+      {"service": "ocean.v1.AccountService", "method": "Balance"},
+      {"service": "ocean.v1.AccountService", "method": "ListUtxos"},
+      {"service": "ocean.v1.AccountService", "method": "ListAddresses"},
+      {"service": "ocean.v1.WalletService", "method": "Status"},
+      {"service": "ocean.v1.WalletService", "method": "GetInfo"},
+      {"service": "ocean.v1.TransactionService", "method": "GetTransaction"},
+      {"service": "ocean.v1.TransactionService", "method": "EstimateFees"},
+      {"service": "ocean.v1.RecoveryService", "method": "GetUtxos"}
+    ],
+    "retryPolicy": {
+      "maxAttempts": 4,
+      "initialBackoff": "0.2s",
+      "maxBackoff": "2s",
+      "backoffMultiplier": 2,
+      "retryableStatusCodes": ["RESOURCE_EXHAUSTED", "UNAVAILABLE"]
+    }
+  }]
+}`
+
+func walletDialOptions() []grpc.DialOption {
+	return []grpc.DialOption{
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDisableServiceConfig(),
+		grpc.WithDefaultServiceConfig(readRetryServiceConfig),
+	}
+}
+
 func NewService(addr string) (ports.WalletService, error) {
-	conn, err := grpc.Dial(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.Dial(addr, walletDialOptions()...)
 	if err != nil {
 		return nil, err
 	}

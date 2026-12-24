@@ -96,7 +96,9 @@ const (
 	// coins or addresses, a coin selection, a spend) run at once; more wait their turn.
 	RequestsParallelKey = "REQUESTS_PARALLEL"
 	// RequestWaitSecondsKey is the longest such a request waits for its turn, and a write of the
-	// wallet for the one before it; then it is refused with an error the client retries.
+	// wallet for the one before it; then it is refused (RESOURCE_EXHAUSTED for bounded heavy
+	// requests, ErrWalletBusy for wallet writes). Idempotent read RPCs are retried with bounded
+	// backoff by ocean-wallet clients; mutating and coin-locking RPCs are left to callers.
 	RequestWaitSecondsKey = "REQUEST_WAIT_SECONDS"
 	// RebuildAccountIndexKey makes the badger store index each account's unspent coins again
 	// when it opens. Set it for the one start that follows a run of a build without the
