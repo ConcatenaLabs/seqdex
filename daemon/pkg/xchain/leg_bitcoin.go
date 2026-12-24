@@ -302,6 +302,9 @@ func (l *BitcoinLeg) VerifyFundedHTLCScript(
 	if value != wantAmount {
 		return nil, fmt.Errorf("%w: btc-leg value %d != quoted %d", ErrBTCLegInvalid, value, wantAmount)
 	}
+	if minConf < 0 {
+		return nil, fmt.Errorf("%w: minConf %d is negative", ErrBTCLegInvalid, minConf)
+	}
 	if confirmations < minConf {
 		return nil, fmt.Errorf("%w: btc-leg has %d confirmations, need %d", ErrBTCLegUnconfirmed, confirmations, minConf)
 	}

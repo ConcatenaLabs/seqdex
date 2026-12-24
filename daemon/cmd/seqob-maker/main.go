@@ -194,7 +194,7 @@ func main() {
 	xseqWallet := flag.String("xseq-wallet", "", "cross: Sequentia node wallet funding the asset leg")
 	btcDelta := flag.Uint("btc-locktime-delta", 180, "cross: T_btc = parent tip + this (longer leg in time; ~30h). 180 clears the LSP payer-bridge fund gate for T_seq=240 (B1 floor ~150, B3 ceiling ~192); see RunMakerForward's BtcLocktimeDelta comment")
 	seqDelta := flag.Uint("seq-locktime-delta", 240, "cross: T_seq = SEQ tip + this (shorter leg in time; ~2h — must cover the taker's real parent confirmation, or takers refuse the terms)")
-	minBTCConf := flag.Int("min-btc-conf", 1, "confirmations required on a counterparty BTC leg (default 1). Cross-chain refuses 0 unless -allow-zero-conf. Sub-asset honors an explicit 0. Restricted floors anything below 2.")
+	minBTCConf := flag.Int("min-btc-conf", 1, "confirmations required on a counterparty BTC leg (default 1; subasset defaults to 2 and refuses values below 2). Cross-chain refuses 0 unless -allow-zero-conf. Restricted floors anything below 2.")
 	allowZeroConf := flag.Bool("allow-zero-conf", false, "cross only: allow -min-btc-conf 0, accepting the counterparty BTC leg from the mempool. Set only for a trusted, configured LSP that already holds the other leg.")
 	spendFee := flag.Uint64("spend-fee", 1000, "cross: HTLC spend fee target in native sats (converted per-asset via the fee market)")
 	btcFeeRate := flag.Float64("btc-fee-rate", 0, "cross: the least sat/vB a BTC HTLC funding, claim or refund pays; it pays the live going rate, never under this (0: the chain's floor)")
@@ -217,6 +217,12 @@ func main() {
 	rfaPerVb := flag.Uint64("rfa-per-vb", 2, "restricted: the Sequentia fee rate in reference atoms per vbyte")
 	minLot := flag.Uint64("min-lot", 0, "gated: the least a fill takes, in base atoms (0 = the whole order)")
 	flag.Parse()
+	minBTCConfSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "min-btc-conf" {
+			minBTCConfSet = true
+		}
+	})
 	// Secrets and RPC URLs may come from the environment instead of the command line,
 	// where `ps` shows them to every user on the box: SEQOB_MAKER_PRIV, SEQOB_BTC_RPC,
 	// SEQOB_XSEQ_RPC, SEQOB_NODE_RPC. A flag given explicitly wins.
@@ -305,6 +311,10 @@ func main() {
 	}
 
 	if subasset {
+		subMinConf, err := resolveSubAssetMinBTCConf(*minBTCConf, minBTCConfSet, *allowZeroConf)
+		if err != nil {
+			fatal("%v", err)
+		}
 		runSubAssetMaker(subAssetMakerConfig{
 			relay: *relay, makerKey: makerKey, makerPubHex: makerPubHex,
 			makerPubKey: makerKey.PubKey().SerializeCompressed(),
@@ -314,7 +324,7 @@ func main() {
 			// Mixed same-chain (rails 7/8): -quote-asset makes the on-chain leg an
 			// HTLC on that Sequentia asset (via -xseq-rpc/-xseq-wallet), no bitcoind.
 			quoteAsset: *quoteAsset, seqRPCURL: *xseqRPCURL, seqWallet: *xseqWallet,
-			assetLnSock: *assetLnSocket, btcDelta: uint32(*btcDelta), minBTCConf: *minBTCConf,
+			assetLnSock: *assetLnSocket, btcDelta: uint32(*btcDelta), minBTCConf: subMinConf,
 			spendFee: *spendFee, holdTimeout: *holdTimeout, requote: *requote,
 			stateDir: *xstateDir,
 		})

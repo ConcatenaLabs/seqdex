@@ -430,7 +430,10 @@ one; the relay grants makers no special standing. Its settlement modes:
   on-chain and receives the asset over LN; `subasset-sell`: the reverse. Need
   `-asset-ln-socket` plus `-btc-rpc`/`-btc-wallet`/`-btc-chain`; with
   `-quote-asset` the on-chain leg becomes an HTLC on that Sequentia asset
-  (via `-xseq-rpc`/`-xseq-wallet`) and no bitcoind is involved.
+  (via `-xseq-rpc`/`-xseq-wallet`) and no bitcoind is involved. In `-mode
+  subasset`, `-min-btc-conf` defaults to 2 and refuses values below 2: the
+  Lightning leg carries no on-chain proof of the BTC lock, so the maker requires
+  at least two confirmations before paying.
 
 `-requote` (cross, lightning, pureln, sub-asset) re-posts a fresh offer under
 the same id after each settled fill. Without it the maker exits once its offer

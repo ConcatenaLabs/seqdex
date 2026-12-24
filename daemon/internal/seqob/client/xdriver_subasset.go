@@ -251,7 +251,7 @@ type MakerSubAssetParams struct {
 	BtcAmount        uint64        // sats the taker locks on-chain (the maker receives)
 	AssetAmount      uint64        // asset atoms the maker pays over Lightning
 	BtcLocktime      uint32        // T_btc: the CLTV height for the taker's BTC refund branch
-	MinBTCConf       int           // confirmations required on the taker's BTC leg (default 1)
+	MinBTCConf       int           // confirmations required on the taker's on-chain leg before paying over LN (must be >= MinBTCLegDepth)
 	MinClaimWindow   uint32        // reject if T_btc is within this many blocks of the tip (default 6)
 	MaxClaimWindow   uint32        // reject if T_btc is more than this many blocks past the tip (0 = no bound)
 	SpendFeeSats     uint64        // BTC HTLC claim fee target in native sats (default 1000)
@@ -324,6 +324,26 @@ func (p *MakerSubAssetParams) logf(f string, a ...interface{}) {
 	}
 }
 
+// ErrSubAssetMinBTCConf is returned when the sub-asset buy maker is configured
+// with fewer than MinBTCLegDepth confirmations on the taker's on-chain leg.
+// A Lightning leg has no on-chain script proof tying it to the Bitcoin block,
+// so confirmation depth is the protection against mempool replacement and
+// shallow reorgs.
+var ErrSubAssetMinBTCConf = errors.New("subasset maker requires at least 2 BTC confirmations")
+
+// ValidateSubAssetMinBTCConf validates the confirmation depth required on the
+// taker's on-chain leg before the sub-asset buy maker pays over Lightning.
+// Negative counts and depths below MinBTCLegDepth (2) are rejected.
+func ValidateSubAssetMinBTCConf(min int) (int, error) {
+	if min < 0 {
+		return 0, fmt.Errorf("subasset maker: min btc confirmations %d is negative", min)
+	}
+	if min < MinBTCLegDepth {
+		return 0, fmt.Errorf("%w (got %d)", ErrSubAssetMinBTCConf, min)
+	}
+	return min, nil
+}
+
 // RunMakerSubAsset executes the sub-asset handshake as the maker: advertise terms
 // (BTC claim pubkey + T_btc + amounts + asset LN node id), receive the taker's
 // funded BTC HTLC + asset hold invoice, verify the BTC leg, pay the asset invoice
@@ -333,12 +353,14 @@ func RunMakerSubAsset(p MakerSubAssetParams, in <-chan []byte, send XcSend) (*Ma
 	if p.NewMakerOps == nil || p.Crypter == nil {
 		return nil, fmt.Errorf("subasset maker: NewMakerOps and Crypter are required")
 	}
-	// MinBTCConf 0 is honored explicitly (0-conf: the maker fronts the Bitcoin
-	// reorg risk, like the submarine's max-0conf LP-fronting); only a negative
-	// value falls back to the safe 1-conf default.
-	if p.MinBTCConf < 0 {
-		p.MinBTCConf = 1
+	// A Lightning payment carries no on-chain script proof of the BTC lock, so
+	// the taker's funding leg must be buried at least MinBTCLegDepth (2) blocks
+	// before the maker pays. Refuse 0-conf, 1-conf, and negative counts fail-closed.
+	minConf, err := ValidateSubAssetMinBTCConf(p.MinBTCConf)
+	if err != nil {
+		return nil, err
 	}
+	p.MinBTCConf = minConf
 	if p.MinClaimWindow == 0 {
 		p.MinClaimWindow = 6
 	}
@@ -417,6 +439,10 @@ func RunMakerSubAsset(p MakerSubAssetParams, in <-chan []byte, send XcSend) (*Ma
 		return res, fmt.Errorf("subasset maker: take %d > offer %d", takeAsset, p.AssetAmount)
 	}
 	wantBtc := ProportionalBtc(p.BtcAmount, takeAsset, p.AssetAmount)
+	if funded.Leg.Amount != wantBtc {
+		sendXcFail(p.Crypter, send, "amount_mismatch", "btc leg amount != proportional quote")
+		return res, fmt.Errorf("subasset maker: btc leg %d != required %d (take %d of %d)", funded.Leg.Amount, wantBtc, takeAsset, p.AssetAmount)
+	}
 
 	// Now that the taker's H is known, bind the settlement engine: the BTC-leg
 	// swap embeds H so VerifyBTCLeg/ClaimBTCLeg recompute and match it.
@@ -430,29 +456,33 @@ func RunMakerSubAsset(p MakerSubAssetParams, in <-chan []byte, send XcSend) (*Ma
 	tBtc := funded.Leg.Locktime
 
 	// 3. Verify the on-chain BTC HTLC (H, claim=maker, refund=taker, amount, confs).
-	//    The taker announces the instant ITS node sees MinBTCConf; ours can lag by
-	//    propagation, so poll: only a proven-INVALID leg is terminal.
+	//    The taker may announce before our node sees MinBTCConf confirmations, so
+	//    poll until the required depth is reached: only a proven-INVALID leg is terminal.
 	var verified *xchain.VerifiedBTCLeg
 	verifyDeadline := time.Now().Add(p.Timing.SeqLockWait)
 	for {
 		verified, err = ops.VerifyBTCLeg(hashH, claimKey.PubKey(), takerRefundPub, script,
-			tBtc, funded.Leg.Txid, funded.Leg.Vout, funded.Leg.Amount, p.MinBTCConf)
+			tBtc, funded.Leg.Txid, funded.Leg.Vout, wantBtc, p.MinBTCConf)
 		if err == nil {
-			break
+			if verified == nil || verified.Leg == nil || verified.Leg.Funded == nil {
+				err = fmt.Errorf("%w: VerifyBTCLeg returned empty leg", xchain.ErrBTCLegInvalid)
+			} else if verified.Leg.Funded.Amount != wantBtc {
+				err = fmt.Errorf("%w: verified btc leg %d != required %d", xchain.ErrBTCLegInvalid, verified.Leg.Funded.Amount, wantBtc)
+			} else if verified.Confirmations < p.MinBTCConf {
+				err = fmt.Errorf("%w: btc-leg has %d confirmations, need %d", xchain.ErrBTCLegUnconfirmed, verified.Confirmations, p.MinBTCConf)
+			} else {
+				break
+			}
 		}
 		// A proven-INVALID leg is terminal; unconfirmed / not-yet-visible is polled
-		// out until the deadline (the taker announces the instant ITS node sees the
-		// confs; ours can lag by propagation).
+		// out until the deadline (the taker may announce before our node sees the
+		// required confirmations).
 		if errors.Is(err, xchain.ErrBTCLegInvalid) || time.Now().After(verifyDeadline) {
 			sendXcFail(p.Crypter, send, "btc_leg_invalid", err.Error())
 			return res, err
 		}
 		p.logf("subasset maker: BTC leg %s not yet verifiable, retrying: %v", funded.Leg.Txid, err)
 		time.Sleep(p.Timing.Poll)
-	}
-	if funded.Leg.Amount != wantBtc {
-		sendXcFail(p.Crypter, send, "amount_mismatch", "btc leg amount != proportional quote")
-		return res, fmt.Errorf("subasset maker: btc leg %d != required %d (take %d of %d)", funded.Leg.Amount, wantBtc, takeAsset, p.AssetAmount)
 	}
 
 	// 4. Claim-window guard: never pay the asset unless T_btc is far enough out to
@@ -463,7 +493,7 @@ func RunMakerSubAsset(p MakerSubAssetParams, in <-chan []byte, send XcSend) (*Ma
 		sendXcFail(p.Crypter, send, "btc_tip", err.Error())
 		return res, fmt.Errorf("subasset maker: btc tip: %w", err)
 	}
-	if tBtc <= uint32(tip) || tBtc-uint32(tip) < p.MinClaimWindow {
+	if tip < 0 || tBtc <= uint32(tip) || tBtc-uint32(tip) < p.MinClaimWindow {
 		sendXcFail(p.Crypter, send, "claim_window", "T_btc too close to tip to safely claim")
 		return res, fmt.Errorf("subasset maker: T_btc %d within %d of tip %d; not paying", tBtc, p.MinClaimWindow, tip)
 	}
@@ -473,7 +503,8 @@ func RunMakerSubAsset(p MakerSubAssetParams, in <-chan []byte, send XcSend) (*Ma
 		sendXcFail(p.Crypter, send, "claim_window", "T_btc too far in the future")
 		return res, fmt.Errorf("subasset maker: T_btc %d exceeds tip %d + max %d; not paying", tBtc, tip, p.MaxClaimWindow)
 	}
-	p.logf("subasset maker: BTC HTLC %s verified (%d sats, T_btc=%d, tip=%d); paying asset over LN", funded.Leg.Txid, p.BtcAmount, tBtc, tip)
+	p.logf("subasset maker: BTC HTLC %s verified (%d sats, confs=%d/%d, T_btc=%d, tip=%d); paying asset over LN",
+		funded.Leg.Txid, wantBtc, verified.Confirmations, p.MinBTCConf, tBtc, tip)
 
 	if err := sendXc(&XcMsg{Type: XcSubAsBtcVerified, HashH: funded.HashH}, p.Crypter, send); err != nil {
 		return res, err
@@ -544,7 +575,7 @@ type TakerSubAssetParams struct {
 	Crypter      *Crypter
 	BtcAmount    uint64      // sats to lock on-chain (must match the offer)
 	AssetAmount  uint64      // asset atoms to receive over LN (must match the offer)
-	MinBTCConf   int         // confs to wait on our own BTC leg before announcing (default 1)
+	MinBTCConf   int         // confs to wait on our own BTC leg before announcing (0 = announce immediately; negative defaults to MinBTCLegDepth)
 	SpendFeeSats uint64      // BTC HTLC refund fee target in native sats (default 1000)
 	BtcRefundKey *xchain.Key // reclaims the BTC HTLC after T_btc (minted if nil)
 	Preimage     []byte      // 32-byte secret P (minted if nil). IGNORED in external-invoice mode.
@@ -606,11 +637,11 @@ func RunTakerSubAsset(p TakerSubAssetParams, send XcSend, recv XcRecv) (*TakerSu
 	if p.Ops == nil || p.Crypter == nil {
 		return nil, fmt.Errorf("subasset taker: Ops and Crypter are required")
 	}
-	// MinBTCConf 0 is honored explicitly (0-conf: the maker fronts the Bitcoin
-	// reorg risk, like the submarine's max-0conf LP-fronting); only a negative
-	// value falls back to the safe 1-conf default.
+	// MinBTCConf 0 is honored on the taker (a wallet/LSP may announce its own
+	// funding immediately and let the maker enforce its confirmation floor);
+	// a negative value falls back to MinBTCLegDepth.
 	if p.MinBTCConf < 0 {
-		p.MinBTCConf = 1
+		p.MinBTCConf = MinBTCLegDepth
 	}
 	if p.SpendFeeSats == 0 {
 		p.SpendFeeSats = 1000
