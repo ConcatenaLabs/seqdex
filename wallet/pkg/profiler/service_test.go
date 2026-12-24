@@ -205,3 +205,52 @@ func TestProfilerOccupiedPortLogsErrorWithoutStartupMessage(t *testing.T) {
 	// Stop after failed Start must not panic.
 	svc.Stop()
 }
+
+func TestProfilerIncludesExtraStatsInPeriodicLog(t *testing.T) {
+	datadir := t.TempDir()
+	var svc *ProfilerService
+	var mu sync.Mutex
+	var logs []string
+
+	for attempt := 0; attempt < 16; attempt++ {
+		ln, port := reservePortInRange(t)
+		require.NoError(t, ln.Close())
+
+		candidate, err := NewService(ServiceOpts{
+			Port:          port,
+			StatsInterval: 20 * time.Millisecond,
+			Datadir:       datadir,
+			ExtraStats: func() string {
+				return "heavy requests running: 2/16, waiting: 3, refused: 4, abandoned: 1"
+			},
+		})
+		require.NoError(t, err)
+		candidate.log = func(_ log.Level, format string, a ...interface{}) {
+			mu.Lock()
+			logs = append(logs, fmt.Sprintf(format, a...))
+			mu.Unlock()
+		}
+		if err := candidate.Start(); err != nil {
+			if strings.Contains(err.Error(), "address already in use") {
+				continue
+			}
+			require.NoError(t, err)
+		}
+		svc = candidate
+		break
+	}
+	require.NotNil(t, svc)
+	defer svc.Stop()
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, line := range logs {
+			if strings.Contains(line, "total allocated:") &&
+				strings.Contains(line, "heavy requests running: 2/16, waiting: 3, refused: 4, abandoned: 1") {
+				return true
+			}
+		}
+		return false
+	}, 2*time.Second, 10*time.Millisecond)
+}

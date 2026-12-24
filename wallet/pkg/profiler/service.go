@@ -29,6 +29,9 @@ type ServiceOpts struct {
 	Port          int
 	StatsInterval time.Duration
 	Datadir       string
+	// ExtraStats, when set, returns additional key-value metrics appended to
+	// each periodic statistics log line.
+	ExtraStats func() string
 }
 
 func (o ServiceOpts) validate() error {
@@ -243,14 +246,22 @@ func (s *ProfilerService) printMemoryStatistics() {
 	countMalloc := memStats.Mallocs
 	countFrees := memStats.Frees
 
+	extra := ""
+	if s.opts.ExtraStats != nil {
+		if suffix := s.opts.ExtraStats(); suffix != "" {
+			extra = ", " + suffix
+		}
+	}
+
 	s.log(
 		log.DebugLevel,
 		"total allocated: %.3fGB, heap allocated: %.3fGB, "+
-			"allocated objects count: %v, freed objects count: %v",
+			"allocated objects count: %v, freed objects count: %v%s",
 		toGigabytes(bytesTotalAllocated),
 		toGigabytes(bytesHeapAllocated),
 		countMalloc,
 		countFrees,
+		extra,
 	)
 }
 
