@@ -29,6 +29,9 @@ var (
 )
 
 type walletRepositoryPg struct {
+	done             chan struct{}
+	closeOnce        sync.Once
+	closed           bool
 	pgxPool          *pgxpool.Pool
 	querier          *queries.Queries
 	chLock           *sync.Mutex
@@ -42,6 +45,7 @@ func NewWalletRepositoryPgImpl(pgxPool *pgxpool.Pool) domain.WalletRepository {
 
 func newWalletRepositoryPgImpl(pgxPool *pgxpool.Pool) *walletRepositoryPg {
 	return &walletRepositoryPg{
+		done:             make(chan struct{}),
 		pgxPool:          pgxPool,
 		querier:          queries.New(pgxPool),
 		chLock:           &sync.Mutex{},
@@ -353,7 +357,19 @@ func (w *walletRepositoryPg) publishEvent(event domain.WalletEvent) {
 	w.chLock.Lock()
 	defer w.chLock.Unlock()
 
-	w.chEvents <- event
+	if w.closed {
+		return
+	}
+	select {
+	case <-w.done:
+		return
+	default:
+	}
+	select {
+	case <-w.done:
+		return
+	case w.chEvents <- event:
+	}
 	// send over channel without blocking in case nobody is listening.
 	select {
 	case w.externalChEvents <- event:
@@ -362,8 +378,14 @@ func (w *walletRepositoryPg) publishEvent(event domain.WalletEvent) {
 }
 
 func (w *walletRepositoryPg) close() {
-	close(w.chEvents)
-	close(w.externalChEvents)
+	w.closeOnce.Do(func() {
+		close(w.done)
+		w.chLock.Lock()
+		w.closed = true
+		close(w.chEvents)
+		close(w.externalChEvents)
+		w.chLock.Unlock()
+	})
 }
 
 // getWallet recreates wallet based on 3 tables: wallet, account, account_script_info

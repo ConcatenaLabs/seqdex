@@ -15,6 +15,9 @@ type utxoInmemoryStore struct {
 }
 
 type utxoRepository struct {
+	done             chan struct{}
+	closeOnce        sync.Once
+	closed           bool
 	store            *utxoInmemoryStore
 	chEvents         chan domain.UtxoEvent
 	externalChEvents chan domain.UtxoEvent
@@ -27,6 +30,7 @@ func NewUtxoRepository() domain.UtxoRepository {
 
 func newUtxoRepository() *utxoRepository {
 	return &utxoRepository{
+		done: make(chan struct{}),
 		store: &utxoInmemoryStore{
 			utxosByAccount: make(map[string][]domain.UtxoKey),
 			utxos:          make(map[string]*domain.Utxo),
@@ -436,7 +440,19 @@ func (r *utxoRepository) publishEvent(event domain.UtxoEvent) {
 	r.chLock.Lock()
 	defer r.chLock.Unlock()
 
-	r.chEvents <- event
+	if r.closed {
+		return
+	}
+	select {
+	case <-r.done:
+		return
+	default:
+	}
+	select {
+	case <-r.done:
+		return
+	case r.chEvents <- event:
+	}
 	// send over channel without blocking in case nobody is listening.
 	select {
 	case r.externalChEvents <- event:
@@ -453,6 +469,12 @@ func (r *utxoRepository) reset() {
 }
 
 func (r *utxoRepository) close() {
-	close(r.chEvents)
-	close(r.externalChEvents)
+	r.closeOnce.Do(func() {
+		close(r.done)
+		r.chLock.Lock()
+		r.closed = true
+		close(r.chEvents)
+		close(r.externalChEvents)
+		r.chLock.Unlock()
+	})
 }

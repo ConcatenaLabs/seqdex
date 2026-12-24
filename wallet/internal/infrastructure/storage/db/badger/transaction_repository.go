@@ -14,6 +14,7 @@ import (
 type transactionRepository struct {
 	done             chan struct{}
 	closeOnce        sync.Once
+	closed           bool
 	store            *badgerhold.Store
 	chEvents         chan domain.TransactionEvent
 	externalChEvents chan domain.TransactionEvent
@@ -171,6 +172,9 @@ func (r *transactionRepository) publishEvent(event domain.TransactionEvent) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
+	if r.closed {
+		return
+	}
 	select {
 	case <-r.done:
 		return
@@ -200,10 +204,13 @@ func (r *transactionRepository) close() {
 		// while no publisher can send. Late publications observe done and leave.
 		close(r.done)
 		r.lock.Lock()
+		r.closed = true
 		close(r.chEvents)
 		close(r.externalChEvents)
 		r.lock.Unlock()
-		r.store.Close()
+		if r.store != nil {
+			_ = r.store.Close()
+		}
 	})
 }
 

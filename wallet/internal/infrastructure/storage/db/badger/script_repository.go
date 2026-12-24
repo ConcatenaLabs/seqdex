@@ -12,9 +12,12 @@ import (
 )
 
 type scriptRepository struct {
-	store    *badgerhold.Store
-	chEvents chan domain.ExternalScriptEvent
-	lock     *sync.Mutex
+	done      chan struct{}
+	closeOnce sync.Once
+	closed    bool
+	store     *badgerhold.Store
+	chEvents  chan domain.ExternalScriptEvent
+	lock      *sync.Mutex
 
 	log func(format string, a ...interface{})
 }
@@ -34,7 +37,13 @@ func newExternalScriptRepository(
 		format = fmt.Sprintf("script repository: %s", format)
 		log.Debugf(format, a...)
 	}
-	return &scriptRepository{store, chEvents, lock, logFn}
+	return &scriptRepository{
+		done:     make(chan struct{}),
+		store:    store,
+		chEvents: chEvents,
+		lock:     lock,
+		log:      logFn,
+	}
 }
 
 func (r *scriptRepository) AddScript(
@@ -145,8 +154,20 @@ func (r *scriptRepository) publishEvent(event domain.ExternalScriptEvent) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
+	if r.closed {
+		return
+	}
+	select {
+	case <-r.done:
+		return
+	default:
+	}
 	r.log("publish event %s", event.EventType)
-	r.chEvents <- event
+	select {
+	case <-r.done:
+		return
+	case r.chEvents <- event:
+	}
 }
 
 func (r *scriptRepository) reset() {
@@ -154,5 +175,14 @@ func (r *scriptRepository) reset() {
 }
 
 func (r *scriptRepository) close() {
-	r.store.Close()
+	r.closeOnce.Do(func() {
+		close(r.done)
+		r.lock.Lock()
+		r.closed = true
+		close(r.chEvents)
+		r.lock.Unlock()
+		if r.store != nil {
+			_ = r.store.Close()
+		}
+	})
 }

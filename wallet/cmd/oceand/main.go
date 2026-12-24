@@ -81,8 +81,9 @@ func main() {
 			log.WithError(err).Fatal("profiler: error while starting")
 		}
 
-		profilerSvc.Start()
-		defer profilerSvc.Stop()
+		if err := profilerSvc.Start(); err == nil {
+			defer profilerSvc.Stop()
+		}
 	}
 
 	bcScannerConfig := buildScannerConfig()

@@ -11,10 +11,13 @@ import (
 )
 
 type scriptRepositoryPg struct {
-	pgxPool  *pgxpool.Pool
-	querier  *queries.Queries
-	chLock   *sync.Mutex
-	chEvents chan domain.ExternalScriptEvent
+	done      chan struct{}
+	closeOnce sync.Once
+	closed    bool
+	pgxPool   *pgxpool.Pool
+	querier   *queries.Queries
+	chLock    *sync.Mutex
+	chEvents  chan domain.ExternalScriptEvent
 }
 
 func NewExternalScriptRepositoryPgImpl(pgxPool *pgxpool.Pool) domain.ExternalScriptRepository {
@@ -23,6 +26,7 @@ func NewExternalScriptRepositoryPgImpl(pgxPool *pgxpool.Pool) domain.ExternalScr
 
 func newExternalScriptRepositoryPgImpl(pgxPool *pgxpool.Pool) *scriptRepositoryPg {
 	return &scriptRepositoryPg{
+		done:     make(chan struct{}),
 		pgxPool:  pgxPool,
 		querier:  queries.New(pgxPool),
 		chLock:   &sync.Mutex{},
@@ -86,10 +90,30 @@ func (r *scriptRepositoryPg) publishEvent(event domain.ExternalScriptEvent) {
 	r.chLock.Lock()
 	defer r.chLock.Unlock()
 
-	r.chEvents <- event
+	if r.closed {
+		return
+	}
+	select {
+	case <-r.done:
+		return
+	default:
+	}
+	select {
+	case <-r.done:
+		return
+	case r.chEvents <- event:
+	}
 }
 
-func (r *scriptRepositoryPg) close() {}
+func (r *scriptRepositoryPg) close() {
+	r.closeOnce.Do(func() {
+		close(r.done)
+		r.chLock.Lock()
+		r.closed = true
+		close(r.chEvents)
+		r.chLock.Unlock()
+	})
+}
 
 func (r *scriptRepositoryPg) getScripts(
 	ctx context.Context,

@@ -13,9 +13,12 @@ type scriptInmemoryStore struct {
 }
 
 type scriptRepository struct {
-	store    *scriptInmemoryStore
-	chEvents chan domain.ExternalScriptEvent
-	chLock   *sync.Mutex
+	done      chan struct{}
+	closeOnce sync.Once
+	closed    bool
+	store     *scriptInmemoryStore
+	chEvents  chan domain.ExternalScriptEvent
+	chLock    *sync.Mutex
 }
 
 func NewExternalScriptRepository() domain.ExternalScriptRepository {
@@ -24,6 +27,7 @@ func NewExternalScriptRepository() domain.ExternalScriptRepository {
 
 func newExternalScriptRepository() *scriptRepository {
 	return &scriptRepository{
+		done: make(chan struct{}),
 		store: &scriptInmemoryStore{
 			scripts: make(map[string]domain.AddressInfo),
 			lock:    &sync.RWMutex{},
@@ -124,7 +128,19 @@ func (r *scriptRepository) publishEvent(event domain.ExternalScriptEvent) {
 	r.chLock.Lock()
 	defer r.chLock.Unlock()
 
-	r.chEvents <- event
+	if r.closed {
+		return
+	}
+	select {
+	case <-r.done:
+		return
+	default:
+	}
+	select {
+	case <-r.done:
+		return
+	case r.chEvents <- event:
+	}
 }
 
 func (r *scriptRepository) reset() {
@@ -134,4 +150,12 @@ func (r *scriptRepository) reset() {
 	r.store.scripts = make(map[string]domain.AddressInfo)
 }
 
-func (r *scriptRepository) close() {}
+func (r *scriptRepository) close() {
+	r.closeOnce.Do(func() {
+		close(r.done)
+		r.chLock.Lock()
+		r.closed = true
+		close(r.chEvents)
+		r.chLock.Unlock()
+	})
+}

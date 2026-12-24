@@ -17,6 +17,7 @@ import (
 type utxoRepository struct {
 	done             chan struct{}
 	closeOnce        sync.Once
+	closed           bool
 	store            *badgerhold.Store
 	chEvents         chan domain.UtxoEvent
 	externalChEvents chan domain.UtxoEvent
@@ -739,6 +740,9 @@ func (r *utxoRepository) publishEvent(event domain.UtxoEvent) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
+	if r.closed {
+		return
+	}
 	select {
 	case <-r.done:
 		return
@@ -782,9 +786,12 @@ func (r *utxoRepository) close() {
 		// while no publisher can send. Late publications observe done and leave.
 		close(r.done)
 		r.lock.Lock()
+		r.closed = true
 		close(r.chEvents)
 		close(r.externalChEvents)
 		r.lock.Unlock()
-		r.store.Close()
+		if r.store != nil {
+			_ = r.store.Close()
+		}
 	})
 }

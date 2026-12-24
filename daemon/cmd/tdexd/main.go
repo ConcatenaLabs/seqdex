@@ -3,11 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"syscall"
 	"time"
 
@@ -23,6 +21,7 @@ import (
 	swap_parser "github.com/aejkcs50/seqdex/daemon/internal/infrastructure/swap-parser"
 	"github.com/aejkcs50/seqdex/daemon/internal/interfaces"
 	grpcinterface "github.com/aejkcs50/seqdex/daemon/internal/interfaces/grpc"
+	"github.com/aejkcs50/seqdex/daemon/pkg/profiler"
 	boltsecurestore "github.com/aejkcs50/seqdex/daemon/pkg/securestore/bolt"
 	"github.com/aejkcs50/seqdex/daemon/pkg/stats"
 	"github.com/shopspring/decimal"
@@ -57,11 +56,12 @@ func main() {
 	log.SetLevel(log.Level(logLevel))
 	domain.SwapParserManager = swap_parser.NewService()
 
-	// Profiler is enabled at url http://localhost:8024/debug/pprof/
+	// Profiler is enabled at url http://127.0.0.1:8024/debug/pprof/
 	if profilerEnabled {
-		runtime.SetBlockProfileRate(1)
-		//nolint
-		go http.ListenAndServe(":8024", nil)
+		if profilerSrv, err := profiler.Start(profiler.DefaultPort); err == nil {
+			log.RegisterExitHandler(profilerSrv.Stop)
+			defer profilerSrv.Stop()
+		}
 	}
 
 	// Init services to be used by those of the application layer.
