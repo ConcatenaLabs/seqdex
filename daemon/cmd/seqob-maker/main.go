@@ -271,7 +271,7 @@ func main() {
 		rc := restrictedMakerConfig{
 			cross: crossMakerConfig{relay: strings.TrimRight(*relay, "/"), makerKey: mk,
 				makerPubHex: hex.EncodeToString(mk.PubKey().SerializeCompressed()), asset: *base, side: *side,
-				assetAmt: *baseAmt, btcAmt: *quoteAmt, expiry: *expiry, offerID: *offerID,
+				assetAmt: *baseAmt, btcAmt: *quoteAmt, expiry: *expiry, minAnchor: uint32(*minAnchor), offerID: *offerID,
 				btcRPCURL: *btcRPCURL, btcWallet: *btcWallet, btcChainName: *btcChainName,
 				seqRPCURL: *xseqRPCURL, seqWallet: *xseqWallet, minBTCConf: *minBTCConf, spendFee: *spendFee,
 				stateDir: *xstateDir, btcFeeRate: *btcFeeRate},

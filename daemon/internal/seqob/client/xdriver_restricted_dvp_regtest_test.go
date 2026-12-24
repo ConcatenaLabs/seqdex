@@ -127,6 +127,7 @@ func TestRestrictedDvPRegtest(t *testing.T) {
 		tSend, tRecv, mIn, mSend, tc, mc := pipe(t)
 		md := dvp(maker, mc, 100, 20000000)
 		md.Wait = 5 * time.Second
+		md.FinalityWait = 30 * time.Second
 		var merr error
 		done := make(chan struct{})
 		go func() { _, merr = RunMakerRestrictedDvP(md, false, nil, mIn, mSend); close(done) }()

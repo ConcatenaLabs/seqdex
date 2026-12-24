@@ -25,13 +25,17 @@ package client
 //
 // The trade signals no replacement (restricted.Sequence): a reorg that
 // un-mines it returns it to the mempool, and it is mined again as agreed.
-// The seller's signatures carry an expiry the server enforces before it
-// broadcasts. The payer's do not, so a payer whose trade is not mined in time
-// spends its coin home; the trade can then never be mined. That spend is
-// refused while the payer's own mempool holds the trade, which may then
-// still be mined: the trade is reported pending (ErrDvPPending), never
-// failed. So is a trade broadcast and not yet contradicted by a spend of its
-// inputs in a block.
+// A trade is reported final only once its confirming block is certified and its
+// Bitcoin anchor is buried to MinAnchorDepth. The seller's signatures carry an
+// expiry the server enforces before it broadcasts. The payer's do not, so a
+// payer whose trade is not mined in time — or disappears from both chain and
+// mempool before finality — abandons it in the wallet and spends its coin home
+// (falling back to any accepted fee asset); the trade can then never be mined
+// once that respend is final. That spend is refused while the payer's own
+// mempool holds the trade, which may then still be mined: the trade is reported
+// pending (ErrDvPPending), never failed. So is a trade confirmed in a block
+// that is not yet final, or broadcast and not yet contradicted by a spend of
+// its inputs in a block.
 
 import (
 	"bytes"
@@ -48,6 +52,11 @@ var ErrDvPPending = errors.New("restricted trade pending")
 
 // dvpFeeVBytes is the size a trade's fee is reckoned for.
 const dvpFeeVBytes = 1200
+
+// DefaultDvPAnchorDepth is the Bitcoin blocks that must bury a restricted
+// trade's anchor (with its Sequentia block certified) before it is reported
+// final. Matches watcher.DefaultFinalAnchorDepth.
+const DefaultDvPAnchorDepth = 2
 
 const (
 	XcDvpRequest XcMsgType = "dvp_request"
@@ -68,9 +77,17 @@ type RestrictedDvP struct {
 	RfaPerVb uint64
 	// Expiry is how long the seller's signatures stay usable (default 5 min).
 	Expiry time.Duration
-	// Wait is how long the maker waits for the trade to be mined.
-	Wait   time.Duration
-	Timing XcTiming
+	// Wait is how long the maker waits for the trade (or its respend) to be mined.
+	Wait time.Duration
+	// FinalityWait is how long the maker waits, once the trade (or its respend)
+	// is confirmed in a block, for that block to be certified and its Bitcoin
+	// anchor buried to MinAnchorDepth.
+	FinalityWait time.Duration
+	// MinAnchorDepth is the Bitcoin anchor burial depth required alongside
+	// block certification before a trade (or its respend) is reported final
+	// (default DefaultDvPAnchorDepth).
+	MinAnchorDepth int64
+	Timing         XcTiming
 	Log    func(format string, args ...interface{})
 	// BeforeBroadcast, when set, runs on the taker just before it asks the
 	// policy server to broadcast (tests hold a trade there).
@@ -88,8 +105,19 @@ func (d *RestrictedDvP) defaults() error {
 	if d.Expiry == 0 {
 		d.Expiry = 5 * time.Minute
 	}
+	defaultWait := d.Wait == 0
 	if d.Wait == 0 {
 		d.Wait = d.Expiry + 10*time.Minute
+	}
+	if d.FinalityWait == 0 {
+		if defaultWait {
+			d.FinalityWait = 45 * time.Minute
+		} else {
+			d.FinalityWait = d.Wait
+		}
+	}
+	if d.MinAnchorDepth <= 0 {
+		d.MinAnchorDepth = DefaultDvPAnchorDepth
 	}
 	if d.Party == nil || d.Crypter == nil || d.Value == 0 || d.Price == 0 || d.AssetB == "" || d.RfaPerVb == 0 {
 		return errors.New("restricted trade: incomplete params")
@@ -283,63 +311,169 @@ func RunMakerRestrictedDvP(d *RestrictedDvP, sell bool, recv []byte, in <-chan [
 	return d.awaitTrade(u, txid, sell, mine)
 }
 
-// awaitTrade waits for a signed trade. Past the wait, a payer ends a trade
-// that is not mined by spending its coin home, and reports whichever of the
-// two is mined; a trade that may still be mined is reported pending, never
-// failed.
+// awaitTrade waits for a signed trade to become final (its confirming block
+// certified and its Bitcoin anchor buried to MinAnchorDepth). If a paying
+// maker's trade disappears from both chain and mempool before finality (e.g.
+// un-mined by a reorg and evicted from mempool), or is not mined in time, the
+// payer abandons it in the wallet and spends its coin home, reporting whichever
+// of the trade or respend becomes final; any trade that may still be mined or
+// is confirmed but not yet final is reported pending (ErrDvPPending), never
+// done and never failed.
 func (d *RestrictedDvP) awaitTrade(u *restricted.Unsigned, txid string, sell bool, mine []restricted.Coin) (string, error) {
 	p := d.Party
-	mined := func(id string) bool {
-		bh, err := p.Node.Chain.BlockHashOfTx(id)
-		return err == nil && bh != ""
+	sleepUntil := func(deadline time.Time) {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return
+		}
+		if d.Timing.Poll < rem {
+			rem = d.Timing.Poll
+		}
+		time.Sleep(rem)
 	}
+
 	seen := false
-	deadline := time.Now().Add(d.Wait)
-	for time.Now().Before(deadline) {
-		if mined(txid) {
+	seenInChain := false
+	initialDeadline := time.Now().Add(d.Wait)
+	var finalityDeadline time.Time
+	var lastStatus restricted.TxStatus
+	var lastErr error
+
+	for {
+		ts, err := p.Node.TxStatus(txid)
+		lastStatus, lastErr = ts, err
+		if err == nil {
+			if ts.InChain {
+				seen = true
+				if !seenInChain {
+					seenInChain = true
+					finalityDeadline = time.Now().Add(d.FinalityWait)
+					d.logf("trade %s confirmed in %s; waiting for certification and anchor depth %d", txid, ts.BlockHash, d.MinAnchorDepth)
+				}
+				if ts.Final(d.MinAnchorDepth) {
+					return txid, nil
+				}
+			} else if ts.InMempool {
+				seen = true
+			} else if seen && !sell {
+				// The trade was in a block or mempool and has disappeared from
+				// both (e.g. un-mined by a reorg and evicted from mempool). Do
+				// not wait out the deadline while the counterparty holds an
+				// option: abandon it in the wallet and respend our coin home.
+				d.logf("trade %s left chain and mempool before finality; respending coin home", txid)
+				break
+			}
+		}
+		deadline := initialDeadline
+		if seenInChain {
+			deadline = finalityDeadline
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		sleepUntil(deadline)
+	}
+
+	// Re-check once before acting so a just-finalized or still-confirmed block
+	// is never treated as unmined, and an RPC outage never triggers a blind respend.
+	if ts, err := p.Node.TxStatus(txid); err == nil {
+		lastStatus, lastErr = ts, nil
+		if ts.Final(d.MinAnchorDepth) {
 			return txid, nil
 		}
-		if p.Node.InMempool(txid) {
+		if ts.InChain {
+			return "", fmt.Errorf("%w: the trade %s is confirmed in %s (certified=%v, anchor depth %d of %d) and is not yet final",
+				ErrDvPPending, txid, ts.BlockHash, !ts.CertPresent || ts.Certified, ts.AnchorDepth, d.MinAnchorDepth)
+		}
+		if ts.InMempool {
 			seen = true
 		}
-		time.Sleep(d.Timing.Poll)
+	} else {
+		lastErr = err
+		return "", fmt.Errorf("%w: could not confirm final status of trade %s: %v", ErrDvPPending, txid, err)
 	}
-	if !sell {
+
+	if !sell && len(mine) > 0 {
+		// When the trade is definitively absent from both chain and mempool,
+		// mark it abandoned in the wallet so the wallet stops hiding its inputs
+		// and stops rebroadcasting it while we respend our coin home.
+		if lastErr == nil && !lastStatus.InChain && !lastStatus.InMempool {
+			if aerr := p.Node.AbandonTransaction(txid); aerr != nil {
+				d.logf("abandoning trade %s in wallet failed: %v", txid, aerr)
+			}
+		}
 		// The payer's signatures do not expire: spend its coin home, so the
 		// trade can never be mined. The trade signals no replacement, so the
 		// spend is refused while this node's mempool holds the trade, and the
 		// trade stays pending. Another node may still hold the trade and mine
-		// it first: report only what a block shows.
+		// it first: report only what a certified, anchor-buried block shows.
 		rt, rerr := p.Node.Respend(mine[0], d.FeeAsset, d.RfaPerVb, dvpFeeVBytes)
 		if rerr == nil {
-			end := time.Now().Add(d.Wait)
-			for time.Now().Before(end) {
-				if mined(txid) {
-					return txid, nil
+			d.logf("respent coin of trade %s home in %s; waiting for finality", txid, rt)
+			rtInitialDeadline := time.Now().Add(d.Wait)
+			var rtFinalityDeadline time.Time
+			rtSeenInChain := false
+			for {
+				if tsTx, errTx := p.Node.TxStatus(txid); errTx == nil {
+					if tsTx.Final(d.MinAnchorDepth) {
+						return txid, nil
+					}
+					if tsTx.InChain && !rtSeenInChain {
+						rtSeenInChain = true
+						rtFinalityDeadline = time.Now().Add(d.FinalityWait)
+					}
 				}
-				if mined(rt) {
-					return "", fmt.Errorf("the trade %s was not mined; its coin was respent home in %s, so it never can be", txid, rt)
+				if tsRt, errRt := p.Node.TxStatus(rt); errRt == nil {
+					if tsRt.Final(d.MinAnchorDepth) {
+						if tsTx, errTx := p.Node.TxStatus(txid); errTx == nil && !tsTx.InChain && !tsTx.InMempool {
+							_ = p.Node.AbandonTransaction(txid)
+						}
+						return "", fmt.Errorf("the trade %s was not mined; its coin was respent home in %s, so it never can be", txid, rt)
+					}
+					if tsRt.InChain && !rtSeenInChain {
+						rtSeenInChain = true
+						rtFinalityDeadline = time.Now().Add(d.FinalityWait)
+					}
 				}
-				time.Sleep(d.Timing.Poll)
+				end := rtInitialDeadline
+				if rtSeenInChain {
+					end = rtFinalityDeadline
+				}
+				if !time.Now().Before(end) {
+					break
+				}
+				sleepUntil(end)
 			}
-			return "", fmt.Errorf("%w: the trade %s was not mined, nor yet the respend %s of its coin; either may be", ErrDvPPending, txid, rt)
+			return "", fmt.Errorf("%w: the trade %s is not final, nor yet the respend %s of its coin; either may be", ErrDvPPending, txid, rt)
 		}
 		d.logf("respending the coin of trade %s failed: %v", txid, rerr)
 	}
-	if mined(txid) {
+
+	ts, err := p.Node.TxStatus(txid)
+	if err != nil {
+		return "", fmt.Errorf("%w: could not confirm final status of trade %s: %v", ErrDvPPending, txid, err)
+	}
+	if ts.Final(d.MinAnchorDepth) {
 		return txid, nil
 	}
-	if p.Node.InMempool(txid) || seen {
-		if spent, _ := p.Node.AnySpent(u); !spent {
+	if ts.InChain {
+		return "", fmt.Errorf("%w: the trade %s is confirmed in %s (certified=%v, anchor depth %d of %d) and is not yet final",
+			ErrDvPPending, txid, ts.BlockHash, !ts.CertPresent || ts.Certified, ts.AnchorDepth, d.MinAnchorDepth)
+	}
+	if ts.InMempool || seen {
+		if spent, serr := p.Node.AnySpent(u); serr != nil || !spent {
 			return "", fmt.Errorf("%w: the trade %s was broadcast and may still be mined; it is not failed", ErrDvPPending, txid)
 		}
 	}
 	if sell {
+		if seen {
+			return "", fmt.Errorf("the trade %s was not mined; an input was spent elsewhere", txid)
+		}
 		// The server refuses the trade from the expiry on, and it never
 		// broadcast it.
 		return "", fmt.Errorf("the trade %s was not mined; its signatures expired", txid)
 	}
-	return "", fmt.Errorf("the trade %s was not mined, and its coin could not be respent", txid)
+	return "", fmt.Errorf("%w: the trade %s was not finalized, and its coin could not be respent", ErrDvPPending, txid)
 }
 
 // RunTakerRestrictedDvP lifts a maker's asset quote. makerSells: the taker

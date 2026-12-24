@@ -147,8 +147,12 @@ func runRestrictedDvPMaker(cfg restrictedMakerConfig, assetB string) {
 			qmu.Lock()
 			recv := recvOf[o.GetOfferId()]
 			qmu.Unlock()
+			minDepth := int64(client.DefaultDvPAnchorDepth)
+			if int64(c.minAnchor) > minDepth {
+				minDepth = int64(c.minAnchor)
+			}
 			d := &client.RestrictedDvP{Party: party, Crypter: cr, Value: c.assetAmt, Price: c.btcAmt, AssetB: assetB,
-				FeeAsset: cfg.potAsset, RfaPerVb: cfg.rfaPerVb,
+				FeeAsset: cfg.potAsset, RfaPerVb: cfg.rfaPerVb, MinAnchorDepth: minDepth,
 				Log: func(f string, a ...interface{}) { fmt.Printf("lift "+sid+": "+f+"\n", a...) }}
 			txid, err := client.RunMakerRestrictedDvP(d, side == "sell", recv, in, send)
 			return txid, err == nil, err

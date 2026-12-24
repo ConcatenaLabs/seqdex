@@ -299,10 +299,14 @@ wallet's list of its own coins misses a coin whose trade a reorg un-mined and
 something then cancelled. The seller of the asset signs with an expiry the
 server enforces, and the taker has the server co-sign and broadcast it in one
 step. The trade signals no replacement (BIP125), so a reorg that un-mines it
-returns it to the mempool and it is mined again as agreed. A paying maker
-whose signed trade is not mined in time spends its coin home, so the trade can
-never be mined; that spend is refused while its own mempool holds the trade,
-and a trade that may still be mined is reported pending, never failed.
+returns it to the mempool and it is mined again as agreed. The maker reports
+the trade final only once its confirming block is certified and its Bitcoin
+anchor is buried. Until then, a paying maker whose signed trade is not mined
+in time — or disappears from both chain and mempool — abandons it in the
+wallet and spends its coin home (falling back to any accepted fee asset), so
+the trade can never be mined once that respend is final; that spend is refused
+while its own mempool holds the trade, and a trade that may still be mined or
+is confirmed but not yet final is reported pending, never failed.
 `seqob-cli rlift` is the taker for both quotes.
 `pkg/restricted/testdata/start-regtest.sh` brings up a bitcoind, a Sequentia
 node anchored to it and openampd, for `TestRestrictedSwapRegtest` and the trade
