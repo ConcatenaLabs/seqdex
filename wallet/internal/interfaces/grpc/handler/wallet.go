@@ -148,11 +148,17 @@ func (w *wallet) RestoreWallet(
 }
 
 func (w *wallet) Status(ctx context.Context, _ *pb.StatusRequest) (*pb.StatusResponse, error) {
-	status := w.appSvc.GetStatus(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	st := w.appSvc.GetStatus(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	return &pb.StatusResponse{
-		Initialized: status.IsInitialized,
-		Unlocked:    status.IsUnlocked,
-		Synced:      status.IsSynced,
+		Initialized: st.IsInitialized,
+		Unlocked:    st.IsUnlocked,
+		Synced:      st.IsSynced,
 	}, nil
 }
 

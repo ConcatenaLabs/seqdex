@@ -7,10 +7,15 @@ import (
 	"github.com/aejkcs50/seqdex/wallet/internal/core/ports"
 	log "github.com/sirupsen/logrus"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
 )
 
 type scannerHealthChecker interface {
 	ScannerHealth() (bool, string)
+}
+
+type scannerHealthContextChecker interface {
+	ScannerHealthContext(context.Context) (bool, string)
 }
 
 // healthServer implements grpc.health.v1.Health so watchers and probes see
@@ -30,7 +35,14 @@ func newHealthServer(scanner ports.BlockchainScanner, closeStreams <-chan struct
 	}
 }
 
-func (h *healthServer) servingStatus() healthpb.HealthCheckResponse_ServingStatus {
+func (h *healthServer) servingStatus(ctx context.Context) healthpb.HealthCheckResponse_ServingStatus {
+	if hc, ok := h.scanner.(scannerHealthContextChecker); ok {
+		if healthy, reason := hc.ScannerHealthContext(ctx); !healthy {
+			log.Warnf("health: scanner not serving: %s", reason)
+			return healthpb.HealthCheckResponse_NOT_SERVING
+		}
+		return healthpb.HealthCheckResponse_SERVING
+	}
 	if hc, ok := h.scanner.(scannerHealthChecker); ok {
 		if healthy, reason := hc.ScannerHealth(); !healthy {
 			log.Warnf("health: scanner not serving: %s", reason)
@@ -41,15 +53,44 @@ func (h *healthServer) servingStatus() healthpb.HealthCheckResponse_ServingStatu
 }
 
 func (h *healthServer) Check(
-	_ context.Context, _ *healthpb.HealthCheckRequest,
+	ctx context.Context, _ *healthpb.HealthCheckRequest,
 ) (*healthpb.HealthCheckResponse, error) {
-	return &healthpb.HealthCheckResponse{Status: h.servingStatus()}, nil
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	st := h.servingStatus(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	return &healthpb.HealthCheckResponse{Status: st}, nil
 }
 
 func (h *healthServer) Watch(
 	_ *healthpb.HealthCheckRequest, stream healthpb.Health_WatchServer,
 ) error {
-	last := h.servingStatus()
+	watchCtx, cancel := context.WithCancel(stream.Context())
+	defer cancel()
+	if h.closeStreams != nil {
+		go func() {
+			select {
+			case <-h.closeStreams:
+				cancel()
+			case <-watchCtx.Done():
+			}
+		}()
+	}
+
+	last := h.servingStatus(watchCtx)
+	if h.closeStreams != nil {
+		select {
+		case <-h.closeStreams:
+			return nil
+		default:
+		}
+	}
+	if err := stream.Context().Err(); err != nil {
+		return err
+	}
 	if err := stream.Send(&healthpb.HealthCheckResponse{Status: last}); err != nil {
 		return err
 	}
@@ -66,7 +107,17 @@ func (h *healthServer) Watch(
 		case <-h.closeStreams:
 			return nil
 		case <-t.C:
-			cur := h.servingStatus()
+			cur := h.servingStatus(watchCtx)
+			if h.closeStreams != nil {
+				select {
+				case <-h.closeStreams:
+					return nil
+				default:
+				}
+			}
+			if err := stream.Context().Err(); err != nil {
+				return err
+			}
 			if cur != last {
 				last = cur
 				if err := stream.Send(&healthpb.HealthCheckResponse{Status: cur}); err != nil {

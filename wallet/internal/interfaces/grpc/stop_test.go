@@ -24,6 +24,7 @@ import (
 	dbbadger "github.com/aejkcs50/seqdex/wallet/internal/infrastructure/storage/db/badger"
 	"github.com/aejkcs50/seqdex/wallet/internal/infrastructure/storage/db/inmemory"
 	grpc_handler "github.com/aejkcs50/seqdex/wallet/internal/interfaces/grpc/handler"
+	grpc_interceptor "github.com/aejkcs50/seqdex/wallet/internal/interfaces/grpc/interceptor"
 	"github.com/aejkcs50/seqdex/wallet/pkg/seqnet"
 	"github.com/btcsuite/btcd/btcutil/gcs"
 	"github.com/btcsuite/btcd/btcutil/gcs/builder"
@@ -33,6 +34,7 @@ import (
 	"github.com/vulpemventures/go-elements/transaction"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
 
 // A stop ends every notification stream at once, so the server stops at once rather than wait
@@ -131,6 +133,13 @@ type stopTestNode struct {
 	heights map[string]uint32
 	txs     map[uint32][]*transaction.Transaction
 	filters map[uint32]string
+
+	// Optional per-method stall gate used by tests to simulate slow node RPCs
+	// during catch-up; stalled calls wait until release closes or the HTTP
+	// request context is cancelled.
+	stallMethods map[string]bool
+	stallEntered chan string
+	stallRelease chan struct{}
 }
 
 func newStopTestNode(tip uint32) *stopTestNode {
@@ -180,6 +189,21 @@ func (n *stopTestNode) extendTo(tip uint32, newTxs map[uint32][]*transaction.Tra
 	}
 }
 
+func (n *stopTestNode) enableStall(methods ...string) (entered <-chan string, release func()) {
+	chEntered := make(chan string, 64)
+	chRelease := make(chan struct{})
+	n.mu.Lock()
+	n.stallMethods = make(map[string]bool, len(methods))
+	for _, m := range methods {
+		n.stallMethods[m] = true
+	}
+	n.stallEntered = chEntered
+	n.stallRelease = chRelease
+	n.mu.Unlock()
+	var once sync.Once
+	return chEntered, func() { once.Do(func() { close(chRelease) }) }
+}
+
 func (n *stopTestNode) handler(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Method string        `json:"method"`
@@ -189,6 +213,22 @@ func (n *stopTestNode) handler(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
+	}
+	n.mu.Lock()
+	stalled := n.stallMethods[req.Method]
+	entered := n.stallEntered
+	release := n.stallRelease
+	n.mu.Unlock()
+	if stalled {
+		select {
+		case entered <- req.Method:
+		default:
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -264,6 +304,15 @@ func (n *stopTestNode) handler(w http.ResponseWriter, r *http.Request) {
 			"time":   1700000000 + h*60,
 			"tx":     txEntries,
 		}
+	case "sendrawtransaction":
+		txHex, _ := req.Params[0].(string)
+		tx, err := transaction.NewTxFromHex(txHex)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"result":null,"error":{"code":-22,"message":"TX decode failed"}}`))
+			return
+		}
+		result = tx.TxHash().String()
 	default:
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`{"result":null,"error":{"code":-32601,"message":"Method not found"}}`))
@@ -477,5 +526,358 @@ func TestCleanStopDrainsListenersBeforeClosingDBAndPreservesCheckpoints(t *testi
 	}
 	if len(storedTxIDs) == 0 {
 		t.Fatalf("expected at least some coins persisted during clean stop, got 0 (savedHeight=%d)", savedHeight)
+	}
+}
+
+type blockingWalletServer struct {
+	pb.UnimplementedWalletServiceServer
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingWalletServer) Status(_ context.Context, _ *pb.StatusRequest) (*pb.StatusResponse, error) {
+	select {
+	case b.entered <- struct{}{}:
+	default:
+	}
+	<-b.release
+	return &pb.StatusResponse{}, nil
+}
+
+// A stop must never hang behind an in-flight handler that ignores context
+// cancellation, even after the client disconnects (when grpc-go's GracefulStop
+// holds the server mutex across handlersWG.Wait() and blocks Server.Stop()).
+func TestStopBoundedWhenHandlerIgnoresContext(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		disconnectClient bool
+	}{
+		{name: "client_connected", disconnectClient: false},
+		{name: "client_disconnected_before_cut", disconnectClient: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			entered := make(chan struct{}, 1)
+			release := make(chan struct{})
+			defer close(release)
+
+			rpcCtx, cancelRPCs := context.WithCancel(context.Background())
+			defer cancelRPCs()
+
+			srv := grpc.NewServer(
+				grpc_interceptor.UnaryInterceptorWithShutdown(rpcCtx),
+				grpc_interceptor.StreamInterceptorWithShutdown(rpcCtx),
+			)
+			pb.RegisterWalletServiceServer(srv, &blockingWalletServer{entered: entered, release: release})
+			go srv.Serve(lis)
+
+			s := &service{
+				grpcServer:               srv,
+				chCloseStreamConnections: make(chan struct{}),
+				closeStreams:             &sync.Once{},
+				rpcCtx:                   rpcCtx,
+				cancelRPCs:               cancelRPCs,
+				gracefulStopTimeout:      120 * time.Millisecond,
+				forceStopTimeout:         180 * time.Millisecond,
+				log:                      func(string, ...interface{}) {},
+				warn:                     func(error, string, ...interface{}) {},
+			}
+
+			conn, err := grpc.Dial(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			client := pb.NewWalletServiceClient(conn)
+
+			callCtx, callCancel := context.WithCancel(context.Background())
+			defer callCancel()
+			go func() {
+				_, _ = client.Status(callCtx, &pb.StatusRequest{})
+			}()
+
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("handler did not start in time")
+			}
+
+			if tc.disconnectClient {
+				callCancel()
+				_ = conn.Close()
+				time.Sleep(50 * time.Millisecond)
+			}
+
+			start := time.Now()
+			s.stop(true)
+			took := time.Since(start)
+			if took > 1500*time.Millisecond {
+				t.Fatalf("bounded stop took %s (expected <= 1.5s)", took)
+			}
+
+			// A second stop must be idempotent and immediate even while the
+			// stuck handler has still not returned.
+			startSecond := time.Now()
+			s.stop(true)
+			if secondTook := time.Since(startSecond); secondTook > 100*time.Millisecond {
+				t.Fatalf("second stop took %s (expected immediate no-op)", secondTook)
+			}
+		})
+	}
+}
+
+// End-to-end regression test for #173: stops a real wallet daemon while many
+// accounts are actively catching up and slow RPC calls are in flight against a
+// stalled Elements node. Verifies that in-flight calls are cut within the
+// configured timeout (never stalling behind 30s+ node RPCs), no "DB Closed"
+// warnings are logged, and checkpoints + persisted UTXOs remain intact.
+func TestStopCutsSlowRPCCallsDuringMultiAccountCatchUp(t *testing.T) {
+	prevCypher := domain.MnemonicCypher
+	prevStore := domain.MnemonicStore
+	domain.MnemonicCypher = fastTestCypher{}
+	domain.MnemonicStore = mnemonicstore.NewInMemoryMnemonicStore()
+	defer func() {
+		domain.MnemonicCypher = prevCypher
+		domain.MnemonicStore = prevStore
+	}()
+
+	node := newStopTestNode(2)
+	httpSrv := httptest.NewServer(http.HandlerFunc(node.handler))
+	defer httpSrv.Close()
+
+	dir := t.TempDir()
+	dbDir := filepath.Join(dir, "db")
+	ckptFile := filepath.Join(dir, "checkpoints.json")
+
+	netCfg := seqnet.SequentiaRegtest
+	netCfg.AssetID = "00000000000000000000000000000000000000000000000000000000000000bb"
+	appCfg := &appconfig.AppConfig{
+		RootPath:              "m/84'/1'",
+		Network:               &netCfg,
+		UtxoExpiryDuration:    time.Minute,
+		DustAmount:            450,
+		RepoManagerType:       "badger",
+		RepoManagerConfig:     dbDir,
+		BlockchainScannerType: "elements",
+		BlockchainScannerConfig: elements_scanner.ServiceArgs{
+			RpcAddr:        httpSrv.URL,
+			Network:        "regtest",
+			CheckpointFile: ckptFile,
+		},
+	}
+
+	var port int
+	for p := 28500; p < 28900; p++ {
+		lis, lerr := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
+		if lerr == nil {
+			port = p
+			_ = lis.Close()
+			break
+		}
+	}
+	if port == 0 {
+		t.Fatal("could not find free test port in [28500, 28900)")
+	}
+	svc, err := NewService(ServiceConfig{Host: "127.0.0.1", Port: port, NoTLS: true}, appCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.gracefulStopTimeout = 300 * time.Millisecond
+	svc.forceStopTimeout = 500 * time.Millisecond
+
+	hook := &logCaptureHook{}
+	log.AddHook(hook)
+
+	if err := svc.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	ws := appCfg.WalletService()
+	as := appCfg.AccountService()
+	seed, err := ws.GenSeed(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.CreateWallet(ctx, seed, "pass"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.Unlock(ctx, "pass"); err != nil {
+		t.Fatal(err)
+	}
+
+	const numAccounts = 16
+	namespaces := make([]string, numAccounts)
+	scripts := make([][]byte, numAccounts)
+	for i := 0; i < numAccounts; i++ {
+		acct, err := as.CreateAccountBIP44(ctx, fmt.Sprintf("acct-%d", i), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		addrs, err := as.DeriveAddressesForAccount(ctx, acct.Namespace, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sc, err := hex.DecodeString(addrs[0].Script)
+		if err != nil {
+			t.Fatal(err)
+		}
+		namespaces[i] = acct.Namespace
+		scripts[i] = sc
+	}
+
+	waitWatch := time.Now().Add(5 * time.Second)
+	for time.Now().Before(waitWatch) {
+		if h, _ := appCfg.TransactionService().RecoveryHeight(ctx); h >= 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Publish coin-paying blocks across accounts and extend to tip 50 so all
+	// 16 accounts actively catch up concurrently.
+	newTxs := make(map[uint32][]*transaction.Transaction)
+	expectedByAccount := make(map[string]map[string]uint32, numAccounts)
+	for i := 0; i < numAccounts; i++ {
+		h := uint32(5 + (i % 10))
+		tx := makeExplicitTx(t, scripts[i], byte(i+1), 10000+uint64(i))
+		newTxs[h] = append(newTxs[h], tx)
+		if expectedByAccount[namespaces[i]] == nil {
+			expectedByAccount[namespaces[i]] = make(map[string]uint32)
+		}
+		expectedByAccount[namespaces[i]][tx.TxHash().String()] = h
+	}
+	node.extendTo(50, newTxs)
+
+	// Wait until catch-up has started persisting transactions.
+	waitCatchup := time.Now().Add(10 * time.Second)
+	for time.Now().Before(waitCatchup) {
+		txs, _ := appCfg.RepoManager().TransactionRepository().ListTransactions(ctx)
+		if len(txs) >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Dial the real gRPC server and start slow in-flight RPCs that block on
+	// node JSON-RPC calls (simulating a stalled node during catch-up).
+	conn, err := grpc.Dial(
+		fmt.Sprintf("127.0.0.1:%d", port),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	acctClient := pb.NewAccountServiceClient(conn)
+	txClient := pb.NewTransactionServiceClient(conn)
+	healthClient := healthpb.NewHealthClient(conn)
+
+	stalledEntered, releaseStall := node.enableStall("getbestblockhash", "sendrawtransaction")
+	defer releaseStall()
+
+	dummyTx := makeExplicitTx(t, scripts[0], 0xfe, 1000)
+	dummyTxHex, err := dummyTx.ToHex()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	callErrs := make(chan error, 3)
+	go func() {
+		_, err := acctClient.CreateAccountBIP44(context.Background(), &pb.CreateAccountBIP44Request{Label: "stalled-create"})
+		callErrs <- err
+	}()
+	go func() {
+		_, err := txClient.BroadcastTransaction(context.Background(), &pb.BroadcastTransactionRequest{TxHex: dummyTxHex})
+		callErrs <- err
+	}()
+	watchStream, err := healthClient.Watch(context.Background(), &healthpb.HealthCheckRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			if _, err := watchStream.Recv(); err != nil {
+				callErrs <- err
+				return
+			}
+		}
+	}()
+
+	// Wait until both slow RPC methods have entered the stalled node handler.
+	seen := map[string]bool{}
+	stallDeadline := time.After(5 * time.Second)
+	for !seen["getbestblockhash"] || !seen["sendrawtransaction"] {
+		select {
+		case m := <-stalledEntered:
+			seen[m] = true
+		case <-stallDeadline:
+			t.Fatalf("timed out waiting for slow RPCs to enter node handler (seen=%v)", seen)
+		}
+	}
+
+	stopStart := time.Now()
+	svc.Stop()
+	stopTook := time.Since(stopStart)
+	if stopTook > 3*time.Second {
+		t.Fatalf("Stop() took %s with slow RPCs in flight during catch-up (expected <= 3s)", stopTook)
+	}
+	t.Logf("Stop() with %d accounts catching up and stalled RPCs completed in %s", numAccounts, stopTook)
+
+	for i := 0; i < 3; i++ {
+		select {
+		case err := <-callErrs:
+			if err == nil {
+				t.Fatalf("in-flight call %d unexpectedly succeeded during forced stop", i)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("only %d of 3 in-flight calls terminated after Stop()", i)
+		}
+	}
+
+	if line, found := hook.hasSubstring("DB Closed"); found {
+		t.Fatalf("stop logged DB Closed error: %s", line)
+	}
+
+	rawCkpt, err := os.ReadFile(ckptFile)
+	if err != nil {
+		t.Fatalf("reading checkpoint file: %v", err)
+	}
+	saved := map[string]uint32{}
+	if err := json.Unmarshal(rawCkpt, &saved); err != nil {
+		t.Fatalf("unmarshaling checkpoints: %v", err)
+	}
+
+	reopened, err := dbbadger.NewRepoManager(dbDir, nil)
+	if err != nil {
+		t.Fatalf("reopening badger db: %v", err)
+	}
+	defer reopened.Close()
+
+	totalStored := 0
+	for _, ns := range namespaces {
+		utxos, err := reopened.UtxoRepository().GetAllUtxosForAccount(ctx, ns)
+		if err != nil {
+			t.Fatalf("reading persisted utxos for %s: %v", ns, err)
+		}
+		stored := make(map[string]bool, len(utxos))
+		for _, u := range utxos {
+			stored[u.TxID] = true
+		}
+		totalStored += len(stored)
+		savedHeight := saved[ns]
+		for txid, h := range expectedByAccount[ns] {
+			if h < savedHeight && !stored[txid] {
+				t.Fatalf("account %s: saved checkpoint %d is past unstored coin at block %d (tx %s)",
+					ns, savedHeight, h, txid)
+			}
+		}
+	}
+	if totalStored == 0 {
+		t.Fatalf("expected persisted coins across catching-up accounts, got 0")
 	}
 }

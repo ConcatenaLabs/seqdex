@@ -109,7 +109,13 @@ func (c *rpcClient) close() {
 func (c *rpcClient) call(
 	method string, params []interface{},
 ) (interface{}, error) {
-	_, resp, err := c.handleRPCRequest(method, params)
+	return c.callContext(context.Background(), method, params)
+}
+
+func (c *rpcClient) callContext(
+	ctx context.Context, method string, params []interface{},
+) (interface{}, error) {
+	_, resp, err := c.handleRPCRequestContext(ctx, method, params)
 	if err != nil {
 		return nil, err
 	}
@@ -131,6 +137,12 @@ func (c *rpcClient) call(
 func (c *rpcClient) handleRPCRequest(
 	method string, params interface{},
 ) (status int, rr rpcResponse, err error) {
+	return c.handleRPCRequestContext(context.Background(), method, params)
+}
+
+func (c *rpcClient) handleRPCRequestContext(
+	reqCtx context.Context, method string, params interface{},
+) (status int, rr rpcResponse, err error) {
 	status = http.StatusInternalServerError
 	rpcR := rpcRequest{method, params, time.Now().UnixNano(), "1.0"}
 	payloadBuffer := &bytes.Buffer{}
@@ -142,8 +154,16 @@ func (c *rpcClient) handleRPCRequest(
 	if parent == nil {
 		parent = context.Background()
 	}
+	if reqCtx != nil && reqCtx.Err() != nil {
+		err = fmt.Errorf("method %s: %w", method, reqCtx.Err())
+		return
+	}
 	ctx, cancel := context.WithTimeout(parent, time.Duration(c.timeout)*time.Second)
 	defer cancel()
+	if reqCtx != nil && reqCtx != parent && reqCtx.Done() != nil {
+		stop := context.AfterFunc(reqCtx, cancel)
+		defer stop()
+	}
 	req, err := http.NewRequestWithContext(ctx, "POST", c.serverAddr, payloadBuffer)
 	if err != nil {
 		return
@@ -165,7 +185,9 @@ func (c *rpcClient) handleRPCRequest(
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		transportErr = true
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if reqCtx != nil && reqCtx.Err() != nil {
+			err = fmt.Errorf("method %s: %w", method, reqCtx.Err())
+		} else if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			err = fmt.Errorf("method %s: request timed out after %ds", method, c.timeout)
 		} else if ctx.Err() != nil {
 			err = fmt.Errorf("method %s: %w", method, ctx.Err())
@@ -177,7 +199,9 @@ func (c *rpcClient) handleRPCRequest(
 	data, err := ioutil.ReadAll(resp.Body)
 	if err != nil {
 		transportErr = true
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if reqCtx != nil && reqCtx.Err() != nil {
+			err = fmt.Errorf("method %s: %w", method, reqCtx.Err())
+		} else if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			err = fmt.Errorf("method %s: request timed out after %ds", method, c.timeout)
 		} else if ctx.Err() != nil {
 			err = fmt.Errorf("method %s: %w", method, ctx.Err())

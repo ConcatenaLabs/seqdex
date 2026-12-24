@@ -134,6 +134,9 @@ func (r *transactionRepository) insertTx(
 func (r *transactionRepository) getTx(
 	ctx context.Context, txid string,
 ) (*domain.Transaction, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	var err error
 	var tx domain.Transaction
 
@@ -209,16 +212,26 @@ func (r *transactionRepository) ListTransactions(ctx context.Context, filters ..
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	query := &badgerhold.Query{}
+	var query *badgerhold.Query
 	if len(filters) > 0 {
 		f := filters[0]
 		query = badgerhold.Where("BlockHeight").MatchFunc(func(ra *badgerhold.RecordAccess) (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 			h := ra.Record().(*domain.Transaction).BlockHeight
 			return h == 0 || h >= f.MinBlockHeight, nil
 		})
 		if f.PageSize > 0 {
 			query.Skip(int(uint64(f.PageSize) * uint64(f.PageNumber))).Limit(int(f.PageSize))
 		}
+	} else {
+		query = badgerhold.Where("TxID").MatchFunc(func(*badgerhold.RecordAccess) (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			return true, nil
+		})
 	}
 	err := r.store.Find(&result, query)
 	return result, err

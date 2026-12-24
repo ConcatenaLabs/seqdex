@@ -27,12 +27,16 @@ func (ts *TransactionService) selectUtxosWithinChainCap(
 		return coinSelector.SelectUtxos(pool, targetAmount, targetAsset)
 	}
 	counter, _ := ts.bcScanner.(unconfirmedAncestorCounter)
-	memo := newAncestorMemo(ctx, ts.repoManager, counter, maxChain)
+	ctxCounter, _ := ts.bcScanner.(unconfirmedAncestorCounterContext)
+	memo := newAncestorMemo(ctx, ts.repoManager, counter, ctxCounter, maxChain)
 
 	// Pre-filter coins that alone exceed the cap.
 	eligible := make([]*domain.Utxo, 0, len(pool))
 	skipped := 0
 	for _, u := range pool {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
 		if u.IsConfirmed() {
 			eligible = append(eligible, u)
 			continue
@@ -43,12 +47,18 @@ func (ts *TransactionService) selectUtxosWithinChainCap(
 		}
 		eligible = append(eligible, u)
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, 0, ctx.Err()
+	}
 
 	// Iteratively select and verify the combined unconfirmed ancestor count.
 	// If the selector combines multiple unconfirmed chains whose combined
 	// ancestor count reaches or exceeds maxChain, drop the deepest unconfirmed
 	// coin from the selection and retry with the remaining eligible pool.
 	for {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
 		selected, change, err := coinSelector.SelectUtxos(eligible, targetAmount, targetAsset)
 		if err != nil {
 			if skipped > 0 {
@@ -112,22 +122,30 @@ func (ts *TransactionService) selectUtxosWithinChainCap(
 }
 
 type ancestorMemo struct {
-	ctx       context.Context
-	repo      ports.RepoManager
-	counter   unconfirmedAncestorCounter
-	limit     int
-	localSets map[string]map[string]struct{}
-	nodeDepth map[string]int
+	ctx        context.Context
+	repo       ports.RepoManager
+	counter    unconfirmedAncestorCounter
+	ctxCounter unconfirmedAncestorCounterContext
+	limit      int
+	localSets  map[string]map[string]struct{}
+	nodeDepth  map[string]int
 }
 
-func newAncestorMemo(ctx context.Context, repo ports.RepoManager, counter unconfirmedAncestorCounter, limit int) *ancestorMemo {
+func newAncestorMemo(
+	ctx context.Context,
+	repo ports.RepoManager,
+	counter unconfirmedAncestorCounter,
+	ctxCounter unconfirmedAncestorCounterContext,
+	limit int,
+) *ancestorMemo {
 	return &ancestorMemo{
-		ctx:       ctx,
-		repo:      repo,
-		counter:   counter,
-		limit:     limit,
-		localSets: make(map[string]map[string]struct{}),
-		nodeDepth: make(map[string]int),
+		ctx:        ctx,
+		repo:       repo,
+		counter:    counter,
+		ctxCounter: ctxCounter,
+		limit:      limit,
+		localSets:  make(map[string]map[string]struct{}),
+		nodeDepth:  make(map[string]int),
 	}
 }
 
@@ -192,7 +210,14 @@ func (m *ancestorMemo) nodeCountOf(txid string) int {
 		return n
 	}
 	n := 0
-	if m.counter != nil {
+	if m.ctx != nil && m.ctx.Err() != nil {
+		return 0
+	}
+	if m.ctxCounter != nil {
+		if c, ok := m.ctxCounter.UnconfirmedAncestorCountContext(m.ctx, txid); ok && c > 0 {
+			n = c
+		}
+	} else if m.counter != nil {
 		if c, ok := m.counter.UnconfirmedAncestorCount(txid); ok && c > 0 {
 			n = c
 		}

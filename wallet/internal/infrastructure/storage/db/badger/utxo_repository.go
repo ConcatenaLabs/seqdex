@@ -76,6 +76,9 @@ func (r *utxoRepository) GetUtxosByKey(
 ) ([]*domain.Utxo, error) {
 	utxos := make([]*domain.Utxo, 0, len(utxoKeys))
 	for _, key := range utxoKeys {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		utxo, err := r.utxoAt(ctx, key)
 		if err != nil {
 			return nil, err

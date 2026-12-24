@@ -1,6 +1,8 @@
 package elements_scanner
 
 import (
+	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -55,5 +57,59 @@ func TestBoundedCache(t *testing.T) {
 	}
 	if m != 3 {
 		t.Fatalf("a refused answer was kept: %d loads", m)
+	}
+}
+
+func TestBoundedCacheGetOrLoadContextCancellation(t *testing.T) {
+	c := newBoundedCache[string, int](8, 0)
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	errA := make(chan error, 1)
+	go func() {
+		_, err := c.getOrLoadContext(ctxA, "k", func() (int, error) {
+			close(started)
+			<-release
+			return 42, nil
+		}, nil)
+		errA <- err
+	}()
+	<-started
+
+	// Second caller joins the same in-flight load without cancelling.
+	resB := make(chan int, 1)
+	errB := make(chan error, 1)
+	go func() {
+		v, err := c.getOrLoadContext(context.Background(), "k", func() (int, error) {
+			t.Error("unexpected second load")
+			return 0, nil
+		}, nil)
+		resB <- v
+		errB <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	cancelA()
+	select {
+	case err := <-errA:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled caller got %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled caller did not unblock promptly")
+	}
+
+	close(release)
+	select {
+	case err := <-errB:
+		if err != nil {
+			t.Fatalf("non-cancelled caller got error %v", err)
+		}
+		if v := <-resB; v != 42 {
+			t.Fatalf("non-cancelled caller got %d, want 42", v)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("non-cancelled caller did not finish after release")
 	}
 }

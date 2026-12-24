@@ -1,6 +1,7 @@
 package elements_scanner
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"time"
@@ -87,37 +88,73 @@ func (c *boundedCache[K, V]) len() int {
 // asks for k while it runs, and keeps what it gives unless it fails or keep says
 // no (an answer that may still change, such as a block not found yet).
 func (c *boundedCache[K, V]) getOrLoad(k K, load func() (V, error), keep func(V) bool) (res V, retErr error) {
+	return c.getOrLoadContext(context.Background(), k, load, keep)
+}
+
+// getOrLoadContext behaves like getOrLoad, except callers waiting for an in-flight
+// load return ctx.Err() immediately if ctx is cancelled without aborting the shared
+// load for other concurrent callers.
+func (c *boundedCache[K, V]) getOrLoadContext(
+	ctx context.Context, k K, load func() (V, error), keep func(V) bool,
+) (res V, retErr error) {
+	if ctx != nil && ctx.Err() != nil {
+		var zero V
+		return zero, ctx.Err()
+	}
 	if v, ok := c.get(k); ok {
 		return v, nil
 	}
 	c.mu.Lock()
 	if l, ok := c.loading[k]; ok {
 		c.mu.Unlock()
-		<-l.done
-		return l.v, l.err
+		if ctx == nil || ctx.Done() == nil {
+			<-l.done
+			return l.v, l.err
+		}
+		select {
+		case <-l.done:
+			return l.v, l.err
+		case <-ctx.Done():
+			var zero V
+			return zero, ctx.Err()
+		}
 	}
 	l := &cacheLoad[V]{done: make(chan struct{})}
 	c.loading[k] = l
 	gen := c.gen
 	c.mu.Unlock()
 
-	defer func() {
-		if r := recover(); r != nil {
-			l.err = fmt.Errorf("cache load panic: %v", r)
-			retErr = l.err
-		}
-		c.mu.Lock()
-		delete(c.loading, k)
-		c.mu.Unlock()
-		close(l.done)
-	}()
+	runLoad := func() {
+		defer func() {
+			if r := recover(); r != nil {
+				l.err = fmt.Errorf("cache load panic: %v", r)
+			}
+			c.mu.Lock()
+			delete(c.loading, k)
+			c.mu.Unlock()
+			close(l.done)
+		}()
 
-	l.v, l.err = load()
-	c.mu.Lock()
-	stale := c.gen != gen
-	c.mu.Unlock()
-	if l.err == nil && !stale && (keep == nil || keep(l.v)) {
-		c.put(k, l.v)
+		l.v, l.err = load()
+		c.mu.Lock()
+		stale := c.gen != gen
+		c.mu.Unlock()
+		if l.err == nil && !stale && (keep == nil || keep(l.v)) {
+			c.put(k, l.v)
+		}
 	}
-	return l.v, l.err
+
+	if ctx == nil || ctx.Done() == nil {
+		runLoad()
+		return l.v, l.err
+	}
+
+	go runLoad()
+	select {
+	case <-l.done:
+		return l.v, l.err
+	case <-ctx.Done():
+		var zero V
+		return zero, ctx.Err()
+	}
 }

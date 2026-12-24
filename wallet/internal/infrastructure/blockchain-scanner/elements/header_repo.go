@@ -61,9 +61,9 @@ func newHeadersRepo(
 }
 
 func (r *headersRepo) ChainTip(
-	_ context.Context,
+	ctx context.Context,
 ) (*block.Header, error) {
-	t, err := r.bestTip()
+	t, err := r.bestTipContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +73,11 @@ func (r *headersRepo) ChainTip(
 // bestTip is the node's best block, read at most once a second for every
 // scanner together.
 func (r *headersRepo) bestTip() (tipEntry, error) {
-	return r.tip.getOrLoad("", func() (tipEntry, error) {
+	return r.bestTipContext(context.Background())
+}
+
+func (r *headersRepo) bestTipContext(ctx context.Context) (tipEntry, error) {
+	return r.tip.getOrLoadContext(ctx, "", func() (tipEntry, error) {
 		resp, err := r.rpcClient.call("getbestblockhash", nil)
 		if err != nil {
 			return tipEntry{}, err
@@ -94,9 +98,9 @@ func (r *headersRepo) bestTip() (tipEntry, error) {
 }
 
 func (r *headersRepo) GetBlockHeader(
-	_ context.Context, hash chainhash.Hash,
+	ctx context.Context, hash chainhash.Hash,
 ) (*block.Header, error) {
-	header, err := r.getHeader(hash.String())
+	header, err := r.getHeaderContext(ctx, hash.String())
 	if err != nil {
 		return nil, err
 	}
@@ -107,9 +111,9 @@ func (r *headersRepo) GetBlockHeader(
 }
 
 func (r *headersRepo) GetBlockHashByHeight(
-	_ context.Context, height uint32,
+	ctx context.Context, height uint32,
 ) (*chainhash.Hash, error) {
-	return r.getHeaderByHeight(height)
+	return r.getHeaderByHeightContext(ctx, height)
 }
 
 func (r *headersRepo) WriteHeaders(
@@ -121,7 +125,7 @@ func (r *headersRepo) WriteHeaders(
 func (r *headersRepo) LatestBlockLocator(
 	ctx context.Context,
 ) (blockchain.BlockLocator, error) {
-	resp, err := r.rpcClient.call("getbestblockhash", nil)
+	resp, err := r.rpcClient.callContext(ctx, "getbestblockhash", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -133,20 +137,20 @@ func (r *headersRepo) LatestBlockLocator(
 	if err != nil {
 		return nil, err
 	}
-	tip, err := r.getHeader(tipHash.String())
+	tip, err := r.getHeaderContext(ctx, tipHash.String())
 	if err != nil {
 		return nil, err
 	}
 	if tip == nil {
 		return nil, repository.ErrNoBlocksHeaders
 	}
-	return r.blockLocatorFromHeader(tipHash, tip)
+	return r.blockLocatorFromHeader(ctx, tipHash, tip)
 }
 
 func (r *headersRepo) HasAllAncestors(
-	_ context.Context, hash chainhash.Hash,
+	ctx context.Context, hash chainhash.Hash,
 ) (bool, error) {
-	header, err := r.getHeader(hash.String())
+	header, err := r.getHeaderContext(ctx, hash.String())
 	if err != nil {
 		return false, err
 	}
@@ -155,11 +159,14 @@ func (r *headersRepo) HasAllAncestors(
 	}
 
 	for header.Height > 1 {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		prevHash, err := chainhash.NewHash(header.PrevBlockHash)
 		if err != nil {
 			return false, err
 		}
-		header, err = r.getHeader(prevHash.String())
+		header, err = r.getHeaderContext(ctx, prevHash.String())
 		if err != nil {
 			return false, err
 		}
@@ -189,8 +196,12 @@ type jsonHeader struct {
 // re-hashes these headers (block hashes everywhere come straight from the node
 // via getblockhash/getbestblockhash), so the omitted fields are unused.
 func (r *headersRepo) getHeader(hash string) (*block.Header, error) {
+	return r.getHeaderContext(context.Background(), hash)
+}
+
+func (r *headersRepo) getHeaderContext(ctx context.Context, hash string) (*block.Header, error) {
 	// a header never changes for its hash; one not found yet is asked again
-	return r.headers.getOrLoad(hash, func() (*block.Header, error) { return r.loadHeader(hash) },
+	return r.headers.getOrLoadContext(ctx, hash, func() (*block.Header, error) { return r.loadHeader(hash) },
 		func(h *block.Header) bool { return h != nil })
 }
 
@@ -229,7 +240,13 @@ func (r *headersRepo) loadHeader(hash string) (*block.Header, error) {
 func (r *headersRepo) getHeaderByHeight(
 	height uint32,
 ) (*chainhash.Hash, error) {
-	return r.byHeight.getOrLoad(height, func() (*chainhash.Hash, error) { return r.loadHashByHeight(height) }, nil)
+	return r.getHeaderByHeightContext(context.Background(), height)
+}
+
+func (r *headersRepo) getHeaderByHeightContext(
+	ctx context.Context, height uint32,
+) (*chainhash.Hash, error) {
+	return r.byHeight.getOrLoadContext(ctx, height, func() (*chainhash.Hash, error) { return r.loadHashByHeight(height) }, nil)
 }
 
 func (r *headersRepo) loadHashByHeight(
@@ -254,7 +271,7 @@ func (r *headersRepo) loadHashByHeight(
 // hash is supplied explicitly (sourced from the node) rather than derived from
 // header.Hash(), which go-elements computes incorrectly for anchored headers.
 func (r *headersRepo) blockLocatorFromHeader(
-	tipHash *chainhash.Hash, header *block.Header,
+	ctx context.Context, tipHash *chainhash.Hash, header *block.Header,
 ) (blockchain.BlockLocator, error) {
 	var locator blockchain.BlockLocator
 
@@ -268,7 +285,10 @@ func (r *headersRepo) blockLocatorFromHeader(
 	height := header.Height
 	decrement := uint32(1)
 	for height > 0 && len(locator) < wire.MaxBlockLocatorsPerMsg {
-		headerHash, err := r.getHeaderByHeight(height)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		headerHash, err := r.getHeaderByHeightContext(ctx, height)
 		if err != nil {
 			return nil, err
 		}
@@ -296,9 +316,9 @@ func (r *headersRepo) blockLocatorFromHeader(
 // scanners' height cache can answer with a block a reorg has just orphaned, for as long as it
 // keeps an entry, so a reorg's fork point is found with this instead.
 func (r *headersRepo) BlockOnActiveChain(
-	_ context.Context, hash chainhash.Hash,
+	ctx context.Context, hash chainhash.Hash,
 ) (uint32, *chainhash.Hash, bool, error) {
-	resp, err := r.rpcClient.call("getblockheader", []interface{}{hash.String(), true})
+	resp, err := r.rpcClient.callContext(ctx, "getblockheader", []interface{}{hash.String(), true})
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "not found") {
 			return 0, nil, false, repository.ErrBlockNotFound
@@ -380,7 +400,11 @@ func reversedHashBytes(h string) ([]byte, error) {
 // chainTipHash returns the node's current best block hash without recomputing it
 // from header bytes. Used by GetLatestBlock, which must report the real hash.
 func (r *headersRepo) chainTipHash() (*chainhash.Hash, uint32, error) {
-	resp, err := r.rpcClient.call("getbestblockhash", nil)
+	return r.chainTipHashContext(context.Background())
+}
+
+func (r *headersRepo) chainTipHashContext(ctx context.Context) (*chainhash.Hash, uint32, error) {
+	resp, err := r.rpcClient.callContext(ctx, "getbestblockhash", nil)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -392,7 +416,7 @@ func (r *headersRepo) chainTipHash() (*chainhash.Hash, uint32, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	header, err := r.getHeader(hashStr)
+	header, err := r.getHeaderContext(ctx, hashStr)
 	if err != nil {
 		return nil, 0, err
 	}

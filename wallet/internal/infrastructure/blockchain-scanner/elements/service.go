@@ -345,14 +345,21 @@ func (s *service) WatchNewAddresses(
 
 // tipHeight is the node's tip, as the scanners read it (cached for a second).
 func (s *service) tipHeight() (uint32, error) {
+	return s.tipHeightContext(context.Background())
+}
+
+func (s *service) tipHeightContext(ctx context.Context) (uint32, error) {
 	if s.tip != nil {
 		return s.tip()
 	}
 	if s.headersRepo == nil {
 		return 0, fmt.Errorf("no headers repository")
 	}
-	_, h, err := s.GetLatestBlock()
-	return h, err
+	hdr, err := s.headersRepo.ChainTip(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return hdr.Height, nil
 }
 
 func (s *service) WatchForUtxos(
@@ -383,8 +390,15 @@ func (s *service) StopWatchForAccount(accountName string) {
 }
 
 func (s *service) GetUtxos(utxoList []domain.Utxo) ([]domain.Utxo, error) {
+	return s.GetUtxosContext(context.Background(), utxoList)
+}
+
+func (s *service) GetUtxosContext(ctx context.Context, utxoList []domain.Utxo) ([]domain.Utxo, error) {
 	utxos := make([]domain.Utxo, 0, len(utxoList))
 	for _, u := range utxoList {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		key := u.UtxoKey
 		// Fetch the prevout tx via the node-level getrawtransaction (the node runs
 		// txindex), NOT importaddress+gettransaction. Those are wallet-level RPCs that
@@ -393,7 +407,7 @@ func (s *service) GetUtxos(utxoList []domain.Utxo) ([]domain.Utxo, error) {
 		// (the scanner uses block filters, not node-wallet imports, so the address was
 		// never imported with history). getrawtransaction needs no wallet context and
 		// resolves any txid (mempool or txindexed).
-		resp, err := s.rpcClient.call("getrawtransaction", []interface{}{key.TxID, true})
+		resp, err := s.rpcClient.callContext(ctx, "getrawtransaction", []interface{}{key.TxID, true})
 		if err != nil {
 			return nil, fmt.Errorf("getrawtransaction %s: %w", key.TxID, err)
 		}
@@ -430,12 +444,14 @@ func (s *service) GetUtxos(utxoList []domain.Utxo) ([]domain.Utxo, error) {
 			blockTimestamp, _ := m["blocktime"].(float64)
 			var blockHeight uint64
 			if blockHash != "" {
-				if hdr, herr := s.rpcClient.call("getblockheader", []interface{}{blockHash}); herr == nil {
+				if hdr, herr := s.rpcClient.callContext(ctx, "getblockheader", []interface{}{blockHash}); herr == nil {
 					if hm, ok := hdr.(map[string]interface{}); ok {
 						if h, ok := hm["height"].(float64); ok {
 							blockHeight = uint64(h)
 						}
 					}
+				} else if ctx != nil && ctx.Err() != nil {
+					return nil, ctx.Err()
 				}
 			}
 			utxo.ConfirmedStatus = domain.UtxoStatus{
@@ -457,10 +473,17 @@ func (s *service) GetUtxosForAddresses(
 }
 
 func (s *service) BroadcastTransaction(txHex string) (string, error) {
+	return s.BroadcastTransactionContext(context.Background(), txHex)
+}
+
+func (s *service) BroadcastTransactionContext(ctx context.Context, txHex string) (string, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	if _, err := transaction.NewTxFromHex(txHex); err != nil {
 		return "", fmt.Errorf("invalid tx: %s", err)
 	}
-	resp, err := s.rpcClient.call("sendrawtransaction", []interface{}{txHex})
+	resp, err := s.rpcClient.callContext(ctx, "sendrawtransaction", []interface{}{txHex})
 	if err != nil {
 		return "", err
 	}
@@ -486,7 +509,11 @@ func (s *service) GetTransactions(txids []string) ([]domain.Transaction, error) 
 // matching. Any RPC error, a missing asset, or a non-positive rate yields
 // (0, false) so callers fall back to the native fee asset.
 func (s *service) FeeExchangeRate(assetHex string) (uint64, bool) {
-	resp, err := s.rpcClient.call("getfeeexchangerates", nil)
+	return s.FeeExchangeRateContext(context.Background(), assetHex)
+}
+
+func (s *service) FeeExchangeRateContext(ctx context.Context, assetHex string) (uint64, bool) {
+	resp, err := s.rpcClient.callContext(ctx, "getfeeexchangerates", nil)
 	if err != nil {
 		return 0, false
 	}
@@ -499,7 +526,7 @@ func (s *service) FeeExchangeRate(assetHex string) (uint64, bool) {
 	// Best-effort label -> hex map; nil/empty if the node has no asset registry
 	// (the rate keys are then already hex) or doesn't support the call.
 	labels := make(map[string]string)
-	if lr, lerr := s.rpcClient.call("dumpassetlabels", nil); lerr == nil {
+	if lr, lerr := s.rpcClient.callContext(ctx, "dumpassetlabels", nil); lerr == nil {
 		if lm, ok := lr.(map[string]interface{}); ok {
 			for label, hexVal := range lm {
 				if h, ok := hexVal.(string); ok {
@@ -525,6 +552,10 @@ func (s *service) FeeExchangeRate(assetHex string) (uint64, bool) {
 }
 
 func (s *service) GetLatestBlock() ([]byte, uint32, error) {
+	return s.GetLatestBlockContext(context.Background())
+}
+
+func (s *service) GetLatestBlockContext(ctx context.Context) ([]byte, uint32, error) {
 	// SEQUENTIA: take the tip hash straight from the node rather than computing
 	// it via go-elements' block.Header.Hash(), which mis-serializes anchored
 	// Sequentia headers (it omits m_anchor_height/m_anchor_hash) and so would
@@ -533,14 +564,14 @@ func (s *service) GetLatestBlock() ([]byte, uint32, error) {
 	if !ok {
 		// Fallback for any non-node-RPC headers repo: derive from ChainTip.
 		// (The default Sequentia path always uses *headersRepo.)
-		block, err := s.headersRepo.ChainTip(context.Background())
+		block, err := s.headersRepo.ChainTip(ctx)
 		if err != nil {
 			return nil, 0, err
 		}
 		hash, _ := block.Hash()
 		return hash.CloneBytes(), block.Height, nil
 	}
-	hash, height, err := concrete.chainTipHash()
+	hash, height, err := concrete.chainTipHashContext(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -548,7 +579,11 @@ func (s *service) GetLatestBlock() ([]byte, uint32, error) {
 }
 
 func (s *service) GetBlockHash(height uint32) ([]byte, error) {
-	hash, err := s.headersRepo.GetBlockHashByHeight(context.Background(), height)
+	return s.GetBlockHashContext(context.Background(), height)
+}
+
+func (s *service) GetBlockHashContext(ctx context.Context, height uint32) ([]byte, error) {
+	hash, err := s.headersRepo.GetBlockHashByHeight(ctx, height)
 	if err != nil {
 		return nil, err
 	}
@@ -625,9 +660,12 @@ func addressFromScript(script []byte, net network.Network) string {
 func (s *service) RecoveryTime(ctx context.Context, accounts []string) (int64, error) {
 	var oldest int64
 	for _, account := range accounts {
-		s.lock.Lock()
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		s.lock.RLock()
 		sc := s.scanners[account]
-		s.lock.Unlock()
+		s.lock.RUnlock()
 		if sc == nil {
 			return 0, nil
 		}
@@ -733,9 +771,12 @@ func (s *service) AcknowledgeUtxos(account string, ch chan []*domain.Utxo, err e
 func (s *service) RecoveryHeight(ctx context.Context, accounts []string) (uint64, error) {
 	var minimum uint32
 	for _, account := range accounts {
-		s.lock.Lock()
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		s.lock.RLock()
 		sc := s.scanners[account]
-		s.lock.Unlock()
+		s.lock.RUnlock()
 		if sc == nil {
 			return 0, nil
 		}
