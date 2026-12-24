@@ -41,7 +41,7 @@ func (s *Server) routeMatches(tc *wsConn, matches []matcher.Match) {
 			_ = tc.send(&seqobv1.From{Msg: &seqobv1.From_Matched{Matched: matchedProto(mt, "taker", sid)}})
 		}
 		if mt.RestingCovenant == nil {
-			if mc, ok := s.makerConns.get(mt.RestingKey.MakerPubkey); ok && mc != tc {
+			if mc, ok := s.makerConnForOffer(mt.RestingKey); ok && mc != tc {
 				_ = mc.send(&seqobv1.From{Msg: &seqobv1.From_Matched{Matched: matchedProto(mt, "maker", sid)}})
 			}
 		}

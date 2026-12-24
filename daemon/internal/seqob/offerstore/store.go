@@ -103,6 +103,7 @@ type Store struct {
 	fills          map[string][]*CovenantFill    // pairKey -> recent covenant fill records (newest last), lazy
 	interactive    []*InteractiveWatch           // interactive fills the chain watcher follows to finality, oldest first, lazy
 	poolMoves      map[string]PoolMove           // pool key/txid -> the move the pool follower recorded (pool.go), lazy
+	onExpired      func(Key)                     // optional hook invoked under s.mu when SweepExpired removes a key
 	tradeLog       *os.File                      // B1: append-only JSONL sink so trade history survives a relay restart (nil = disabled)
 	interactiveCap uint64                        // P3.10: per-maker soft cap on committed capital per offer_asset (0 = disabled). An interactive offer that pushes the maker's cumulative offer_amount in an asset past this is demoted.
 }
@@ -208,6 +209,14 @@ func listing(o *seqobv1.Offer, listed uint64) (uint64, seqobv1.OfferStatus, bool
 // SubmitAt is Submit for an order listed at listed base atoms (see listing):
 // the relay passes the size the validator admitted it at.
 func (s *Store) SubmitAt(o *seqobv1.Offer, listed uint64) (Key, error) {
+	return s.SubmitAtHook(o, listed, nil)
+}
+
+// SubmitAtHook is SubmitAt with an optional beforeCommit callback invoked under
+// the store lock after verifying the key does not exist and outpoint claims pass,
+// but before mutating store state or broadcasting events. Returning an error
+// aborts the submit cleanly with no state change.
+func (s *Store) SubmitAtHook(o *seqobv1.Offer, listed uint64, beforeCommit func() error) (Key, error) {
 	if err := offer.VerifyOffer(o); err != nil {
 		return Key{}, fmt.Errorf("offer signature: %w", err)
 	}
@@ -224,6 +233,12 @@ func (s *Store) SubmitAt(o *seqobv1.Offer, listed uint64) (Key, error) {
 	if err != nil {
 		s.mu.Unlock()
 		return Key{}, err
+	}
+	if beforeCommit != nil {
+		if err := beforeCommit(); err != nil {
+			s.mu.Unlock()
+			return Key{}, err
+		}
 	}
 	var ev *evicted
 	if gone != nil {
@@ -273,24 +288,40 @@ func (s *Store) Edit(o *seqobv1.Offer) error { return s.EditAt(o, 0) }
 // covenant order re-signed while it rests at its remainder keeps the size its
 // outpoint holds.
 func (s *Store) EditAt(o *seqobv1.Offer, listed uint64) error {
+	_, err := s.EditAtHook(o, listed, nil)
+	return err
+}
+
+// EditAtHook is EditAt with an optional beforeCommit callback invoked under the
+// store lock with the replaced offer's created_at_unix before any store state is
+// mutated or broadcast. Returning an error aborts the edit cleanly with no state
+// change.
+func (s *Store) EditAtHook(o *seqobv1.Offer, listed uint64, beforeCommit func(prevCreatedAt uint64) error) (uint64, error) {
 	if err := offer.VerifyOffer(o); err != nil {
-		return fmt.Errorf("offer signature: %w", err)
+		return 0, fmt.Errorf("offer signature: %w", err)
 	}
 	k := keyOf(o)
 	s.mu.Lock()
 	old, ok := s.entries[k]
 	if !ok {
 		s.mu.Unlock()
-		return fmt.Errorf("offer %s/%s not found", k.MakerPubkey, k.OfferID)
+		return 0, fmt.Errorf("offer %s/%s not found", k.MakerPubkey, k.OfferID)
 	}
-	if o.GetCreatedAtUnix() < old.Offer.GetCreatedAtUnix() {
+	prevCreatedAt := old.Offer.GetCreatedAtUnix()
+	if o.GetCreatedAtUnix() < prevCreatedAt {
 		s.mu.Unlock()
-		return fmt.Errorf("edit created_at_unix moved backwards")
+		return 0, fmt.Errorf("edit created_at_unix moved backwards")
 	}
 	gone, err := s.claimLocked(k, o)
 	if err != nil {
 		s.mu.Unlock()
-		return err
+		return 0, err
+	}
+	if beforeCommit != nil {
+		if err := beforeCommit(prevCreatedAt); err != nil {
+			s.mu.Unlock()
+			return 0, err
+		}
 	}
 	var ev *evicted
 	if gone != nil {
@@ -315,7 +346,7 @@ func (s *Store) EditAt(o *seqobv1.Offer, listed uint64) error {
 	s.announceEvicted(ev)
 	s.broadcast(Event{Type: EventRemoved, Pair: old.Offer.GetPair(), Confidential: old.Offer.GetConfidential(), Ref: &seqobv1.OfferRef{OfferId: k.OfferID, MakerPubkey: k.MakerPubkey}})
 	s.broadcastListed(o, st)
-	return nil
+	return prevCreatedAt, nil
 }
 
 // Cancel verifies a signed cancel and removes the offer. The nonce must exceed
@@ -768,6 +799,14 @@ func nonceBefore(n, createdAtUnix uint64) bool {
 	return n < createdAtUnix
 }
 
+// SetOnExpired registers an optional callback invoked under the store lock for each
+// key removed by SweepExpired. Callers must not re-enter the store from fn.
+func (s *Store) SetOnExpired(fn func(Key)) {
+	s.mu.Lock()
+	s.onExpired = fn
+	s.mu.Unlock()
+}
+
 // SweepExpired removes offers whose expires_at_unix has passed, emitting EXPIRED
 // status then removal. Returns the number swept.
 func (s *Store) SweepExpired() int {
@@ -796,6 +835,9 @@ func (s *Store) SweepExpired() int {
 		e.Status = seqobv1.OfferStatus_OFFER_STATUS_EXPIRED
 		evs = append(evs, ev{pair: e.Offer.GetPair(), conf: e.Offer.GetConfidential(), st: e.orderStatus(k), ref: &seqobv1.OfferRef{OfferId: k.OfferID, MakerPubkey: k.MakerPubkey}})
 		s.remove(k)
+		if s.onExpired != nil {
+			s.onExpired(k)
+		}
 	}
 	s.mu.Unlock()
 	for _, e := range evs {
@@ -836,10 +878,19 @@ func (s *Store) SweepExpired() int {
 // The caller applies this only after a grace period in which the maker did not come
 // back, so a blip still costs nothing.
 func (s *Store) RemoveInteractiveByMaker(makerPubkey string) int {
+	return s.RemoveInteractiveByMakerIf(makerPubkey, nil)
+}
+
+// RemoveInteractiveByMakerIf removes interactive offers of makerPubkey for which
+// shouldRemove (if non-nil) returns true, evaluated atomically under the store lock.
+func (s *Store) RemoveInteractiveByMakerIf(makerPubkey string, shouldRemove func(Key) bool) int {
 	s.mu.Lock()
 	victims := make([]Key, 0)
 	for k, e := range s.entries {
 		if k.MakerPubkey == makerPubkey && !offer.FilledWithoutMaker(e.Offer) {
+			if shouldRemove != nil && !shouldRemove(k) {
+				continue
+			}
 			victims = append(victims, k)
 		}
 	}
@@ -868,6 +919,15 @@ func (s *Store) RemoveInteractiveByMaker(makerPubkey string) int {
 // process would honor. The caller names the keys the departed connection itself
 // posted; a key re-posted since (and so owned by a live connection) is not passed in.
 func (s *Store) RemoveInteractiveByKeys(keys []Key) int {
+	return s.RemoveInteractiveByKeysIf(keys, nil)
+}
+
+// RemoveInteractiveByKeysIf is RemoveInteractiveByKeys with an optional predicate
+// evaluated atomically under the store lock before removing each key.
+func (s *Store) RemoveInteractiveByKeysIf(keys []Key, shouldRemove func(Key) bool) int {
+	if len(keys) == 0 {
+		return 0
+	}
 	s.mu.Lock()
 	type ev struct {
 		pair *seqobv1.AssetPair
@@ -878,6 +938,47 @@ func (s *Store) RemoveInteractiveByKeys(keys []Key) int {
 	for _, k := range keys {
 		e, ok := s.entries[k]
 		if !ok || offer.FilledWithoutMaker(e.Offer) {
+			continue
+		}
+		if shouldRemove != nil && !shouldRemove(k) {
+			continue
+		}
+		evs = append(evs, ev{pair: e.Offer.GetPair(), conf: e.Offer.GetConfidential(), ref: &seqobv1.OfferRef{OfferId: k.OfferID, MakerPubkey: k.MakerPubkey}})
+		s.remove(k)
+	}
+	s.mu.Unlock()
+	for _, e := range evs {
+		s.broadcast(Event{Type: EventRemoved, Pair: e.pair, Confidential: e.conf, Ref: e.ref})
+	}
+	return len(evs)
+}
+
+// RemoveSameChainByKeys removes only the named interactive same-chain offers,
+// sparing covenants and durable cross-chain/Lightning/restricted offers as well
+// as any sibling connection's offers under the same maker_pubkey.
+func (s *Store) RemoveSameChainByKeys(keys []Key) int {
+	return s.RemoveSameChainByKeysIf(keys, nil)
+}
+
+// RemoveSameChainByKeysIf is RemoveSameChainByKeys with an optional predicate
+// evaluated atomically under the store lock before removing each key.
+func (s *Store) RemoveSameChainByKeysIf(keys []Key, shouldRemove func(Key) bool) int {
+	if len(keys) == 0 {
+		return 0
+	}
+	s.mu.Lock()
+	type ev struct {
+		pair *seqobv1.AssetPair
+		conf bool
+		ref  *seqobv1.OfferRef
+	}
+	evs := make([]ev, 0, len(keys))
+	for _, k := range keys {
+		e, ok := s.entries[k]
+		if !ok || e.Offer.GetSameChain() == nil || offer.FilledWithoutMaker(e.Offer) {
+			continue
+		}
+		if shouldRemove != nil && !shouldRemove(k) {
 			continue
 		}
 		evs = append(evs, ev{pair: e.Offer.GetPair(), conf: e.Offer.GetConfidential(), ref: &seqobv1.OfferRef{OfferId: k.OfferID, MakerPubkey: k.MakerPubkey}})
@@ -891,12 +992,21 @@ func (s *Store) RemoveInteractiveByKeys(keys []Key) int {
 }
 
 func (s *Store) RemoveByMaker(makerPubkey string) int {
+	return s.RemoveByMakerIf(makerPubkey, nil)
+}
+
+// RemoveByMakerIf is RemoveByMaker with an optional predicate evaluated atomically
+// under the store lock before removing each key.
+func (s *Store) RemoveByMakerIf(makerPubkey string, shouldRemove func(Key) bool) int {
 	s.mu.Lock()
 	victims := make([]Key, 0)
 	for k, e := range s.entries {
 		// Evict ONLY interactive same-chain co-sign offers (they need the maker online now). A same-chain
 		// COVENANT offer carries a covenant and is permissionless, so it is spared alongside cross/lightning.
 		if k.MakerPubkey == makerPubkey && e.Offer.GetSameChain() != nil && !offer.FilledWithoutMaker(e.Offer) {
+			if shouldRemove != nil && !shouldRemove(k) {
+				continue
+			}
 			victims = append(victims, k)
 		}
 	}

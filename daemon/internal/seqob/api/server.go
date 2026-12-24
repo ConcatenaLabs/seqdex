@@ -57,21 +57,22 @@ type Server struct {
 	crossDeadline time.Duration
 	upgrader      websocket.Upgrader
 
-	// makerConns tracks WS connections by registered maker_pubkey so a lift can be
-	// routed to an online maker. Best-effort (Phase-1).
+	// makerConns tracks live maker WS connections by both (maker_pubkey, offer_id)
+	// and maker_pubkey, so multiple maker processes sharing one key coexist and each
+	// lift routes to the connection that posted that offer.
 	makerConns *connRegistry
+
+	// graceMu guards the single coalesced reconnect-grace eviction queue so rapid
+	// disconnect churn never spawns unbounded sleeping goroutines.
+	graceMu     sync.Mutex
+	graceOffers map[offerstore.Key]graceOfferEntry
+	graceMakers map[string]time.Time
+	graceTimer  *time.Timer
 
 	// reporters are the makers whose own trade reports are recorded
 	// (SetTradeReporters, POST /v1/trades/report).
 	reportersMu sync.Mutex
 	reporters   map[string]bool
-
-	// offerOwners tracks which CONNECTION posted each resting offer. Pubkey-scoped
-	// eviction cannot tell two maker processes sharing one identity key apart (a
-	// requote overlap, a stray sibling), so a dead process's offers ghosted while any
-	// live sibling pinned the pubkey. Ownership transfers on a re-post of the same key.
-	ownerMu     sync.Mutex
-	offerOwners map[offerstore.Key]*wsConn
 
 	// liftMu guards liftActive, the per-offer active-lift-session map (P3.10): one live
 	// lift session per NON-covenant offer, so two takers cannot open concurrent sessions
@@ -123,7 +124,8 @@ func New(store *offerstore.Store, v *validator.Validator, sessions *session.Rout
 			CheckOrigin:     func(*http.Request) bool { return true },
 		},
 		makerConns:  newConnRegistry(),
-		offerOwners: make(map[offerstore.Key]*wsConn),
+		graceOffers: make(map[offerstore.Key]graceOfferEntry),
+		graceMakers: make(map[string]time.Time),
 		liftActive:  make(map[offerstore.Key]string),
 		takerConns:  make(map[string]*wsConn),
 		pumped:      make(map[string]map[session.Role]int),
@@ -131,6 +133,8 @@ func New(store *offerstore.Store, v *validator.Validator, sessions *session.Rout
 	// The relay notifies an online maker (via From.lift_requested) whenever a taker
 	// lifts one of its offers, so the maker can derive the E2E key and co-sign.
 	sessions.SetNotifyMaker(srv.notifyMaker)
+	// Clean up per-offer WS ownership entries atomically when TTL expiry sweeps an offer.
+	store.SetOnExpired(srv.makerConns.deleteOffer)
 	// Wire the book into the validator so a byte-identical replay of a resting offer
 	// is recognized and declined the victim maker's per-pubkey rate budget (ITEM A).
 	v.SetBook(store)
@@ -195,6 +199,9 @@ func (s *Server) handleOfferSubmit(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, http.StatusConflict, "submit: "+err.Error())
 		return
 	}
+	// Clear any dead ownership tombstone from an earlier expired WS-posted offer with
+	// the same key so this REST-posted offer is cleanly unowned (wildcard-eligible).
+	s.makerConns.deleteOffer(k)
 	// Cross against the resting opposite side under the order's time-in-force to keep
 	// the book consistent. The REST path has no persistent connection to push
 	// From.matched to (WS clients receive it); the returned status reflects the
@@ -248,6 +255,7 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, http.StatusConflict, "cancel: "+err.Error())
 		return
 	}
+	s.makerConns.deleteOffer(offerstore.Key{MakerPubkey: c.GetMakerPubkey(), OfferID: c.GetOfferId()})
 	writeProto(w, &seqobv1.OrderStatus{
 		OfferId:     c.GetOfferId(),
 		MakerPubkey: c.GetMakerPubkey(),
@@ -709,7 +717,7 @@ func (s *Server) offerLiftable(o *seqobv1.Offer, now int64) bool {
 	if s.makerConns == nil || !needsLiveMaker(o) {
 		return true
 	}
-	if _, ok := s.makerConns.get(o.GetMakerPubkey()); ok {
+	if _, ok := s.makerConnForOffer(offerstore.Key{MakerPubkey: o.GetMakerPubkey(), OfferID: o.GetOfferId()}); ok {
 		return true
 	}
 	// GRACE. Posting an offer and then connecting to serve it is a legitimate order: a maker may

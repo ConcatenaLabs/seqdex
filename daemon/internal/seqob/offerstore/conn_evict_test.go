@@ -1,6 +1,10 @@
 package offerstore
 
-import "testing"
+import (
+	"testing"
+
+	seqobv1 "github.com/aejkcs50/seqdex/daemon/api-spec/protobuf/gen/seqob/v1"
+)
 
 // Pubkey-scoped eviction cannot tell two maker processes sharing one identity key
 // apart: while any sibling stayed connected, a dead sibling's offers ghosted at top of
@@ -43,5 +47,37 @@ func TestRemoveInteractiveByKeysSparesCovenants(t *testing.T) {
 	}
 	if n := s.RemoveInteractiveByKeys([]Key{{MakerPubkey: cov.GetMakerPubkey(), OfferID: "c1"}}); n != 0 {
 		t.Fatalf("evicted %d covenant offer(s); a covenant needs no maker present", n)
+	}
+}
+
+func TestRemoveSameChainByKeysRemovesOnlyNamedSameChainOffers(t *testing.T) {
+	s := New(nil)
+	k := key(t)
+	sameDead := mkOffer(t, k, "same-dead", 1799999999)
+	sameLive := mkOffer(t, k, "same-live", 1799999999)
+	crossDead := mkCrossOffer(t, k, "cross-dead", 1799999999)
+	covDead := mkCovOffer(t, k, "cov-dead", "covtx2", 0, 100)
+	for _, o := range []*seqobv1.Offer{sameDead, sameLive, crossDead, covDead} {
+		if _, err := s.Submit(o); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pub := sameDead.GetMakerPubkey()
+	n := s.RemoveSameChainByKeys([]Key{
+		{MakerPubkey: pub, OfferID: "same-dead"},
+		{MakerPubkey: pub, OfferID: "cross-dead"},
+		{MakerPubkey: pub, OfferID: "cov-dead"},
+	})
+	if n != 1 {
+		t.Fatalf("RemoveSameChainByKeys removed %d; want 1 (same-dead only)", n)
+	}
+	if _, ok := s.Get(Key{MakerPubkey: pub, OfferID: "same-dead"}); ok {
+		t.Fatal("same-dead should have been removed")
+	}
+	for _, id := range []string{"same-live", "cross-dead", "cov-dead"} {
+		if _, ok := s.Get(Key{MakerPubkey: pub, OfferID: id}); !ok {
+			t.Fatalf("%s must be spared by RemoveSameChainByKeys", id)
+		}
 	}
 }
