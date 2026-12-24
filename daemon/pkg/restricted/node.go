@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -12,12 +13,20 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aejkcs50/seqdex/daemon/internal/posfinality"
 	"github.com/aejkcs50/seqdex/daemon/pkg/xchain"
 )
 
+// errNoFeeCoins marks that SelectFeeCoins found no explicit spendable wallet
+// coins covering the required fee in any candidate asset (distinct from RPC or
+// lockunspent operational errors).
+var errNoFeeCoins = errors.New("no explicit spendable fee coins")
+
 const (
-	lockFeeVBytes   = 900
-	refundFeeVBytes = 400
+	lockFeeVBytes    = 900
+	refundFeeVBytes  = 400
+	respendBaseVsize = 250
+	certLookback     = 144
 )
 
 // Node is the Sequentia node and the wallet a party pays fees and pots from.
@@ -385,6 +394,16 @@ func (n *Node) SignWallet(u *Unsigned) error {
 // accepts wrapped-segwit and legacy wallet inputs (copying scriptSig as well as
 // witness) and verifies that every fee input was signed.
 func (n *Node) SignRefundWallet(u *Unsigned) error {
+	return n.signWalletInputs(u, 1, "fee input")
+}
+
+// SignAllWallet signs every input of a wallet transaction (copying scriptSig
+// as well as witness) and verifies that every input was signed without error.
+func (n *Node) SignAllWallet(u *Unsigned) error {
+	return n.signWalletInputs(u, 0, "input")
+}
+
+func (n *Node) signWalletInputs(u *Unsigned, start int, label string) error {
 	raw, err := u.Hex()
 	if err != nil {
 		return err
@@ -414,14 +433,14 @@ func (n *Node) SignRefundWallet(u *Unsigned) error {
 			errByOutpoint[outpointKey(e.Txid, e.Vout)] = e.Error
 		}
 	}
-	for i := 1; i < len(signed.Inputs); i++ {
+	for i := start; i < len(signed.Inputs); i++ {
 		op := InputOutpoint(u.Tx.Inputs[i])
 		if msg, bad := errByOutpoint[outpointKey(op.Txid, op.Vout)]; bad {
-			return fmt.Errorf("wallet signing failed for fee input %d (%s:%d): %s", i, op.Txid, op.Vout, msg)
+			return fmt.Errorf("wallet signing failed for %s %d (%s:%d): %s", label, i, op.Txid, op.Vout, msg)
 		}
 		in := signed.Inputs[i]
 		if len(in.Witness) == 0 && len(in.Script) == 0 {
-			return fmt.Errorf("wallet did not sign fee input %d (%s:%d)", i, op.Txid, op.Vout)
+			return fmt.Errorf("wallet did not sign %s %d (%s:%d)", label, i, op.Txid, op.Vout)
 		}
 		u.Tx.Inputs[i].Witness = in.Witness
 		u.Tx.Inputs[i].Script = in.Script
@@ -532,6 +551,166 @@ func (n *Node) CoinAt(txid string, vout uint32) (*Coin, error) {
 func (n *Node) InMempool(txid string) bool {
 	var e json.RawMessage
 	return n.rpc().Call(&e, "getmempoolentry", txid) == nil
+}
+
+// TxStatus describes where a transaction currently stands on the node: in a
+// block of the active chain (with its PoS certification and Bitcoin anchor
+// burial), in the mempool, or absent from both.
+type TxStatus struct {
+	InChain            bool
+	InMempool          bool
+	BlockHash          string
+	Height             int64
+	Confirmations      int64
+	Certified          bool
+	CertPresent        bool
+	Anchored           bool
+	AnchorStatus       string
+	AnchorDepth        int64
+	HeaderDepth        *int64
+	BlockAnchorMissing bool
+}
+
+// Final reports whether the transaction is in a certified block of the active
+// chain whose Bitcoin anchor is buried by at least requiredDepth blocks (or, on
+// an unanchored chain, buried by at least requiredDepth blocks above it).
+func (ts TxStatus) Final(requiredDepth int64) bool {
+	if !ts.InChain {
+		return false
+	}
+	if requiredDepth < 1 {
+		requiredDepth = 1
+	}
+	if ts.CertPresent && !ts.Certified {
+		return false
+	}
+	if ts.Anchored {
+		if ts.BlockAnchorMissing || ts.AnchorStatus != "ok" {
+			return false
+		}
+		if ts.HeaderDepth != nil && *ts.HeaderDepth < requiredDepth {
+			return false
+		}
+		return ts.AnchorDepth >= requiredDepth
+	}
+	return ts.AnchorDepth >= requiredDepth
+}
+
+// TxStatus reports whether txid is in a block of the active chain (with its
+// PoS certification and Bitcoin anchor burial), in the mempool, or absent from
+// both. Transport or RPC errors (including a node without -txindex) are
+// returned as errors, never reported as absence.
+func (n *Node) TxStatus(txid string) (TxStatus, error) {
+	var ts TxStatus
+	var tx struct {
+		BlockHash     string `json:"blockhash"`
+		Confirmations *int64 `json:"confirmations"`
+	}
+	if err := n.rpc().Call(&tx, "getrawtransaction", txid, true); err != nil {
+		if strings.Contains(err.Error(), "txindex") {
+			return ts, err
+		}
+		if strings.Contains(err.Error(), "No such mempool or blockchain transaction") {
+			return ts, nil
+		}
+		return ts, err
+	}
+	if tx.BlockHash != "" && (tx.Confirmations == nil || *tx.Confirmations > 0) {
+		var hdr struct {
+			Confirmations int64  `json:"confirmations"`
+			Height        int64  `json:"height"`
+			AnchorHeight  *int64 `json:"anchorheight"`
+			posfinality.Header
+		}
+		if err := n.rpc().Call(&hdr, "getblockheader", tx.BlockHash, true); err != nil {
+			return ts, err
+		}
+		if hdr.Confirmations > 0 {
+			ts.InChain = true
+			ts.BlockHash = tx.BlockHash
+			ts.Height = hdr.Height
+			ts.Confirmations = hdr.Confirmations
+			ts.HeaderDepth = hdr.AnchorDepth
+			ts.Certified, ts.CertPresent = hdr.Verdict()
+			if hdr.PosFinal == nil && ts.CertPresent && !ts.Certified {
+				cert, cerr := n.certifiedAbove(hdr.Height, hdr.Confirmations)
+				if cerr != nil {
+					return ts, cerr
+				}
+				ts.Certified = cert
+			}
+			st, aerr := n.Chain.GetAnchorStatus()
+			if aerr != nil {
+				if strings.Contains(aerr.Error(), "not enabled") {
+					ts.Anchored = false
+					ts.AnchorDepth = hdr.Confirmations - 1
+					return ts, nil
+				}
+				return ts, aerr
+			}
+			ts.Anchored = true
+			ts.AnchorStatus = st.AnchorStatus
+			if hdr.AnchorHeight == nil {
+				ts.BlockAnchorMissing = true
+			} else {
+				depth := st.AnchorHeight - *hdr.AnchorHeight
+				if depth < 0 {
+					depth = 0
+				}
+				if hdr.AnchorDepth != nil && *hdr.AnchorDepth < depth {
+					depth = *hdr.AnchorDepth
+				}
+				ts.AnchorDepth = depth
+			}
+			return ts, nil
+		}
+	}
+	var entry json.RawMessage
+	if err := n.rpc().Call(&entry, "getmempoolentry", txid); err != nil {
+		if strings.Contains(err.Error(), "Transaction not in mempool") {
+			return ts, nil
+		}
+		return ts, err
+	}
+	ts.InMempool = true
+	return ts, nil
+}
+
+// certifiedAbove looks for a legacy descendant certificate. At the activation
+// boundary the first explicit verdict already accounts for later proofs.
+func (n *Node) certifiedAbove(height, confirmations int64) (bool, error) {
+	top := height + confirmations - 1
+	if top > height+certLookback {
+		top = height + certLookback
+	}
+	for h := height + 1; h <= top; h++ {
+		var bh string
+		if err := n.rpc().Call(&bh, "getblockhash", h); err != nil {
+			return false, err
+		}
+		var hdr posfinality.Header
+		if err := n.rpc().Call(&hdr, "getblockheader", bh, true); err != nil {
+			return false, err
+		}
+		if final, _ := hdr.Verdict(); hdr.PosFinal != nil || final {
+			return final, nil
+		}
+	}
+	return false, nil
+}
+
+// AbandonTransaction marks an unconfirmed, non-mempool wallet transaction as
+// abandoned so the wallet stops hiding its inputs and stops rebroadcasting it.
+// Returns nil if the wallet does not hold txid.
+func (n *Node) AbandonTransaction(txid string) error {
+	var nothing interface{}
+	if err := n.rpc().Call(&nothing, "abandontransaction", txid); err != nil {
+		if strings.Contains(err.Error(), "Invalid or non-wallet transaction id") {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 // AnySpent says whether a block has spent an input of u, which then can no
@@ -685,7 +864,7 @@ func (n *Node) SelectFeeCoins(rates map[string]uint64, excludeAssets, skipOutpoi
 	}
 	sort.Strings(accepted)
 	if len(accepted) == 0 {
-		return nil, fmt.Errorf("the node accepts no usable fee assets")
+		return nil, fmt.Errorf("%w: the node accepts no usable fee assets", errNoFeeCoins)
 	}
 	n.selectMu.Lock()
 	defer n.selectMu.Unlock()
@@ -845,7 +1024,7 @@ func (n *Node) SelectFeeCoins(rates map[string]uint64, excludeAssets, skipOutpoi
 		asset, coins, fee, ok = pick(allSafe)
 	}
 	if !ok {
-		return nil, fmt.Errorf("the wallet holds no explicit spendable coins covering the refund fee in any accepted fee asset (accepted: %s)", strings.Join(accepted, ", "))
+		return nil, fmt.Errorf("%w: the wallet holds no explicit spendable coins covering the refund fee in any accepted fee asset (accepted: %s)", errNoFeeCoins, strings.Join(accepted, ", "))
 	}
 	var toLock []Coin
 	usedExtra := false
@@ -939,54 +1118,241 @@ func (n *Node) WalletOutpoints() (map[string]bool, error) {
 	return m, nil
 }
 
-// Respend spends a wallet coin back to the wallet, its fee in feeAsset
-// reckoned for vsize virtual bytes, so a transaction signed over it can never
-// be mined. A fee above a waiting transaction's lets it replace one that
-// signals BIP125.
+// Respend spends a wallet coin back to the wallet, paying at least vsize
+// virtual bytes at rfaPerVb reference atoms per vbyte, so a transaction signed
+// over it can never be mined. It prefers feeAsset when accepted and funded, and
+// falls back to any accepted fee asset held by the wallet (or to c itself if
+// c's asset is accepted and covers the fee). Any temporary fee-coin locks are
+// released on every error path.
 func (n *Node) Respend(c Coin, feeAsset string, rfaPerVb, vsize uint64) (string, error) {
-	fee, err := n.FeeAtoms(feeAsset, vsize, rfaPerVb)
+	if rfaPerVb == 0 {
+		return "", fmt.Errorf("fee rate must be positive")
+	}
+	rates, err := n.FeeRates()
 	if err != nil {
 		return "", err
 	}
-	fa, err := ReverseHex(feeAsset)
-	if err != nil {
-		return "", err
-	}
-	dest, err := n.NewScript()
-	if err != nil {
-		return "", err
-	}
-	coins := []Coin{c}
-	outs := []Out{}
-	if c.Asset == fa {
-		if c.Value <= fee {
-			return "", fmt.Errorf("the coin does not cover the fee")
+	cAsset := strings.ToLower(Display(c.Asset))
+	pref := strings.ToLower(strings.TrimSpace(feeAsset))
+	skipOutpoints := map[string]bool{outpointKey(c.Txid, c.Vout): true}
+
+	broadcastReconciled := func(u *Unsigned) (string, error) {
+		txid := u.Txid()
+		if _, berr := n.Broadcast(u); berr != nil {
+			onChain := n.InMempool(txid)
+			if !onChain {
+				if bh, cerr := n.Chain.BlockHashOfTx(txid); cerr == nil && bh != "" {
+					onChain = true
+				}
+			}
+			if !onChain {
+				return "", berr
+			}
 		}
-		outs = append(outs, Out{c.Asset, c.Value - fee, dest}, Out{fa, fee, nil})
-	} else {
-		fc, err := n.WalletCoins(feeAsset, fee)
-		if err != nil {
-			return "", err
-		}
-		var sum uint64
-		for _, x := range fc {
-			sum += x.Value
-		}
-		coins = append(coins, fc...)
-		outs = append(outs, Out{c.Asset, c.Value, dest})
-		if sum > fee {
-			outs = append(outs, Out{fa, sum - fee, dest})
-		}
-		outs = append(outs, Out{fa, fee, nil})
+		return txid, nil
 	}
-	u, err := Build(coins, outs, 0)
-	if err != nil {
-		return "", err
+
+	trySelfFunded := func(assetHex string, rate uint64) (string, bool, error) {
+		selfVsize := uint64(200) + estimatedInputVsize(c)
+		if vsize > selfVsize {
+			selfVsize = vsize
+		}
+		fee, ferr := feeAtomsForRate(rate, selfVsize, rfaPerVb)
+		if ferr != nil {
+			return "", false, nil
+		}
+		dust, derr := feeAtomsForRate(rate, 30, 1)
+		if derr != nil {
+			return "", false, nil
+		}
+		if c.Value <= fee || c.Value-fee < dust {
+			return "", false, nil
+		}
+		dest, serr := n.NewScript()
+		if serr != nil {
+			return "", true, serr
+		}
+		buildAndSign := func(targetFee uint64) (*Unsigned, error) {
+			u, berr := Build([]Coin{c}, []Out{{c.Asset, c.Value - targetFee, dest}, {c.Asset, targetFee, nil}}, 0)
+			if berr != nil {
+				return nil, berr
+			}
+			if werr := n.SignAllWallet(u); werr != nil {
+				return nil, werr
+			}
+			return u, nil
+		}
+		u, uerr := buildAndSign(fee)
+		if uerr != nil {
+			return "", true, uerr
+		}
+		if actualVsize := uint64(u.Tx.VirtualSize()); actualVsize > 0 {
+			minActualFee, aerr := feeAtomsForRate(rate, actualVsize, rfaPerVb)
+			if aerr != nil {
+				return "", true, aerr
+			}
+			if fee < minActualFee {
+				if c.Value <= minActualFee || c.Value-minActualFee < dust {
+					return "", false, nil
+				}
+				fee = minActualFee
+				u, uerr = buildAndSign(fee)
+				if uerr != nil {
+					return "", true, uerr
+				}
+				if v2 := uint64(u.Tx.VirtualSize()); v2 > 0 {
+					minActualFee2, aerr2 := feeAtomsForRate(rate, v2, rfaPerVb)
+					if aerr2 != nil {
+						return "", true, aerr2
+					}
+					if fee < minActualFee2 {
+						return "", true, fmt.Errorf("signed respend vsize %d requires fee %d of %s, built with %d", v2, minActualFee2, assetHex, fee)
+					}
+				}
+			}
+		}
+		txid, berr := broadcastReconciled(u)
+		return txid, true, berr
 	}
-	if err := n.SignWallet(u); err != nil {
-		return "", err
+
+	respendWithFeeCoins := func(fb *FallbackFee, rate uint64) (txid string, retErr error) {
+		broadcastOK := false
+		defer func() {
+			if !broadcastOK && len(fb.LockedCoins) > 0 {
+				if uerr := n.Unlock(fb.LockedCoins); uerr != nil {
+					retErr = fmt.Errorf("%w (unlock respend fee coins failed: %v)", retErr, uerr)
+				}
+			}
+			n.unreserve(fb.Coins)
+		}()
+		fa, ferr := ReverseHex(fb.Asset)
+		if ferr != nil {
+			return "", ferr
+		}
+		dest, derr := n.NewScript()
+		if derr != nil {
+			return "", derr
+		}
+		var haveF uint64
+		for _, fc := range fb.Coins {
+			nextHave, aerr := addUint64(haveF, fc.Value)
+			if aerr != nil {
+				return "", fmt.Errorf("respend fee coins: %w", aerr)
+			}
+			haveF = nextHave
+		}
+		var changeDest []byte
+		buildAndSign := func(targetFee uint64) (*Unsigned, uint64, error) {
+			coins := append([]Coin{c}, fb.Coins...)
+			f := targetFee
+			var outs []Out
+			if c.Asset == fa {
+				total, aerr := addUint64(c.Value, haveF)
+				if aerr != nil {
+					return nil, 0, fmt.Errorf("respend total: %w", aerr)
+				}
+				if total <= f || total-f < fb.Dust {
+					return nil, 0, fmt.Errorf("respend inputs hold %d of %s, short of fee %d", total, fb.Asset, f)
+				}
+				outs = []Out{{c.Asset, total - f, dest}, {fa, f, nil}}
+			} else {
+				if haveF < f {
+					return nil, 0, fmt.Errorf("respend fee coins hold %d of %s, short of fee %d", haveF, fb.Asset, f)
+				}
+				outs = []Out{{c.Asset, c.Value, dest}}
+				if rem := haveF - f; rem > 0 {
+					if rem < fb.Dust {
+						f = haveF
+					} else {
+						if changeDest == nil {
+							s, serr := n.NewScript()
+							if serr != nil {
+								return nil, 0, serr
+							}
+							changeDest = s
+						}
+						outs = append(outs, Out{fa, rem, changeDest})
+					}
+				}
+				outs = append(outs, Out{fa, f, nil})
+			}
+			u, berr := Build(coins, outs, 0)
+			if berr != nil {
+				return nil, 0, berr
+			}
+			if werr := n.SignAllWallet(u); werr != nil {
+				return nil, 0, werr
+			}
+			return u, f, nil
+		}
+		u, fee, uerr := buildAndSign(fb.Fee)
+		if uerr != nil {
+			return "", uerr
+		}
+		if actualVsize := uint64(u.Tx.VirtualSize()); actualVsize > 0 {
+			minActualFee, aerr := feeAtomsForRate(rate, actualVsize, rfaPerVb)
+			if aerr != nil {
+				return "", aerr
+			}
+			if fee < minActualFee {
+				u, fee, uerr = buildAndSign(minActualFee)
+				if uerr != nil {
+					return "", uerr
+				}
+				if v2 := uint64(u.Tx.VirtualSize()); v2 > 0 {
+					minActualFee2, aerr2 := feeAtomsForRate(rate, v2, rfaPerVb)
+					if aerr2 != nil {
+						return "", aerr2
+					}
+					if fee < minActualFee2 {
+						return "", fmt.Errorf("signed respend vsize %d requires fee %d of %s, built with %d", v2, minActualFee2, fb.Asset, fee)
+					}
+				}
+			}
+		}
+		id, berr := broadcastReconciled(u)
+		if berr != nil {
+			return "", berr
+		}
+		broadcastOK = true
+		return id, nil
 	}
-	return n.Broadcast(u)
+
+	baseVsize := respendBaseVsize + estimatedInputVsize(c)
+	if vsize > baseVsize {
+		baseVsize = vsize
+	}
+	if pref != "" {
+		if rate := rates[pref]; rate > 0 {
+			if cAsset == pref {
+				if txid, tried, serr := trySelfFunded(pref, rate); tried {
+					return txid, serr
+				}
+			}
+			fb, selErr := n.SelectFeeCoins(map[string]uint64{pref: rate}, nil, skipOutpoints, nil, nil, rfaPerVb, baseVsize, estimatedInputVsize)
+			if selErr == nil {
+				return respendWithFeeCoins(fb, rate)
+			}
+			if !errors.Is(selErr, errNoFeeCoins) {
+				return "", selErr
+			}
+		}
+	}
+	fb, selErr := n.SelectFeeCoins(rates, nil, skipOutpoints, nil, nil, rfaPerVb, baseVsize, estimatedInputVsize)
+	if selErr == nil {
+		return respendWithFeeCoins(fb, rates[fb.Asset])
+	}
+	if !errors.Is(selErr, errNoFeeCoins) {
+		return "", selErr
+	}
+	if cAsset != pref {
+		if rate := rates[cAsset]; rate > 0 {
+			if txid, tried, serr := trySelfFunded(cAsset, rate); tried {
+				return txid, serr
+			}
+		}
+	}
+	return "", selErr
 }
 
 // NewAddress is a fresh wallet address and its script: where a quote is paid.

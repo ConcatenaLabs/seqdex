@@ -24,16 +24,24 @@ import (
 	"github.com/aejkcs50/seqdex/daemon/pkg/xchain"
 )
 
+func restrictedDvPMinAnchorDepth(configured uint32) uint32 {
+	if configured < client.DefaultDvPAnchorDepth {
+		return client.DefaultDvPAnchorDepth
+	}
+	return configured
+}
+
 func buildRestrictedDvPOffer(cfg restrictedMakerConfig, assetB, recvAddr string, policyX [32]byte) *seqobv1.Offer {
 	c := cfg.cross
 	o := &seqobv1.Offer{
-		OfferId:       orDefault(c.offerID, randstr.Hex(16)),
-		SchemaVersion: 1,
-		Pair:          &seqobv1.AssetPair{BaseAsset: c.asset, QuoteAsset: assetB},
-		BaseAmount:    c.assetAmt,
-		MinFill:       c.assetAmt,
-		CreatedAtUnix: uint64(time.Now().Unix()),
-		ExpiresAtUnix: uint64(time.Now().Add(c.expiry).Unix()),
+		OfferId:        orDefault(c.offerID, randstr.Hex(16)),
+		SchemaVersion:  1,
+		Pair:           &seqobv1.AssetPair{BaseAsset: c.asset, QuoteAsset: assetB},
+		BaseAmount:     c.assetAmt,
+		MinFill:        c.assetAmt,
+		MinAnchorDepth: restrictedDvPMinAnchorDepth(c.minAnchor),
+		CreatedAtUnix:  uint64(time.Now().Unix()),
+		ExpiresAtUnix:  uint64(time.Now().Add(c.expiry).Unix()),
 		Settlement: &seqobv1.Offer_Restricted{Restricted: &seqobv1.RestrictedTerms{
 			PolicyServer: cfg.policyServer, PolicyX: policyX[:], MakerAid: cfg.aid, MakerRecvAddress: recvAddr,
 		}},
@@ -148,7 +156,7 @@ func runRestrictedDvPMaker(cfg restrictedMakerConfig, assetB string) {
 			recv := recvOf[o.GetOfferId()]
 			qmu.Unlock()
 			d := &client.RestrictedDvP{Party: party, Crypter: cr, Value: c.assetAmt, Price: c.btcAmt, AssetB: assetB,
-				FeeAsset: cfg.potAsset, RfaPerVb: cfg.rfaPerVb,
+				FeeAsset: cfg.potAsset, RfaPerVb: cfg.rfaPerVb, MinAnchorDepth: int64(restrictedDvPMinAnchorDepth(c.minAnchor)),
 				Log: func(f string, a ...interface{}) { fmt.Printf("lift "+sid+": "+f+"\n", a...) }}
 			txid, err := client.RunMakerRestrictedDvP(d, side == "sell", recv, in, send)
 			return txid, err == nil, err
