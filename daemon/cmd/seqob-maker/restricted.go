@@ -83,6 +83,46 @@ func writeRestrictedState(dir, sid string, r *client.RestrictedResult) {
 	}
 }
 
+// quoteRestrictedOffer verifies that the maker can fill a new restricted offer
+// right now (enclave and pot/fee coins on sell; BTC wallet and fee rate on buy)
+// and returns the signed offer.
+func quoteRestrictedOffer(cfg restrictedMakerConfig, party *restricted.Party, spendableBTC func() (uint64, error)) (*seqobv1.Offer, error) {
+	c := cfg.cross
+	side := strings.ToLower(c.side)
+	asset, err := party.Policy.Asset(c.asset)
+	if err != nil {
+		return nil, fmt.Errorf("the policy server does not list %s: %v", c.asset, err)
+	}
+	policyX, _, err := asset.Keys()
+	if err != nil {
+		return nil, err
+	}
+	claimFee, err := party.Node.FeeAtoms(cfg.potAsset, 500, cfg.rfaPerVb)
+	if err != nil {
+		return nil, err
+	}
+	if claimFee >= cfg.potAmount {
+		return nil, fmt.Errorf("the claim fee %d in %s does not fit in the pot %d", claimFee, cfg.potAsset, cfg.potAmount)
+	}
+	if side == "sell" {
+		if err := party.CheckLockFunds(c.assetAmt, cfg.potAsset, cfg.potAmount, cfg.rfaPerVb); err != nil {
+			return nil, err
+		}
+	} else {
+		if _, _, _, err := party.Enclave(); err != nil {
+			return nil, err
+		}
+		if have, err := spendableBTC(); err != nil || have < c.btcAmt || have-c.btcAmt < 20000 {
+			return nil, fmt.Errorf("the bitcoin wallet %s can spend %d sats (%v), and this offer gives %d and its lock's fee", c.btcWallet, have, err, c.btcAmt)
+		}
+	}
+	o := buildRestrictedOffer(cfg, policyX)
+	if err := offer.SignOffer(o, c.makerKey); err != nil {
+		return nil, fmt.Errorf("sign offer: %v", err)
+	}
+	return o, nil
+}
+
 func runRestrictedMaker(cfg restrictedMakerConfig) {
 	c := cfg.cross
 	side := strings.ToLower(c.side)
@@ -126,47 +166,19 @@ func runRestrictedMaker(cfg restrictedMakerConfig) {
 	var qmu sync.Mutex
 	first := true
 	quote := func() (*seqobv1.Offer, error) {
-		asset, err := party.Policy.Asset(c.asset)
-		if err != nil {
-			return nil, fmt.Errorf("the policy server does not list %s: %v", c.asset, err)
-		}
-		policyX, _, err := asset.Keys()
-		if err != nil {
-			return nil, err
-		}
-		enclave, _, _, err := party.Enclave()
-		if err != nil {
-			return nil, err
-		}
-		if side == "sell" {
-			coins, err := party.Node.EnclaveCoins(enclave, c.asset)
-			if err != nil {
-				return nil, fmt.Errorf("the enclave does not read: %v", err)
-			}
-			var have uint64
-			for _, x := range coins {
-				have += x.Value
-			}
-			if have < c.assetAmt {
-				return nil, fmt.Errorf("the enclave holds %d of the %d this offer sells", have, c.assetAmt)
-			}
-		} else if have, err := btcChain.SpendableSats(); err != nil || have < c.btcAmt+20000 {
-			return nil, fmt.Errorf("the bitcoin wallet %s can spend %d sats (%v), and this offer gives %d and its lock's fee", c.btcWallet, have, err, c.btcAmt)
-		}
-		if _, err := party.Node.FeeAtoms(cfg.potAsset, 1, cfg.rfaPerVb); err != nil {
-			return nil, err
-		}
 		qc := cfg
 		qmu.Lock()
 		if !first {
 			qc.cross.offerID = "" // -offer-id names the first quote only
 		}
+		qmu.Unlock()
+		o, err := quoteRestrictedOffer(qc, party, btcChain.SpendableSats)
+		if err != nil {
+			return nil, err
+		}
+		qmu.Lock()
 		first = false
 		qmu.Unlock()
-		o := buildRestrictedOffer(qc, policyX)
-		if err := offer.SignOffer(o, c.makerKey); err != nil {
-			return nil, fmt.Errorf("sign offer: %v", err)
-		}
 		return o, nil
 	}
 	o, err := quote()

@@ -120,6 +120,11 @@ func (u *Unsigned) Txid() string { return u.Tx.TxHash().String() }
 // Hex serialises the transaction with whatever witnesses it holds.
 func (u *Unsigned) Hex() (string, error) { return u.Tx.ToHex() }
 
+func clonePrivKey(key *btcec.PrivateKey) *btcec.PrivateKey {
+	k, _ := btcec.PrivKeyFromBytes(key.Serialize())
+	return k
+}
+
 // SenderSig is a sender's request for a co-sign: BIP340 by its enclave key over
 // tagged_hash("openamp-cosign-v1", txid), txid the 32 bytes of the display id.
 func SenderSig(key *btcec.PrivateKey, txid string) (string, error) {
@@ -128,7 +133,7 @@ func SenderSig(key *btcec.PrivateKey, txid string) (string, error) {
 		return "", fmt.Errorf("txid %q", txid)
 	}
 	msg := chainhash.TaggedHash([]byte("openamp-cosign-v1"), b)
-	sig, err := schnorr.Sign(key, msg[:])
+	sig, err := schnorr.Sign(clonePrivKey(key), msg[:])
 	if err != nil {
 		return "", err
 	}
@@ -137,7 +142,7 @@ func SenderSig(key *btcec.PrivateKey, txid string) (string, error) {
 
 // Sign is a BIP340 signature of a sighash.
 func Sign(key *btcec.PrivateKey, h [32]byte) ([]byte, error) {
-	sig, err := schnorr.Sign(key, h[:])
+	sig, err := schnorr.Sign(clonePrivKey(key), h[:])
 	if err != nil {
 		return nil, err
 	}
@@ -220,13 +225,19 @@ func BuildLock(p LockPlan) (*Unsigned, error) {
 		if c.Asset != p.Swap.Asset {
 			return nil, fmt.Errorf("enclave coin %s:%d is not the asset", c.Txid, c.Vout)
 		}
-		haveA += c.Value
+		var err error
+		if haveA, err = addUint64(haveA, c.Value); err != nil {
+			return nil, fmt.Errorf("enclave coins sum: %w", err)
+		}
 	}
 	for _, c := range p.FeeCoins {
 		if c.Asset != p.Swap.PotAsset {
 			return nil, fmt.Errorf("fee coin %s:%d is not the pot's asset", c.Txid, c.Vout)
 		}
-		haveF += c.Value
+		var err error
+		if haveF, err = addUint64(haveF, c.Value); err != nil {
+			return nil, fmt.Errorf("fee coins sum: %w", err)
+		}
 	}
 	if haveA < p.Swap.Value {
 		return nil, fmt.Errorf("the enclave coins hold %d of the %d to lock", haveA, p.Swap.Value)
@@ -236,9 +247,20 @@ func BuildLock(p LockPlan) (*Unsigned, error) {
 		if r.Asset != p.Swap.PotAsset {
 			return nil, fmt.Errorf("a reserve output is not the pot's asset")
 		}
-		reserved += r.Value
+		var err error
+		if reserved, err = addUint64(reserved, r.Value); err != nil {
+			return nil, fmt.Errorf("reserve outputs sum: %w", err)
+		}
 	}
-	if haveF < p.Swap.PotValue+p.Fee+reserved {
+	potAndFee, err := addUint64(p.Swap.PotValue, p.Fee)
+	if err != nil {
+		return nil, fmt.Errorf("pot and fee sum: %w", err)
+	}
+	needF, err := addUint64(potAndFee, reserved)
+	if err != nil {
+		return nil, fmt.Errorf("pot, fee and reserve sum: %w", err)
+	}
+	if haveF < needF {
 		return nil, fmt.Errorf("the fee coins hold %d, short of the pot %d, the reserve %d and the fee %d", haveF, p.Swap.PotValue, reserved, p.Fee)
 	}
 	enclaveSPK := append([]byte{0x51, 0x20}, p.Swap.SellerEnclave[:]...)
