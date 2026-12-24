@@ -353,6 +353,13 @@ one; the relay grants makers no special standing. Its settlement modes:
   account holding the offered asset) and `-node-rpc` for the open fee market.
   `-confidential=false` (default: Sequentia is transparent by default) settles
   explicit; `-confidential=true` publishes a blinding pubkey and settles blinded.
+  Automatic change-coin consolidation merges confirmed, unlocked coins per asset
+  back into `-account` whenever an asset exceeds `-merge-threshold` coins
+  (default `64`; `0` disables), up to `-merge-batch` coins per transaction
+  (default `32`, range `2..100`) every `-merge-interval` (default `5m`). Locked,
+  unconfirmed, and active-swap coins are left untouched, fees are paid in the
+  consolidated asset when fee-eligible or in `-fee-asset`/native while preserving
+  a confirmed fee reserve, and consolidation defers while swaps are in flight.
 - `-mode restricted`: a restricted (OpenAMP) asset for on-chain BTC, through
   its policy server's swap HTLC (offer member 29). Needs what `-mode cross`
   needs, plus `-policy-server`, `-openamp-aid` and `-openamp-key` (the maker's

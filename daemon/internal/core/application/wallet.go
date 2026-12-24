@@ -1,6 +1,8 @@
 package application
 
 import (
+	"context"
+
 	"github.com/aejkcs50/seqdex/daemon/internal/core/application/wallet"
 	"github.com/aejkcs50/seqdex/daemon/internal/core/ports"
 	"github.com/vulpemventures/go-elements/network"
@@ -13,6 +15,8 @@ type WalletService interface {
 	Notification() ports.Notification
 	Network() network.Network
 	NativeAsset() string
+	FeeExchangeRate(asset string) (uint64, bool, error)
+	OwnBlindingKey(ctx context.Context, account string, script, given []byte) []byte
 	SendToMany(
 		account string, outs []ports.TxOutput, msatsPerByte uint64,
 	) (string, error)

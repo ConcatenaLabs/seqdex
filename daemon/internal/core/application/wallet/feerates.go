@@ -159,6 +159,18 @@ func (s *Service) feeExchangeRate(asset string) (uint64, bool, error) {
 	return 0, false, nil
 }
 
+// FeeExchangeRate returns the open-fee-market exchange rate for asset (atoms of
+// asset per 1e8 native atoms) and whether the asset is fee-eligible.
+func (s *Service) FeeExchangeRate(asset string) (uint64, bool, error) {
+	return s.feeExchangeRate(asset)
+}
+
+// FeeInAsset converts a native-denominated network fee into feeAsset atoms,
+// rounding up so the node's native-equivalent check never underpays.
+func FeeInAsset(nativeFee, rate uint64) (uint64, error) {
+	return feeInAsset(nativeFee, rate)
+}
+
 // feeInAsset converts a native-denominated network fee (atoms) into feeAssetNet,
 // rounding UP so the native-equivalent the node computes
 // (native_equivalent = amount * rate / exchange_rate_scale) never underpays the

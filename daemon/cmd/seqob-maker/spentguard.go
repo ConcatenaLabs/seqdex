@@ -68,6 +68,57 @@ func (g *spentGuard) hold(us []ports.Utxo, d time.Duration) {
 	}
 }
 
+// anyHeld reports whether any coin in us is currently held.
+func (g *spentGuard) anyHeld(us []ports.Utxo) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := g.now()
+	for _, u := range us {
+		k := coinKey(u)
+		if h, ok := g.coins[k]; ok {
+			if h.until.After(now) {
+				return true
+			}
+			delete(g.coins, k)
+		}
+	}
+	return false
+}
+
+// holdNew holds coins that are not already held and returns their keys, so a
+// transaction aborted before broadcast can release only what it added.
+func (g *spentGuard) holdNew(us []ports.Utxo, d time.Duration) []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := g.now()
+	until := now.Add(d)
+	var added []string
+	for _, u := range us {
+		k := coinKey(u)
+		if h, ok := g.coins[k]; ok && h.until.After(now) {
+			if !h.until.After(until) {
+				g.coins[k] = heldCoin{u, until}
+			}
+			continue
+		}
+		g.coins[k] = heldCoin{u, until}
+		added = append(added, k)
+	}
+	return added
+}
+
+// releaseKeys forgets the given coin keys (used when a pre-broadcast build fails).
+func (g *spentGuard) releaseKeys(keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, k := range keys {
+		delete(g.coins, k)
+	}
+}
+
 // held is every coin still held; the expired ones are forgotten.
 func (g *spentGuard) held() []ports.Utxo {
 	g.mu.Lock()
