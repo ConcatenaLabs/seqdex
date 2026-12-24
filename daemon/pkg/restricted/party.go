@@ -728,9 +728,10 @@ func (p *Party) Refund(l *Locked, rfaPerVb uint64) ([]string, error) {
 
 func (p *Party) refundLeg(coin Coin, home []byte, leaf covenant.TapLeaf, tSeq uint32, reserve, prevChange *Coin, rates map[string]uint64, excludeAssets, skipOutpoints map[string]bool, rfaPerVb uint64) (txid string, changeCoin *Coin, err error) {
 	var usableReserve *Coin
-	if reserve != nil && !p.Node.isReserved(reserve.Txid, reserve.Vout) {
+	var reserveSignErr error
+	if reserve != nil && reserve.Txid != "" && !skipOutpoints[outpointKey(reserve.Txid, reserve.Vout)] && !p.Node.isReserved(reserve.Txid, reserve.Vout) {
 		resAsset := strings.ToLower(Display(reserve.Asset))
-		if rate := rates[resAsset]; rate > 0 {
+		if rate := rates[resAsset]; rate > 0 && !excludeAssets[resAsset] {
 			unspent, cerr := p.Node.CoinAt(reserve.Txid, reserve.Vout)
 			if cerr != nil {
 				return "", nil, cerr
@@ -741,33 +742,45 @@ func (p *Party) refundLeg(coin Coin, home []byte, leaf covenant.TapLeaf, tSeq ui
 					return "", nil, berr
 				}
 				if serr := p.Node.SignRefundWallet(u); serr != nil {
-					return "", nil, serr
-				}
-				canSolo := rfaPerVb == 0
-				if !canSolo {
-					actualVsize := uint64(u.Tx.VirtualSize())
-					if minFee, ferr := feeAtomsForRate(rate, actualVsize, rfaPerVb); ferr == nil && unspent.Value >= minFee {
-						canSolo = true
+					// Reserve coin may belong to another wallet (keyless refund)
+					// or be watch-only; exclude it and try accepted wallet coins.
+					reserveSignErr = serr
+					nextSkip := make(map[string]bool, len(skipOutpoints)+1)
+					for k, v := range skipOutpoints {
+						nextSkip[k] = v
 					}
-				}
-				if canSolo {
-					p.Node.selectMu.Lock()
-					reserved := p.Node.isReserved(unspent.Txid, unspent.Vout)
-					if !reserved {
-						txid, err = p.Node.Broadcast(u)
-					}
-					p.Node.selectMu.Unlock()
-					if !reserved {
-						return txid, nil, err
-					}
+					nextSkip[outpointKey(unspent.Txid, unspent.Vout)] = true
+					skipOutpoints = nextSkip
 				} else {
-					usableReserve = unspent
+					canSolo := rfaPerVb == 0
+					if !canSolo {
+						actualVsize := uint64(u.Tx.VirtualSize())
+						if minFee, ferr := feeAtomsForRate(rate, actualVsize, rfaPerVb); ferr == nil && unspent.Value >= minFee {
+							canSolo = true
+						}
+					}
+					if canSolo {
+						p.Node.selectMu.Lock()
+						reserved := p.Node.isReserved(unspent.Txid, unspent.Vout)
+						if !reserved {
+							txid, err = p.Node.Broadcast(u)
+						}
+						p.Node.selectMu.Unlock()
+						if !reserved {
+							return txid, nil, err
+						}
+					} else {
+						usableReserve = unspent
+					}
 				}
 			}
 		}
 	}
 	fb, err := p.Node.SelectFeeCoins(rates, excludeAssets, skipOutpoints, usableReserve, prevChange, rfaPerVb, refundFallbackBaseVsize, estimatedInputVsize)
 	if err != nil {
+		if reserveSignErr != nil {
+			return "", nil, fmt.Errorf("%w (reserve signing failed: %v)", err, reserveSignErr)
+		}
 		return "", nil, err
 	}
 	broadcastOK := false
@@ -857,7 +870,7 @@ func (p *Party) refundLeg(coin Coin, home []byte, leaf covenant.TapLeaf, tSeq ui
 		return "", nil, err
 	}
 	broadcastOK = true
-	if reserve != nil && !fb.UsedExtra {
+	if reserve != nil && reserve.Txid != "" && !fb.UsedExtra {
 		_ = p.Node.UnlockUnreserved([]Coin{*reserve})
 	}
 	if changeVal > 0 {

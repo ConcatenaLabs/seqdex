@@ -132,15 +132,26 @@ func postOffer(relay string, o *seqobv1.Offer) error {
 }
 
 func runGatedMaker(cfg gatedMakerConfig) {
-	if cfg.seqRPCURL == "" || cfg.policyServer == "" || cfg.aid == "" || cfg.enclaveKey == nil || cfg.feeAsset == "" {
+	if cfg.rfaPerVb == 0 {
+		fatal("-rfa-per-vb must be > 0")
+	}
+	if cfg.resume {
+		if cfg.seqRPCURL == "" {
+			fatal("-mode gated -resume requires -xseq-rpc")
+		}
+	} else if cfg.seqRPCURL == "" || cfg.policyServer == "" || cfg.aid == "" || cfg.enclaveKey == nil || cfg.feeAsset == "" {
 		fatal("-mode gated requires -xseq-rpc, -policy-server, -openamp-aid, -openamp-key and -pot-asset (the fee asset)")
 	}
 	seqRPC, err := rpcFromURL(cfg.seqRPCURL)
 	if err != nil {
 		fatal("-xseq-rpc: %v", err)
 	}
+	var policy *restricted.Policy
+	if cfg.policyServer != "" {
+		policy = restricted.NewPolicy(cfg.policyServer)
+	}
 	party := &restricted.Party{Node: &restricted.Node{Chain: xchain.NewChain(seqRPC, cfg.seqWallet)},
-		Policy: restricted.NewPolicy(cfg.policyServer), AID: cfg.aid, Key: cfg.enclaveKey, Asset: cfg.asset}
+		Policy: policy, AID: cfg.aid, Key: cfg.enclaveKey, Asset: cfg.asset}
 	if err := os.MkdirAll(cfg.stateDir, 0o700); err != nil {
 		fatal("create -xstate-dir %s: %v", cfg.stateDir, err)
 	}
@@ -194,7 +205,7 @@ func runGatedMaker(cfg gatedMakerConfig) {
 }
 
 // resumeGated sends home every saved order whose expiry has passed, and
-// returns how many still wait for theirs.
+// returns how many orders remain outstanding (unexpired, failed, or unpersisted).
 func resumeGated(cfg gatedMakerConfig, party *restricted.Party) int {
 	paths, err := filepath.Glob(filepath.Join(cfg.stateDir, "gated-*.json"))
 	if err != nil {
@@ -217,9 +228,14 @@ func resumeGated(cfg gatedMakerConfig, party *restricted.Party) int {
 		if st.Ended != "" {
 			continue
 		}
-		pp := *party
-		pp.Asset = restricted.Display(st.Placed.Order.AssetA)
-		txid, err := pp.RefundGated(st.Placed)
+		pp := &restricted.Party{
+			Node:   party.Node,
+			Policy: party.Policy,
+			AID:    party.AID,
+			Key:    party.Key,
+			Asset:  restricted.Display(st.Placed.Order.AssetA),
+		}
+		txid, err := pp.RefundGatedAt(st.Placed, cfg.rfaPerVb)
 		switch {
 		case err != nil:
 			fmt.Printf("resume %s: still owed: %v\n", st.Placed.Txid, err)
@@ -230,9 +246,13 @@ func resumeGated(cfg gatedMakerConfig, party *restricted.Party) int {
 		default:
 			st.Refund, st.Ended = txid, "sent home after the expiry"
 		}
-		_ = writeGatedState(cfg.stateDir, &st)
+		if err := writeGatedState(cfg.stateDir, &st); err != nil {
+			fmt.Printf("resume %s: %s %s (state write failed: %v)\n", st.Placed.Txid, st.Ended, st.Refund, err)
+			owed++
+			continue
+		}
 		fmt.Printf("resume %s: %s %s\n", st.Placed.Txid, st.Ended, st.Refund)
 	}
-	fmt.Printf("resume: %d gated order(s) still wait for their expiry\n", owed)
+	fmt.Printf("resume: %d gated order(s) still outstanding\n", owed)
 	return owed
 }

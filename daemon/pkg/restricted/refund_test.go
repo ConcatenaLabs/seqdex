@@ -52,15 +52,22 @@ type fakeSeqNode struct {
 	// locked tracks locked outpoints ("txid:vout" -> persistent bool).
 	locked map[string]bool
 
+	// mempool and rawTxs back getrawmempool and getrawtransaction for spend-following tests.
+	mempool []string
+	rawTxs  map[string]map[string]interface{}
+
 	changeScripts []string
 	nextChange    int
 
 	// Fault injection hooks.
+	medianTimeErr       string
 	newAddrErr          string
 	signErr             string
-	partialSign         bool // leave fee inputs unsigned with RPC errors
-	partialPopulatedErr bool // populate partial witness AND return RPC error
-	oversizedWitness    int  // extra witness bytes on fee inputs to test post-sign bump
+	unsignable          map[string]bool // outpoints that fail wallet signing individually
+	onSign              func()          // optional hook invoked without f.mu during signrawtransactionwithwallet
+	partialSign         bool            // leave fee inputs unsigned with RPC errors
+	partialPopulatedErr bool            // populate partial witness AND return RPC error
+	oversizedWitness    int             // extra witness bytes on fee inputs to test post-sign bump
 	broadcastErr        string
 	unlockErr           string
 
@@ -87,6 +94,7 @@ func newFakeSeqNode(medianTime int64) *fakeSeqNode {
 		locked:           map[string]bool{},
 		minRelayRfaPerVb: 2,
 		rpcCalls:         map[string]int{},
+		rawTxs:           map[string]map[string]interface{}{},
 	}
 }
 
@@ -189,6 +197,10 @@ func (f *fakeSeqNode) start(t *testing.T) (*xchain.Chain, func()) {
 
 		switch req.Method {
 		case "getblockchaininfo":
+			if f.medianTimeErr != "" {
+				reply(nil, f.medianTimeErr)
+				return
+			}
 			reply(map[string]interface{}{"mediantime": f.medianTime}, "")
 
 		case "getfeeexchangerates":
@@ -333,6 +345,11 @@ func (f *fakeSeqNode) start(t *testing.T) (*xchain.Chain, func()) {
 			reply(map[string]interface{}{"isvalid": true, "scriptPubKey": spk}, "")
 
 		case "signrawtransactionwithwallet":
+			if hook := f.onSign; hook != nil {
+				f.mu.Unlock()
+				hook()
+				f.mu.Lock()
+			}
 			if f.signErr != "" {
 				reply(nil, f.signErr)
 				return
@@ -343,6 +360,24 @@ func (f *fakeSeqNode) start(t *testing.T) (*xchain.Chain, func()) {
 			if err != nil {
 				reply(nil, err.Error())
 				return
+			}
+			if len(f.unsignable) > 0 {
+				var errs []map[string]interface{}
+				for i := 1; i < len(tx.Inputs); i++ {
+					op := InputOutpoint(tx.Inputs[i])
+					if f.unsignable[outpointKey(op.Txid, op.Vout)] {
+						errs = append(errs, map[string]interface{}{
+							"txid":  op.Txid,
+							"vout":  op.Vout,
+							"error": "missing private key",
+						})
+					}
+				}
+				if len(errs) > 0 {
+					outHex, _ := tx.ToHex()
+					reply(map[string]interface{}{"hex": outHex, "complete": false, "errors": errs}, "")
+					return
+				}
 			}
 			if f.partialSign || f.partialPopulatedErr {
 				var errs []map[string]interface{}
@@ -540,6 +575,23 @@ func (f *fakeSeqNode) start(t *testing.T) (*xchain.Chain, func()) {
 			f.broadcastTxs = append(f.broadcastTxs, tx)
 			f.broadcastRaw = append(f.broadcastRaw, rawHex)
 			reply(txid, "")
+
+		case "getrawmempool":
+			if f.mempool == nil {
+				reply([]string{}, "")
+				return
+			}
+			reply(f.mempool, "")
+
+		case "getrawtransaction":
+			var txid string
+			_ = json.Unmarshal(req.Params[0], &txid)
+			raw, ok := f.rawTxs[txid]
+			if !ok {
+				reply(nil, "No such mempool or blockchain transaction")
+				return
+			}
+			reply(raw, "")
 
 		default:
 			reply(nil, "unsupported rpc method: "+req.Method)
