@@ -3,12 +3,16 @@ package profiler
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -39,15 +43,23 @@ func (o ServiceOpts) validate() error {
 
 func (o ServiceOpts) address() string {
 	// only this host: the profiles name the daemon's code and its memory, for its operator
-	return fmt.Sprintf("127.0.0.1:%d", o.Port)
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(o.Port))
 }
 
 // ProfilerService is the data structure representing a profiler webserver.
 type ProfilerService struct {
 	opts   ServiceOpts
 	server *http.Server
-	stopFn context.CancelFunc
-	ticker *time.Ticker
+
+	mu        sync.Mutex
+	started   bool
+	stopped   bool
+	ln        net.Listener
+	stopFn    context.CancelFunc
+	ticker    *time.Ticker
+	serveDone chan struct{}
+	statsDone chan struct{}
+	stopDone  chan struct{}
 
 	log  func(level log.Level, format string, a ...interface{})
 	warn func(err error, format string, a ...interface{})
@@ -58,7 +70,10 @@ func NewService(opts ServiceOpts) (*ProfilerService, error) {
 	if err := opts.validate(); err != nil {
 		return nil, err
 	}
-	server := &http.Server{Addr: opts.address()}
+	server := &http.Server{
+		Addr:              opts.address(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 	logFn := func(level log.Level, format string, a ...interface{}) {
 		format = fmt.Sprintf("profiler: %s", format)
 		var logFn func(format string, args ...interface{})
@@ -74,51 +89,138 @@ func NewService(opts ServiceOpts) (*ProfilerService, error) {
 		format = fmt.Sprintf("profiler: %s", format)
 		log.WithError(err).Warnf(format, a...)
 	}
-	ticker := time.NewTicker(opts.StatsInterval)
-	return &ProfilerService{opts, server, nil, ticker, logFn, warnFn}, nil
+	return &ProfilerService{
+		opts:   opts,
+		server: server,
+		log:    logFn,
+		warn:   warnFn,
+	}, nil
+}
+
+// Addr returns the bound listener address once started, or nil if not started.
+func (s *ProfilerService) Addr() net.Addr {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ln == nil {
+		return nil
+	}
+	return s.ln.Addr()
 }
 
 // Start starts the profiler.
 func (s *ProfilerService) Start() error {
+	s.mu.Lock()
+	if s.started {
+		s.mu.Unlock()
+		return fmt.Errorf("profiler already started")
+	}
+	if s.stopped {
+		s.mu.Unlock()
+		return fmt.Errorf("profiler already stopped")
+	}
+
+	addr := s.opts.address()
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		s.mu.Unlock()
+		s.warn(err, "failed to bind profiler on %s", addr)
+		return fmt.Errorf("failed to bind profiler on %s: %w", addr, err)
+	}
+
 	// one blocking event sampled per 10 ms spent blocked: a rate of 1 recorded every channel and
 	// lock wait of every scanner, a cost paid on each of them for as long as the wallet ran
 	runtime.SetBlockProfileRate(int(10 * time.Millisecond))
+
+	ctx, cancelStats := context.WithCancel(context.Background())
+	var ticker *time.Ticker
+	if s.opts.StatsInterval > 0 {
+		ticker = time.NewTicker(s.opts.StatsInterval)
+	}
+
+	s.started = true
+	s.ln = ln
+	s.stopFn = cancelStats
+	s.ticker = ticker
+	s.serveDone = make(chan struct{})
+	s.statsDone = make(chan struct{})
+	s.stopDone = make(chan struct{})
+	serveDone := s.serveDone
+	statsDone := s.statsDone
+	boundAddr := ln.Addr().String()
+
 	go func() {
-		// a port taken by another program used to leave no trace but the start line below
-		if err := s.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			s.warn(err, "not listening on %s, no profiles can be read", s.opts.address())
+		defer close(serveDone)
+		if err := s.server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.warn(err, "not listening on %s, no profiles can be read", boundAddr)
 		}
 	}()
-	ctx, cancelStats := context.WithCancel(context.Background())
-	s.enableMemoryStatistics(ctx, s.opts.Datadir)
-	s.stopFn = cancelStats
+	s.enableMemoryStatistics(ctx, s.opts.Datadir, ticker, statsDone)
+	s.mu.Unlock()
+
 	s.log(
 		log.InfoLevel,
-		"start at url http://127.0.0.1:%d/debug/pprof/", s.opts.Port,
+		"start at url http://%s/debug/pprof/", boundAddr,
 	)
 	return nil
 }
 
 // Stop stops the profiler.
 func (s *ProfilerService) Stop() {
-	s.stopFn()
+	s.mu.Lock()
+	if !s.started {
+		s.stopped = true
+		s.mu.Unlock()
+		return
+	}
+	alreadyStopping := s.stopped
+	s.stopped = true
+	stopFn := s.stopFn
+	ticker := s.ticker
+	serveDone := s.serveDone
+	statsDone := s.statsDone
+	stopDone := s.stopDone
+	s.mu.Unlock()
+
+	if alreadyStopping {
+		<-stopDone
+		return
+	}
+	defer close(stopDone)
+
+	stopFn()
 	// a profile being taken does not hold the wallet's stop
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = s.server.Shutdown(ctx)
-	s.ticker.Stop()
+	if err := s.server.Shutdown(ctx); err != nil {
+		_ = s.server.Close()
+	}
+	if ticker != nil {
+		ticker.Stop()
+	}
+	<-serveDone
+	statsTimer := time.NewTimer(5 * time.Second)
+	select {
+	case <-statsDone:
+		statsTimer.Stop()
+	case <-statsTimer.C:
+	}
 	s.log(log.InfoLevel, "shutdown")
 }
 
 // enableMemoryStatistics starts a goroutine that periodically logs memory
 // usage of the go process to stdout.
 func (s *ProfilerService) enableMemoryStatistics(
-	ctx context.Context, path string,
+	ctx context.Context, path string, ticker *time.Ticker, done chan struct{},
 ) {
+	var tickC <-chan time.Time
+	if ticker != nil {
+		tickC = ticker.C
+	}
 	go func() {
+		defer close(done)
 		for {
 			select {
-			case <-s.ticker.C:
+			case <-tickC:
 				s.printMemoryStatistics()
 				s.printNumOfRoutines()
 			case <-ctx.Done():
