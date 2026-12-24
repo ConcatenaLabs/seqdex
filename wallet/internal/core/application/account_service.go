@@ -36,6 +36,12 @@ type AccountService struct {
 	txQueue       *transactionQueue
 	listeners     sync.Map
 	transactionMu sync.Mutex
+	// reorgMu serializes reorg rollbacks against concurrent UTXO/TX persistence
+	// across accounts so a delayed orphaned report from account B cannot land
+	// after account A has already rolled back and recorded the orphaned block.
+	reorgMu             sync.RWMutex
+	knownOrphanedBlocks map[string]struct{}
+	recentReorgUntil    time.Time
 
 	listenerMu  sync.Mutex
 	stopped     bool
@@ -64,14 +70,21 @@ func NewAccountService(
 
 	writeCtx, writeCancel := context.WithCancel(context.Background())
 	svc := &AccountService{
-		repoManager: repoManager,
-		bcScanner:   bcScanner,
-		txQueue:     txQueue,
-		drainCh:     make(chan struct{}),
-		writeCtx:    writeCtx,
-		writeCancel: writeCancel,
-		log:         logFn,
-		warn:        warnFn,
+		repoManager:         repoManager,
+		bcScanner:           bcScanner,
+		txQueue:             txQueue,
+		knownOrphanedBlocks: make(map[string]struct{}),
+		drainCh:             make(chan struct{}),
+		writeCtx:            writeCtx,
+		writeCancel:         writeCancel,
+		log:                 logFn,
+		warn:                warnFn,
+	}
+	if rh, ok := bcScanner.(reorgHandlerRegistrar); ok {
+		rh.SetReorgHandler(svc.handleReorg)
+	}
+	if sr, ok := bcScanner.(startupReconcileRegistrar); ok {
+		sr.SetStartupReconcileHandler(svc.handleStartupReconcile)
 	}
 	svc.registerHandlerForWalletEvents()
 	return svc
@@ -435,6 +448,24 @@ func (as *AccountService) persistUtxoBatch(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	var blockHash string
+	if utxos[0].IsConfirmedSpent() {
+		blockHash = utxos[0].SpentStatus.BlockHash
+	} else if utxos[0].IsConfirmed() {
+		blockHash = utxos[0].ConfirmedStatus.BlockHash
+	}
+	if skip, err := as.verifyReportBlockActive(ctx, blockHash); err != nil {
+		return err
+	} else if skip {
+		return nil
+	}
+
+	as.reorgMu.RLock()
+	defer as.reorgMu.RUnlock()
+	if blockHash != "" && as.isOrphanedBlockLocked(blockHash) {
+		return nil
+	}
+
 	utxoKeys := make([]domain.UtxoKey, 0, len(utxos))
 	for _, u := range utxos {
 		utxoKeys = append(utxoKeys, u.Key())
@@ -627,6 +658,359 @@ type newAddressWatcher interface {
 	WatchNewAddresses(accountName string, birthday uint32, addresses []domain.AddressInfo)
 }
 
+type reorgHandlerRegistrar interface {
+	SetReorgHandler(fn func(ctx context.Context, accountName string, forkHeight uint64) error)
+}
+
+type startupReconcileRegistrar interface {
+	SetStartupReconcileHandler(fn func(ctx context.Context, accountName string, fromHeight uint64) error)
+}
+
+type txReorgStatusChecker interface {
+	CheckTxReorgStatus(ctx context.Context, txid string) (evicted bool, err error)
+}
+
+type activeBlockChecker interface {
+	IsBlockOnActiveChain(ctx context.Context, blockHash string) (onActive bool, err error)
+}
+
+type restoredUtxoWatcher interface {
+	WatchUtxosFrom(accountName string, startHeight uint32, utxos []domain.UtxoInfo)
+}
+
+const (
+	maxKnownOrphanedBlocks = 4096
+	recentReorgWindow      = 30 * time.Second
+)
+
+func (as *AccountService) isOrphanedBlockLocked(blockHash string) bool {
+	if blockHash == "" || as.knownOrphanedBlocks == nil {
+		return false
+	}
+	_, ok := as.knownOrphanedBlocks[blockHash]
+	return ok
+}
+
+// verifyReportBlockActive revalidates blockHash against the node when it was
+// previously marked orphaned (handling A->B->A chain switches) or during the
+// recent post-reorg window (catching delayed cross-account orphaned spends
+// whose block hash was not in the first account's rollback snapshot).
+// Returns (skip=true, nil) when blockHash is confirmed off the active chain.
+func (as *AccountService) verifyReportBlockActive(ctx context.Context, blockHash string) (bool, error) {
+	if blockHash == "" {
+		return false, nil
+	}
+	as.reorgMu.RLock()
+	wasOrphan := as.isOrphanedBlockLocked(blockHash)
+	inRecentWindow := time.Now().Before(as.recentReorgUntil)
+	as.reorgMu.RUnlock()
+
+	if !wasOrphan && !inRecentWindow {
+		return false, nil
+	}
+	checker, ok := as.bcScanner.(activeBlockChecker)
+	if !ok {
+		return wasOrphan, nil
+	}
+	onActive, err := checker.IsBlockOnActiveChain(ctx, blockHash)
+	if err != nil {
+		return false, err
+	}
+	as.reorgMu.Lock()
+	if onActive {
+		delete(as.knownOrphanedBlocks, blockHash)
+	} else {
+		as.recordOrphanedBlocksLocked(map[string]bool{blockHash: true})
+	}
+	as.reorgMu.Unlock()
+	return !onActive, nil
+}
+
+func (as *AccountService) recordOrphanedBlocksLocked(orphans map[string]bool) {
+	if len(orphans) == 0 {
+		return
+	}
+	if as.knownOrphanedBlocks == nil {
+		as.knownOrphanedBlocks = make(map[string]struct{})
+	}
+	if len(as.knownOrphanedBlocks)+len(orphans) > maxKnownOrphanedBlocks {
+		as.knownOrphanedBlocks = make(map[string]struct{}, len(orphans))
+	}
+	for bh, isOrphan := range orphans {
+		if isOrphan && bh != "" {
+			as.knownOrphanedBlocks[bh] = struct{}{}
+		}
+	}
+}
+
+// handleStartupReconcile checks persisted UTXOs and transactions at or above
+// fromHeight against the node's active chain on startup. This closes the crash
+// window where wallet writes committed beyond the last periodic checkpoint save
+// were later orphaned while the daemon was stopped.
+func (as *AccountService) handleStartupReconcile(
+	ctx context.Context, accountName string, fromHeight uint64,
+) error {
+	checker, ok := as.bcScanner.(activeBlockChecker)
+	if !ok {
+		return nil
+	}
+	writeCtx := as.writeContext()
+	if err := writeCtx.Err(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	utxos, err := as.repoManager.UtxoRepository().GetAllUtxosForAccount(ctx, accountName)
+	if err != nil {
+		return err
+	}
+	minQueryHeight := fromHeight
+	if minQueryHeight == 0 {
+		minQueryHeight = 1
+	}
+	txs, err := as.repoManager.TransactionRepository().ListTransactions(
+		ctx, domain.TransactionFilter{MinBlockHeight: minQueryHeight},
+	)
+	if err != nil {
+		return err
+	}
+
+	blockHeights := make(map[string]uint64)
+	recordCandidate := func(h uint64, hash string) {
+		if h == 0 || h < fromHeight || hash == "" {
+			return
+		}
+		if prev, exists := blockHeights[hash]; !exists || h < prev {
+			blockHeights[hash] = h
+		}
+	}
+	for _, u := range utxos {
+		recordCandidate(u.ConfirmedStatus.BlockHeight, u.ConfirmedStatus.BlockHash)
+		recordCandidate(u.SpentStatus.BlockHeight, u.SpentStatus.BlockHash)
+	}
+	for _, tx := range txs {
+		if _, belongs := tx.Accounts[accountName]; belongs {
+			recordCandidate(tx.BlockHeight, tx.BlockHash)
+		}
+	}
+	if len(blockHeights) == 0 {
+		return nil
+	}
+
+	var foundOrphan bool
+	var minOrphanHeight uint64
+	for bh, h := range blockHeights {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		onActive, cerr := checker.IsBlockOnActiveChain(ctx, bh)
+		if cerr != nil {
+			return cerr
+		}
+		if !onActive {
+			if !foundOrphan || h < minOrphanHeight {
+				foundOrphan = true
+				minOrphanHeight = h
+			}
+		}
+	}
+	if !foundOrphan {
+		return nil
+	}
+	forkHeight := uint64(0)
+	if minOrphanHeight > 0 {
+		forkHeight = minOrphanHeight - 1
+	}
+	watchStart := forkHeight + 1
+	if fromHeight < watchStart {
+		watchStart = fromHeight
+	}
+	return as.handleReorgWithWatchStart(ctx, accountName, forkHeight, watchStart)
+}
+
+func (as *AccountService) handleReorg(
+	ctx context.Context, accountName string, forkHeight uint64,
+) error {
+	return as.handleReorgWithWatchStart(ctx, accountName, forkHeight, forkHeight+1)
+}
+
+func (as *AccountService) handleReorgWithWatchStart(
+	ctx context.Context, accountName string, forkHeight, watchStart uint64,
+) error {
+	writeCtx := as.writeContext()
+	if err := writeCtx.Err(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	utxos, err := as.repoManager.UtxoRepository().GetAllUtxosForAccount(ctx, accountName)
+	if err != nil {
+		return err
+	}
+	txs, err := as.repoManager.TransactionRepository().ListTransactions(
+		ctx, domain.TransactionFilter{MinBlockHeight: forkHeight + 1},
+	)
+	if err != nil {
+		return err
+	}
+
+	// Verify which stored block hashes above forkHeight are actually orphaned so
+	// a shared transaction already re-confirmed on the replacement branch by
+	// another account is never rolled back.
+	blockHashes := make(map[string]struct{})
+	for _, u := range utxos {
+		if u.ConfirmedStatus.BlockHeight > forkHeight && u.ConfirmedStatus.BlockHash != "" {
+			blockHashes[u.ConfirmedStatus.BlockHash] = struct{}{}
+		}
+		if u.SpentStatus.BlockHeight > forkHeight && u.SpentStatus.BlockHash != "" {
+			blockHashes[u.SpentStatus.BlockHash] = struct{}{}
+		}
+	}
+	for _, tx := range txs {
+		if tx.BlockHeight > forkHeight && tx.BlockHash != "" {
+			if _, ok := tx.Accounts[accountName]; ok {
+				blockHashes[tx.BlockHash] = struct{}{}
+			}
+		}
+	}
+
+	var orphanedBlocks map[string]bool
+	if blockChecker, ok := as.bcScanner.(activeBlockChecker); ok && len(blockHashes) > 0 {
+		orphanedBlocks = make(map[string]bool, len(blockHashes))
+		for bh := range blockHashes {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := writeCtx.Err(); err != nil {
+				return err
+			}
+			onActive, berr := blockChecker.IsBlockOnActiveChain(ctx, bh)
+			if berr != nil {
+				return fmt.Errorf("reorg block status check %s: %w", bh, berr)
+			}
+			orphanedBlocks[bh] = !onActive
+		}
+	}
+	isOrphanedStatus := func(h uint64, hash string) bool {
+		if h <= forkHeight {
+			return false
+		}
+		if orphanedBlocks == nil || hash == "" {
+			return true
+		}
+		return orphanedBlocks[hash]
+	}
+
+	txids := make(map[string]struct{})
+	hasAffectedUtxos := false
+	for _, u := range utxos {
+		if isOrphanedStatus(u.ConfirmedStatus.BlockHeight, u.ConfirmedStatus.BlockHash) {
+			hasAffectedUtxos = true
+			if u.TxID != "" {
+				txids[u.TxID] = struct{}{}
+			}
+		}
+		if isOrphanedStatus(u.SpentStatus.BlockHeight, u.SpentStatus.BlockHash) {
+			hasAffectedUtxos = true
+			if u.SpentStatus.Txid != "" {
+				txids[u.SpentStatus.Txid] = struct{}{}
+			}
+		}
+	}
+	hasAffectedTxs := false
+	for _, tx := range txs {
+		if isOrphanedStatus(tx.BlockHeight, tx.BlockHash) {
+			if _, ok := tx.Accounts[accountName]; ok {
+				hasAffectedTxs = true
+				txids[tx.TxID] = struct{}{}
+			}
+		}
+	}
+	if !hasAffectedUtxos && !hasAffectedTxs {
+		return nil
+	}
+
+	evicted := make(map[string]bool, len(txids))
+	if checker, ok := as.bcScanner.(txReorgStatusChecker); ok {
+		for txid := range txids {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := writeCtx.Err(); err != nil {
+				return err
+			}
+			isEvicted, cerr := checker.CheckTxReorgStatus(ctx, txid)
+			if cerr != nil {
+				return fmt.Errorf("reorg tx status check %s: %w", txid, cerr)
+			}
+			evicted[txid] = isEvicted
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := writeCtx.Err(); err != nil {
+		return err
+	}
+
+	// Collect coins whose evicted spend will be reverted so persistent spend
+	// watches can be reinstalled before rescanning the replacement branch.
+	restored := make([]domain.UtxoInfo, 0)
+	for _, u := range utxos {
+		if isOrphanedStatus(u.ConfirmedStatus.BlockHeight, u.ConfirmedStatus.BlockHash) && evicted[u.TxID] {
+			continue
+		}
+		if isOrphanedStatus(u.SpentStatus.BlockHeight, u.SpentStatus.BlockHash) &&
+			(u.SpentStatus.Txid == "" || evicted[u.SpentStatus.Txid]) {
+			info := u.Info()
+			info.SpentStatus = domain.UtxoStatus{}
+			restored = append(restored, info)
+		}
+	}
+
+	as.reorgMu.Lock()
+	as.recordOrphanedBlocksLocked(orphanedBlocks)
+	as.recentReorgUntil = time.Now().Add(recentReorgWindow)
+	var utxoErr, txErr error
+	if hasAffectedUtxos {
+		utxoErr = as.repoManager.UtxoRepository().RollbackUtxosForAccount(
+			ctx, accountName, forkHeight, evicted, orphanedBlocks,
+		)
+	}
+	if utxoErr == nil && hasAffectedTxs {
+		as.transactionMu.Lock()
+		txErr = as.repoManager.TransactionRepository().RollbackTransactionsForAccount(
+			ctx, accountName, forkHeight, evicted, orphanedBlocks,
+		)
+		as.transactionMu.Unlock()
+	}
+	as.reorgMu.Unlock()
+
+	// Always reinstall persistent spend watches for any candidate restored coins
+	// even if a later chunk or transaction rollback failed, so a subsequent retry
+	// (which sees already-cleared spends) never loses spend tracking.
+	if len(restored) > 0 {
+		if rw, ok := as.bcScanner.(restoredUtxoWatcher); ok {
+			rw.WatchUtxosFrom(accountName, uint32(watchStart), restored)
+		}
+	}
+
+	if utxoErr != nil {
+		return utxoErr
+	}
+	if txErr != nil {
+		return txErr
+	}
+
+	as.log("retracted orphaned state above block %d for account %s", forkHeight, accountName)
+	return nil
+}
+
 // birthdayOf is the block an account was made at: `known` when the event carries it, else the
 // wallet's record of the account (0 only for an account the wallet does not know).
 func (as *AccountService) birthdayOf(accountName string, known uint32) uint32 {
@@ -649,6 +1033,20 @@ func (as *AccountService) birthdayOf(accountName string, known uint32) uint32 {
 }
 
 func (as *AccountService) persistTransaction(ctx context.Context, tx *domain.Transaction) error {
+	if tx.IsConfirmed() {
+		if skip, err := as.verifyReportBlockActive(ctx, tx.BlockHash); err != nil {
+			return err
+		} else if skip {
+			return nil
+		}
+	}
+
+	as.reorgMu.RLock()
+	defer as.reorgMu.RUnlock()
+	if tx.IsConfirmed() && as.isOrphanedBlockLocked(tx.BlockHash) {
+		return nil
+	}
+
 	as.transactionMu.Lock()
 	defer as.transactionMu.Unlock()
 	if err := ctx.Err(); err != nil {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"sync"
+	"time"
 
 	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
 	"github.com/aejkcs50/seqdex/wallet/internal/infrastructure/storage/db/postgres/sqlc/queries"
@@ -96,6 +97,10 @@ func (u *utxoRepositoryPg) AddUtxos(
 				BlockHash:   v.SpentStatus.BlockHash,
 				Status:      utxoSpent,
 				FkUtxoID:    utxo.ID,
+				TxID: sql.NullString{
+					String: v.SpentStatus.Txid,
+					Valid:  v.SpentStatus.Txid != "",
+				},
 			}); err != nil {
 				tx.Rollback(ctx)
 				return 0, err
@@ -461,6 +466,144 @@ func (u *utxoRepositoryPg) DeleteUtxosForAccount(
 
 	if err := querierWithTx.DeleteUtxosForAccountName(ctx, accountName); err != nil {
 		return err
+	}
+
+	return tx.Commit(ctx)
+}
+
+func pgStatusOrphaned(st domain.UtxoStatus, forkHeight uint64, orphanedBlockHashes map[string]bool) bool {
+	if st.BlockHeight <= forkHeight {
+		return false
+	}
+	if orphanedBlockHashes == nil || st.BlockHash == "" {
+		return true
+	}
+	return orphanedBlockHashes[st.BlockHash]
+}
+
+func (u *utxoRepositoryPg) RollbackUtxosForAccount(
+	ctx context.Context,
+	accountName string,
+	forkHeight uint64,
+	evictedTxIDs map[string]bool,
+	orphanedBlockHashes map[string]bool,
+) error {
+	conn, err := u.pgxPool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Release()
+
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = tx.Rollback(cleanupCtx)
+	}()
+
+	// Lock all account UTXO parent rows before reading statuses so concurrent
+	// lock/spend updates serialize cleanly with rollback.
+	lockRows, err := tx.Query(ctx, "SELECT id FROM utxo WHERE account_name = $1 FOR UPDATE", accountName)
+	if err != nil {
+		return err
+	}
+	lockRows.Close()
+	if err := lockRows.Err(); err != nil {
+		return err
+	}
+
+	q := u.querier.WithTx(tx)
+	rows, err := q.GetUtxosForAccount(ctx, accountName)
+	if err != nil {
+		return err
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+
+	idByKey := make(map[domain.UtxoKey]int32, len(rows))
+	req := make([]queries.GetAllUtxosRow, 0, len(rows))
+	for _, r := range rows {
+		idByKey[domain.UtxoKey{TxID: r.TxID, VOut: uint32(r.Vout)}] = r.ID
+		req = append(req, toGetAllUtxosRow(r))
+	}
+	utxosByKey, err := u.convertToUtxos(req)
+	if err != nil {
+		return err
+	}
+
+	for key, v := range utxosByKey {
+		id := idByKey[key]
+		confOrphaned := pgStatusOrphaned(v.ConfirmedStatus, forkHeight, orphanedBlockHashes)
+		spentOrphaned := pgStatusOrphaned(v.SpentStatus, forkHeight, orphanedBlockHashes)
+		if confOrphaned && evictedTxIDs[v.TxID] {
+			if err := q.DeleteUtxoStatuses(ctx, id); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, "DELETE FROM utxo WHERE id = $1", id); err != nil {
+				return err
+			}
+			continue
+		}
+
+		changed := false
+		clearLock := false
+		if confOrphaned {
+			v.ConfirmedStatus = domain.UtxoStatus{}
+			changed = true
+		}
+		if spentOrphaned {
+			if v.SpentStatus.Txid == "" || evictedTxIDs[v.SpentStatus.Txid] {
+				v.SpentStatus = domain.UtxoStatus{}
+				clearLock = true
+			} else {
+				v.SpentStatus = domain.UtxoStatus{Txid: v.SpentStatus.Txid}
+			}
+			changed = true
+		}
+		if !changed {
+			continue
+		}
+
+		if clearLock {
+			if _, err := tx.Exec(
+				ctx, "UPDATE utxo SET lock_timestamp = 0, lock_expiry_timestamp = 0 WHERE id = $1", id,
+			); err != nil {
+				return err
+			}
+		}
+		if err := q.DeleteUtxoStatuses(ctx, id); err != nil {
+			return err
+		}
+		if v.IsSpent() {
+			if _, err := q.InsertUtxoStatus(ctx, queries.InsertUtxoStatusParams{
+				BlockHeight: int32(v.SpentStatus.BlockHeight),
+				BlockTime:   v.SpentStatus.BlockTime,
+				BlockHash:   v.SpentStatus.BlockHash,
+				Status:      utxoSpent,
+				FkUtxoID:    id,
+				TxID: sql.NullString{
+					String: v.SpentStatus.Txid,
+					Valid:  v.SpentStatus.Txid != "",
+				},
+			}); err != nil {
+				return err
+			}
+		}
+		if v.IsConfirmed() {
+			if _, err := q.InsertUtxoStatus(ctx, queries.InsertUtxoStatusParams{
+				BlockHeight: int32(v.ConfirmedStatus.BlockHeight),
+				BlockTime:   v.ConfirmedStatus.BlockTime,
+				BlockHash:   v.ConfirmedStatus.BlockHash,
+				Status:      utxoConfirmed,
+				FkUtxoID:    id,
+			}); err != nil {
+				return err
+			}
+		}
 	}
 
 	return tx.Commit(ctx)

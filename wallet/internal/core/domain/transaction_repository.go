@@ -51,6 +51,16 @@ type TransactionRepository interface {
 		ctx context.Context, txid string,
 		updateFn func(tx *Transaction) (*Transaction, error),
 	) error
+	// RollbackTransactionsForAccount retracts orphaned transaction confirmations
+	// strictly above forkHeight for accountName. When orphanedBlockHashes is non-nil,
+	// only transactions whose BlockHash is empty or present in orphanedBlockHashes
+	// are rolled back. Transactions in evictedTxIDs are deleted; all other affected
+	// transactions are marked unconfirmed (zeroing BlockHash, BlockHeight, and
+	// BlockTime) and emit TransactionUnconfirmed.
+	RollbackTransactionsForAccount(
+		ctx context.Context, accountName string, forkHeight uint64,
+		evictedTxIDs map[string]bool, orphanedBlockHashes map[string]bool,
+	) error
 	// GetEventChannel retunrs the channel of TransactionEvents.
 	GetEventChannel() chan TransactionEvent
 }

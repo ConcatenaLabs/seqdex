@@ -42,19 +42,36 @@ Elements code, untouched. What changed:
   transactions). The scanner polls the node tip (~2s) and needs
   `-blockfilterindex=1` on the node; a block deeper than six below the tip
   that has no filter is read in full. Each watch resumes at the first block it
-  has not scanned, and each account's scanned height is saved every minute and
-  at a stop in `<datadir>/<network>/blockchain/checkpoints.json`. A save keeps
-  the height of every account it holds no scanner for at that moment (a locked
-  wallet holds none). After a restart the addresses an account holds when the
-  wallet opens are watched from that height (twelve blocks back), not from the
-  account's birth; an address the account derives while the wallet runs is
+  has not scanned, and each account's first unscanned height together with the
+  observed hash of its predecessor block (`height-1`) are saved every minute and
+  at a stop in `<datadir>/<network>/blockchain/checkpoints.json`
+  (legacy height-only checkpoint files remain readable, resuming twelve blocks
+  below their saved height). A save keeps
+  the checkpoint of every account it holds no scanner for at that moment (a locked
+  wallet holds none). After a restart the scanner verifies each saved block hash
+  against the node's active chain: if the block is still on-chain, the addresses
+  an account holds when the wallet opens are watched from twelve blocks below the
+  saved height (never below the account's birth) and startup reconciles any
+  persisted confirmations or spends at or above that resume height whose stored
+  block hash is off-chain; if the saved block was orphaned while the daemon was
+  stopped, the scanner walks back along parent headers (up to 100,000 blocks, or
+  falling back 1,000 blocks below the lowest proven orphaned block when the node
+  no longer holds older orphan headers), retracts orphaned confirmations, spends,
+  and transactions above the fork point, and rescans the active branch from there.
+  An address the account derives while the wallet runs is
   watched from the lower of the tip (twelve blocks back) and the height the
   account has been scanned to. Each block a pass scans must be the child of the
-  block it scanned before; where they stop linking (a reorg), the pass ends, the
-  scanners' shared height answers are dropped, and the scan starts again after
-  the fork point, which is asked of the node (a block's confirmations say
-  whether it is on the active chain), walking the orphaned branch back at most
-  1,000 blocks (that far back when the node no longer knows the branch). Scanners more than six blocks behind the tip read
+  block it scanned before; where they stop linking (a live reorg), the pass ends,
+  the scanners' shared height answers are dropped, the fork point is found by
+  asking the node (a block's confirmations say whether it is on the active chain,
+  walking the orphaned branch back at most 1,000 blocks or falling back 1,000
+  blocks below the lowest proven orphaned block if the node no longer knows the
+  branch), orphaned coins, spends, and transactions strictly above the fork height
+  are retracted (downgrading active/mempool transactions to unconfirmed, removing
+  definitively evicted transactions, reinstalling persistent spend watches for
+  restored coins, and updating BadgerDB UTXO records, `_acctUtxo:` keys, and
+  `_acctBal:v1:` balances atomically per chunk), and the scan
+  resumes from the block after the fork point. Scanners more than six blocks behind the tip read
   blocks `OCEAN_SCAN_CATCHUP_PARALLEL` at a time, block by block in turn; a
   scanner following the tip never waits. A vendored neutrino-elements scanner
   variant exists as well (`internal/infrastructure/blockchain-scanner/`).

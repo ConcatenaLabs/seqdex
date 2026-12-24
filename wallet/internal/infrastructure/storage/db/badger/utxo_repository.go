@@ -253,6 +253,203 @@ func (r *utxoRepository) DeleteUtxosForAccount(
 	}
 }
 
+// RollbackUtxosForAccount retracts orphaned confirmations and spends strictly
+// above forkHeight for accountName, updating each UTXO record together with its
+// unspent-coin index (_acctUtxo:) and materialized balance (_acctBal:v1:) keys
+// inside the same BadgerDB transaction.
+func (r *utxoRepository) RollbackUtxosForAccount(
+	ctx context.Context,
+	accountName string,
+	forkHeight uint64,
+	evictedTxIDs map[string]bool,
+	orphanedBlockHashes map[string]bool,
+) error {
+	if r.initErr != nil {
+		return r.initErr
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	utxos, err := r.GetAllUtxosForAccount(ctx, accountName)
+	if err != nil {
+		return err
+	}
+	candidates := make([]domain.UtxoKey, 0)
+	for _, u := range utxos {
+		if statusOrphaned(u.ConfirmedStatus, forkHeight, orphanedBlockHashes) ||
+			statusOrphaned(u.SpentStatus, forkHeight, orphanedBlockHashes) {
+			candidates = append(candidates, u.Key())
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	callerTx := ctx != nil && ctx.Value("tx") != nil
+	batchSize := utxoWriteBatchSize
+	if callerTx {
+		batchSize = len(candidates)
+	}
+	for start := 0; start < len(candidates); start += batchSize {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		end := start + batchSize
+		if end > len(candidates) {
+			end = len(candidates)
+		}
+		chunk := candidates[start:end]
+		err := r.rollbackUtxoChunk(ctx, accountName, forkHeight, evictedTxIDs, orphanedBlockHashes, chunk)
+		if !callerTx && errors.Is(err, badger.ErrTxnTooBig) && len(chunk) > 1 {
+			for _, key := range chunk {
+				if singleErr := r.rollbackUtxoChunk(ctx, accountName, forkHeight, evictedTxIDs, orphanedBlockHashes, []domain.UtxoKey{key}); singleErr != nil {
+					return singleErr
+				}
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func statusOrphaned(st domain.UtxoStatus, forkHeight uint64, orphanedBlockHashes map[string]bool) bool {
+	if st.BlockHeight <= forkHeight {
+		return false
+	}
+	if orphanedBlockHashes == nil || st.BlockHash == "" {
+		return true
+	}
+	return orphanedBlockHashes[st.BlockHash]
+}
+
+func (r *utxoRepository) rollbackUtxoChunk(
+	ctx context.Context,
+	accountName string,
+	forkHeight uint64,
+	evictedTxIDs map[string]bool,
+	orphanedBlockHashes map[string]bool,
+	chunk []domain.UtxoKey,
+) error {
+	return r.write(ctx, func(tx *badger.Txn) error {
+		for _, key := range chunk {
+			if err := r.rollbackUtxoTx(ctx, tx, accountName, forkHeight, evictedTxIDs, orphanedBlockHashes, key); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func rollbackUtxoState(
+	u *domain.Utxo, forkHeight uint64, evictedTxIDs map[string]bool, orphanedBlockHashes map[string]bool,
+) (deleteUtxo bool, next domain.Utxo, changed bool) {
+	confOrphaned := statusOrphaned(u.ConfirmedStatus, forkHeight, orphanedBlockHashes)
+	spentOrphaned := statusOrphaned(u.SpentStatus, forkHeight, orphanedBlockHashes)
+	if confOrphaned && evictedTxIDs[u.TxID] {
+		return true, domain.Utxo{}, true
+	}
+	next = *u
+	if confOrphaned {
+		next.ConfirmedStatus = domain.UtxoStatus{}
+		changed = true
+	}
+	if spentOrphaned {
+		if next.SpentStatus.Txid == "" || evictedTxIDs[next.SpentStatus.Txid] {
+			next.SpentStatus = domain.UtxoStatus{}
+			next.LockTimestamp = 0
+			next.LockExpiryTimestamp = 0
+		} else {
+			next.SpentStatus = domain.UtxoStatus{Txid: next.SpentStatus.Txid}
+		}
+		changed = true
+	}
+	return false, next, changed
+}
+
+func (r *utxoRepository) rollbackUtxoTx(
+	ctx context.Context,
+	tx *badger.Txn,
+	accountName string,
+	forkHeight uint64,
+	evictedTxIDs map[string]bool,
+	orphanedBlockHashes map[string]bool,
+	key domain.UtxoKey,
+) error {
+	txCtx := context.WithValue(ctx, "tx", tx)
+	found, held, err := r.storedAt(txCtx, key)
+	if err != nil {
+		return err
+	}
+	if found != nil {
+		if found.AccountName != accountName {
+			return nil
+		}
+		prev := *found
+		del, next, changed := rollbackUtxoState(&prev, forkHeight, evictedTxIDs, orphanedBlockHashes)
+		if !changed {
+			return nil
+		}
+		if del {
+			if err := r.store.TxDelete(tx, key.Hash(), domain.Utxo{}); err != nil {
+				return err
+			}
+			// Remove the exact unspent-index key unconditionally when deleting a coin.
+			if err := tx.Delete(accountIndexKey(prev.AccountName, prev.Key())); err != nil {
+				return err
+			}
+			return balanceUtxo(tx, &prev, nil)
+		}
+		if err := r.store.TxUpdate(tx, key.Hash(), next); err != nil {
+			return err
+		}
+		if err := indexUtxo(tx, &prev, &next); err != nil {
+			return err
+		}
+		return balanceUtxo(tx, &prev, &next)
+	}
+	if !held {
+		return nil
+	}
+
+	query := badgerhold.Where("TxID").Eq(key.TxID).And("VOut").Eq(key.VOut)
+	matches, err := r.findUtxos(txCtx, query)
+	if err != nil || len(matches) == 0 {
+		return err
+	}
+	was := *matches[0]
+	if was.AccountName != accountName {
+		return nil
+	}
+	del, next, changed := rollbackUtxoState(&was, forkHeight, evictedTxIDs, orphanedBlockHashes)
+	if !changed {
+		return nil
+	}
+	if del {
+		if err := r.store.TxDeleteMatching(tx, &domain.Utxo{}, query); err != nil {
+			return err
+		}
+		if err := tx.Delete(accountIndexKey(was.AccountName, was.Key())); err != nil {
+			return err
+		}
+		return balanceUtxo(tx, &was, nil)
+	}
+	if err := r.store.TxUpdateMatching(tx, domain.Utxo{}, query, func(record interface{}) error {
+		u := record.(*domain.Utxo)
+		*u = next
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := indexUtxo(tx, &was, &next); err != nil {
+		return err
+	}
+	return balanceUtxo(tx, &was, &next)
+}
+
 func (r *utxoRepository) GetEventChannel() chan domain.UtxoEvent {
 	return r.externalChEvents
 }

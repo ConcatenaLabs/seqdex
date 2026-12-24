@@ -2,6 +2,7 @@ package elements_scanner
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"fmt"
 	"sync"
@@ -43,6 +44,13 @@ func (u *unspentWatchItem) EventType() scanner.EventType {
 	return scanner.UnspentUtxo
 }
 
+type reorgEvent struct {
+	forkHeight     uint32
+	rollbackHeight uint32
+	orphanedHeight uint32
+	orphanedHash   string
+}
+
 type scannerService struct {
 	recoveryBarrier     chan chan bool
 	recoveryAck         chan bool
@@ -52,27 +60,36 @@ type scannerService struct {
 	blindingKeys        map[string][]byte
 	startingBlockHeight uint32
 	// resumeFrom is where every watch starts after a restart: the account's saved height
-	// less the margin (or its birth when it has none)
-	resumeFrom uint32
-	chTxs      chan *domain.Transaction
-	chUtxos    chan []*domain.Utxo
-	lock       *sync.RWMutex
+	// less the margin (or its birth when it has none), or forkHeight+1 after an offline reorg.
+	resumeFrom       uint32
+	resumeLastHash   *chainhash.Hash
+	hasStartupReorg  bool
+	reorgChecked     bool
+	startupReorg     *reorgEvent
+	reorgHandler     func() func(context.Context, string, uint64) error
+	reconcileHandler func() func(context.Context, string, uint64) error
+	chTxs            chan *domain.Transaction
+	chUtxos          chan []*domain.Utxo
+	lock             *sync.RWMutex
 	// done ends the report loop; reports waits for it to have ended, so the channels it
 	// sends on are closed only once nothing can send on them.
 	done     chan struct{}
 	reports  *sync.WaitGroup
 	stopOnce sync.Once
 
-	// ackMu guards the unacknowledged report heights for this account so
-	// checkpoints never advance past a coin report that has not been durably
-	// persisted by the account listener.
-	ackMu              sync.Mutex
-	queuedReports      []uint32
-	hasActiveReport    bool
-	activeReportHeight uint32
-	pendingUtxos       []uint32
-	hasFailedHeight    bool
-	failedHeight       uint32
+	// ackMu guards the unacknowledged report heights and pending reorg state for
+	// this account so checkpoints never advance past an unpersisted coin report
+	// or overwrite an orphaned checkpoint before rollback commits.
+	ackMu                sync.Mutex
+	queuedReports        []uint32
+	hasActiveReport      bool
+	activeReportHeight   uint32
+	pendingUtxos         []uint32
+	hasFailedHeight      bool
+	failedHeight         uint32
+	pendingReorg         bool
+	pendingReorgOrphaned checkpoint
+	reorgGen             uint64
 
 	log  func(format string, a ...interface{})
 	warn func(err error, format string, a ...interface{})
@@ -81,6 +98,10 @@ type scannerService struct {
 func newScannerSvc(
 	accountName string,
 	startingBlockHeight uint32,
+	plan resumePlan,
+	reorgHandler func() func(context.Context, string, uint64) error,
+	reconcileHandler func() func(context.Context, string, uint64) error,
+	hasReconcile bool,
 	filtersDb repository.FilterRepository,
 	headersDb repository.BlockHeaderRepository,
 	blockSvc blockservice.BlockService, genesisHash *chainhash.Hash,
@@ -101,6 +122,12 @@ func newScannerSvc(
 		svc:                 scanner.New(filtersDb, headersDb, blockSvc, genesisHash),
 		blindingKeys:        make(map[string][]byte),
 		startingBlockHeight: startingBlockHeight,
+		resumeFrom:          plan.resumeHeight,
+		resumeLastHash:      plan.lastBlockHash,
+		hasStartupReorg:     plan.hasStartupReorg,
+		reorgChecked:        plan.reorgChecked,
+		reorgHandler:        reorgHandler,
+		reconcileHandler:    reconcileHandler,
 		chTxs:               make(chan *domain.Transaction, 10),
 		chUtxos:             make(chan []*domain.Utxo, 10),
 		lock:                &sync.RWMutex{},
@@ -109,11 +136,36 @@ func newScannerSvc(
 		log:                 logFn,
 		warn:                warnFn,
 	}
+	if plan.hasStartupReorg {
+		scannerSvc.startupReorg = &reorgEvent{
+			forkHeight:     plan.forkHeight,
+			rollbackHeight: plan.resumeHeight,
+			orphanedHeight: plan.orphanedHeight,
+			orphanedHash:   plan.orphanedHash,
+		}
+		scannerSvc.pendingReorg = true
+		scannerSvc.reorgGen = 1
+		scannerSvc.pendingReorgOrphaned = checkpoint{
+			Height: plan.orphanedHeight,
+			Hash:   plan.orphanedHash,
+		}
+	} else if hasReconcile {
+		// Hold checkpoint persistence and recovery watermarks until startup orphan
+		// reconciliation completes so a stop before reconciliation never advances
+		// checkpoints.json past unreconciled persisted coins.
+		scannerSvc.pendingReorg = true
+		scannerSvc.reorgGen = 1
+	}
 	if n, ok := scannerSvc.svc.(interface{ SetName(string) }); ok {
 		n.SetName(accountName)
 	}
 	if h, ok := scannerSvc.svc.(interface{ SetReportHook(func(uint32)) }); ok {
 		h.SetReportHook(scannerSvc.recordQueuedReport)
+	}
+	if rh, ok := scannerSvc.svc.(interface {
+		SetReorgHook(func(uint32, *chainhash.Hash))
+	}); ok {
+		rh.SetReorgHook(scannerSvc.recordPendingReorg)
 	}
 	chReports, _ := scannerSvc.svc.Start()
 	scannerSvc.reports.Add(1)
@@ -187,6 +239,52 @@ func (s *scannerService) recordQueuedReport(blockHeight uint32) {
 	s.ackMu.Unlock()
 }
 
+func (s *scannerService) recordPendingReorg(orphanedHeight uint32, orphanedHash *chainhash.Hash) {
+	s.ackMu.Lock()
+	s.pendingReorg = true
+	s.reorgGen++
+	if orphanedHeight > 0 && orphanedHash != nil {
+		s.pendingReorgOrphaned = checkpoint{
+			Height: orphanedHeight,
+			Hash:   orphanedHash.String(),
+		}
+	}
+	s.ackMu.Unlock()
+}
+
+func (s *scannerService) clearPendingReorg(forkHeight uint32) {
+	s.ackMu.Lock()
+	s.pendingReorg = false
+	s.pendingReorgOrphaned = checkpoint{}
+	s.reorgGen++
+	if s.hasFailedHeight && s.failedHeight > forkHeight {
+		s.hasFailedHeight = false
+		s.failedHeight = 0
+	}
+	s.ackMu.Unlock()
+}
+
+func (s *scannerService) isPendingReorg() bool {
+	s.ackMu.Lock()
+	p := s.pendingReorg
+	s.ackMu.Unlock()
+	return p
+}
+
+func (s *scannerService) reorgGeneration() uint64 {
+	s.ackMu.Lock()
+	g := s.reorgGen
+	s.ackMu.Unlock()
+	return g
+}
+
+func (s *scannerService) hasPendingUtxos() bool {
+	s.ackMu.Lock()
+	n := len(s.pendingUtxos)
+	s.ackMu.Unlock()
+	return n > 0
+}
+
 func (s *scannerService) beginReport(blockHeight uint32) {
 	s.ackMu.Lock()
 	if len(s.queuedReports) > 0 {
@@ -247,25 +345,108 @@ func (s *scannerService) lowestUnackedHeight() (uint32, bool) {
 	return low, ok
 }
 
-// checkpointHeight returns the highest block height safe to persist as this
-// account's checkpoint: the scanner's LowestUnscanned capped by the lowest
-// unacknowledged or failed coin report height.
-func (s *scannerService) checkpointHeight() (uint32, bool) {
+func (s *scannerService) hashStringForHeight(height uint32) string {
+	if height == 0 || s.svc == nil {
+		return ""
+	}
+	if hh, hasHash := s.svc.(interface {
+		HashAtHeight(uint32) (*chainhash.Hash, bool)
+	}); hasHash {
+		if h, found := hh.HashAtHeight(height - 1); found && h != nil {
+			return h.String()
+		}
+	}
+	return ""
+}
+
+func (s *scannerService) pendingReorgCheckpointLocked() (checkpoint, bool) {
+	orph := s.pendingReorgOrphaned
+	// Never advance a saved checkpoint past an earlier failed write; on restart,
+	// startup orphan reconciliation still retracts any persisted orphaned blocks
+	// above the failed height.
+	if s.hasFailedHeight && (orph.Height == 0 || s.failedHeight < orph.Height) {
+		h := s.failedHeight
+		return checkpoint{Height: h, Hash: s.hashStringForHeight(h)}, true
+	}
+	if orph.Height > 0 && orph.Hash != "" {
+		return orph, true
+	}
+	return checkpoint{}, false
+}
+
+// checkpoint returns the highest block height and observed block hash safe to
+// persist as this account's checkpoint: the scanner's LowestUnscanned capped by
+// the lowest unacknowledged or failed coin report height. While a reorg
+// rollback is pending, it keeps the orphaned checkpoint (clamped by any earlier
+// failed write) so a restart repeats the rollback.
+func (s *scannerService) checkpoint() (checkpoint, bool) {
+	s.ackMu.Lock()
+	if s.pendingReorg {
+		cp, ok := s.pendingReorgCheckpointLocked()
+		s.ackMu.Unlock()
+		return cp, ok
+	}
+	genBefore := s.reorgGen
+	s.ackMu.Unlock()
+
 	if s.svc == nil {
-		return 0, false
+		return checkpoint{}, false
 	}
-	p, ok := s.svc.(interface{ LowestUnscanned() (uint32, bool) })
+	var low uint32
+	var hash *chainhash.Hash
+	var ok bool
+	if cp, hasCP := s.svc.(interface {
+		Checkpoint() (uint32, *chainhash.Hash, bool)
+	}); hasCP {
+		low, hash, ok = cp.Checkpoint()
+	} else if p, hasLow := s.svc.(interface{ LowestUnscanned() (uint32, bool) }); hasLow {
+		low, ok = p.LowestUnscanned()
+	}
 	if !ok {
-		return 0, false
+		return checkpoint{}, false
 	}
-	low, ok := p.LowestUnscanned()
-	if !ok {
-		return 0, false
+
+	s.ackMu.Lock()
+	if s.pendingReorg || s.reorgGen != genBefore {
+		cp, ok := s.pendingReorgCheckpointLocked()
+		s.ackMu.Unlock()
+		return cp, ok
 	}
+	s.ackMu.Unlock()
+
 	if unacked, hasUnacked := s.lowestUnackedHeight(); hasUnacked && unacked < low {
 		low = unacked
+		hash = nil
+		if low > 0 {
+			if hh, hasHash := s.svc.(interface {
+				HashAtHeight(uint32) (*chainhash.Hash, bool)
+			}); hasHash {
+				if h, found := hh.HashAtHeight(low - 1); found {
+					hash = h
+				}
+			}
+		}
 	}
-	return low, true
+	var hashStr string
+	if low > 0 {
+		if hash != nil {
+			hashStr = hash.String()
+		} else if s.lock != nil {
+			s.lock.RLock()
+			if s.resumeFrom == low && s.resumeLastHash != nil {
+				hashStr = s.resumeLastHash.String()
+			}
+			s.lock.RUnlock()
+		}
+	}
+	return checkpoint{Height: low, Hash: hashStr}, true
+}
+
+// checkpointHeight returns the highest block height safe to persist as this
+// account's checkpoint.
+func (s *scannerService) checkpointHeight() (uint32, bool) {
+	cp, ok := s.checkpoint()
+	return cp.Height, ok
 }
 
 // deliverUtxos hands the account's listener what a report found, waiting for it
@@ -337,17 +518,42 @@ func (s *scannerService) adoptBirthday(birth, resume uint32) bool {
 	if s.startingBlockHeight != 0 {
 		return false
 	}
-	s.startingBlockHeight, s.resumeFrom = birth, resume
+	s.startingBlockHeight = birth
+	if s.hasStartupReorg {
+		return true
+	}
+	if s.reorgChecked {
+		if birth > s.resumeFrom {
+			s.resumeFrom = birth
+			s.resumeLastHash = nil
+		}
+		return true
+	}
+	s.resumeFrom = resume
 	return true
 }
 
 func (s *scannerService) startFor() uint32 {
-	s.lock.RLock()
-	defer s.lock.RUnlock()
+	if s.lock != nil {
+		s.lock.RLock()
+		defer s.lock.RUnlock()
+	}
+	if s.hasStartupReorg {
+		return s.resumeFrom
+	}
 	if s.resumeFrom > s.startingBlockHeight {
 		return s.resumeFrom
 	}
 	return s.startingBlockHeight
+}
+
+func (s *scannerService) initialLastBlockHash(start uint32) *chainhash.Hash {
+	s.lock.RLock()
+	defer s.lock.RUnlock()
+	if start > 0 && start == s.resumeFrom && s.resumeLastHash != nil {
+		return s.resumeLastHash
+	}
+	return nil
 }
 
 // watchAddresses watches addresses the account held when the wallet opened, from where the last
@@ -376,11 +582,15 @@ func (s *scannerService) watchAddressesFrom(addressesInfo []domain.AddressInfo, 
 			s.warn(err, "skip watching address with invalid script %q", info.Script)
 			continue
 		}
-		s.svc.Watch(
+		opts := []scanner.ScanRequestOption{
 			scanner.WithWatchItem(&unspentWatchItem{outputScript: script}),
 			scanner.WithStartBlock(start),
 			scanner.WithPersistentWatch(),
-		)
+		}
+		if start > 0 && start == s.resumeFrom && s.resumeLastHash != nil {
+			opts = append(opts, scanner.WithLastBlockHash(s.resumeLastHash))
+		}
+		s.svc.Watch(opts...)
 		s.log(
 			"start watching address %s for account %s",
 			info.DerivationPath, s.accountName,
@@ -390,7 +600,10 @@ func (s *scannerService) watchAddressesFrom(addressesInfo []domain.AddressInfo, 
 
 func (s *scannerService) watchUtxos(utxos []domain.UtxoInfo) {
 	// the coins known as the wallet opens: spent before the resumed height, the last run saw it
-	start := s.startFor()
+	s.watchUtxosFrom(utxos, s.startFor(), false)
+}
+
+func (s *scannerService) watchUtxosFrom(utxos []domain.UtxoInfo, start uint32, persistent bool) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	if s.svc == nil || s.isStopped() {
@@ -398,21 +611,142 @@ func (s *scannerService) watchUtxos(utxos []domain.UtxoInfo) {
 	}
 
 	for _, u := range utxos {
-		hash, _ := elementsutil.TxIDToBytes(u.TxID)
-		item, _ := scanner.NewSpentWatchItemFromInput(
+		hash, err := elementsutil.TxIDToBytes(u.TxID)
+		if err != nil || len(u.Script) == 0 {
+			continue
+		}
+		item, err := scanner.NewSpentWatchItemFromInput(
 			&transaction.TxInput{Hash: hash, Index: u.VOut}, u.Script,
 		)
-		s.svc.Watch(
+		if err != nil || item == nil {
+			continue
+		}
+		opts := []scanner.ScanRequestOption{
 			scanner.WithWatchItem(item),
 			scanner.WithStartBlock(start),
-		)
+		}
+		if persistent {
+			opts = append(opts, scanner.WithPersistentWatch())
+		}
+		if start > 0 && start == s.resumeFrom && s.resumeLastHash != nil {
+			opts = append(opts, scanner.WithLastBlockHash(s.resumeLastHash))
+		}
+		s.svc.Watch(opts...)
 
-		s.log("start watching utxo %s for account %s", u, s.accountName)
+		s.log("start watching utxo %s for account %s from block %d", u, s.accountName, start)
 	}
+}
+
+func (s *scannerService) runRetryableReorgCallback(
+	label string, fn func(context.Context) error,
+) bool {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		select {
+		case <-s.done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	defer cancel()
+
+	backoff := 500 * time.Millisecond
+	for {
+		select {
+		case <-s.done:
+			return false
+		default:
+		}
+		err := fn(ctx)
+		if err == nil {
+			return true
+		}
+		s.warn(err, "%s failed for account %s (retrying in %s)", label, s.accountName, backoff)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-timer.C:
+		case <-s.done:
+			timer.Stop()
+			return false
+		}
+		if backoff < 15*time.Second {
+			backoff *= 2
+			if backoff > 15*time.Second {
+				backoff = 15 * time.Second
+			}
+		}
+	}
+}
+
+func (s *scannerService) handleReorgEvent(forkHeight uint32) bool {
+	var handler func(context.Context, string, uint64) error
+	if s.reorgHandler != nil {
+		handler = s.reorgHandler()
+	}
+	if handler != nil {
+		// Drain every buffered UTXO batch from before the reorg before retracting
+		// stored state so an in-flight orphaned batch cannot land after rollback.
+		if s.hasPendingUtxos() {
+			if !s.deliverUtxos(nil, 0) {
+				return false
+			}
+			select {
+			case <-s.recoveryAck:
+			case <-s.done:
+				return false
+			}
+		}
+
+		label := fmt.Sprintf("reorg rollback at fork height %d", forkHeight)
+		if !s.runRetryableReorgCallback(label, func(ctx context.Context) error {
+			return handler(ctx, s.accountName, uint64(forkHeight))
+		}) {
+			return false
+		}
+	}
+	s.clearPendingReorg(forkHeight)
+	return true
+}
+
+func (s *scannerService) clearPendingReconcile() {
+	s.ackMu.Lock()
+	s.pendingReorg = false
+	s.pendingReorgOrphaned = checkpoint{}
+	s.reorgGen++
+	s.ackMu.Unlock()
+}
+
+func (s *scannerService) handleStartupReconcile(fromHeight uint32) bool {
+	var handler func(context.Context, string, uint64) error
+	if s.reconcileHandler != nil {
+		handler = s.reconcileHandler()
+	}
+	if handler == nil {
+		s.clearPendingReconcile()
+		return true
+	}
+	label := fmt.Sprintf("startup orphan reconciliation from height %d", fromHeight)
+	if !s.runRetryableReorgCallback(label, func(ctx context.Context) error {
+		return handler(ctx, s.accountName, uint64(fromHeight))
+	}) {
+		return false
+	}
+	s.clearPendingReconcile()
+	return true
 }
 
 func (s *scannerService) listenToReports(chReports <-chan scanner.Report) {
 	s.log("start listening to incoming reports from node")
+	if s.startupReorg != nil {
+		ev := s.startupReorg
+		if !s.handleReorgEvent(ev.forkHeight) {
+			return
+		}
+	} else if s.reconcileHandler != nil {
+		if !s.handleStartupReconcile(s.startFor()) {
+			return
+		}
+	}
 	for {
 		select {
 		case <-s.done:
@@ -442,6 +776,18 @@ func (s *scannerService) listenToReports(chReports <-chan scanner.Report) {
 			}
 		case <-s.done:
 			return
+		}
+		if r.IsReorg {
+			s.beginReport(r.RollbackHeight)
+			ok := s.handleReorgEvent(r.ReorgForkHeight)
+			if r.ReorgDone != nil {
+				close(r.ReorgDone)
+			}
+			if !ok {
+				return
+			}
+			s.finishReport()
+			continue
 		}
 		reportHeight := r.BlockHeight
 		s.beginReport(reportHeight)

@@ -90,6 +90,61 @@ func (r *txRepository) UpdateTransaction(
 	return nil
 }
 
+func (r *txRepository) RollbackTransactionsForAccount(
+	ctx context.Context,
+	accountName string,
+	forkHeight uint64,
+	evictedTxIDs map[string]bool,
+	orphanedBlockHashes map[string]bool,
+) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	r.store.lock.Lock()
+	var unconfirmed []*domain.Transaction
+	for txid, tx := range r.store.txs {
+		if tx.BlockHeight <= forkHeight {
+			continue
+		}
+		if orphanedBlockHashes != nil && tx.BlockHash != "" && !orphanedBlockHashes[tx.BlockHash] {
+			continue
+		}
+		if _, ok := tx.Accounts[accountName]; !ok {
+			continue
+		}
+		if evictedTxIDs[txid] {
+			delete(r.store.txs, txid)
+			continue
+		}
+		// Copy-on-write so readers and event consumers holding earlier pointers never race.
+		updated := *tx
+		updated.BlockHeight = 0
+		updated.BlockHash = ""
+		updated.BlockTime = 0
+		updated.Accounts = make(map[string]struct{}, len(tx.Accounts))
+		for a := range tx.Accounts {
+			updated.Accounts[a] = struct{}{}
+		}
+		r.store.txs[txid] = &updated
+
+		evCopy := updated
+		evCopy.Accounts = make(map[string]struct{}, len(updated.Accounts))
+		for a := range updated.Accounts {
+			evCopy.Accounts[a] = struct{}{}
+		}
+		unconfirmed = append(unconfirmed, &evCopy)
+	}
+	r.store.lock.Unlock()
+
+	for _, tx := range unconfirmed {
+		go r.publishEvent(domain.TransactionEvent{
+			EventType:   domain.TransactionUnconfirmed,
+			Transaction: tx,
+		})
+	}
+	return nil
+}
+
 func (r *txRepository) GetEventChannel() chan domain.TransactionEvent {
 	return r.externalChEvents
 }

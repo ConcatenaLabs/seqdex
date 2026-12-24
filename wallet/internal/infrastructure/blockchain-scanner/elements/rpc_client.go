@@ -74,6 +74,24 @@ type rpcResponse struct {
 	Err    interface{}     `json:"error"`
 }
 
+// rpcError preserves the JSON-RPC error code alongside the formatted message
+// so callers can distinguish definitive not-found replies (e.g. code -5) from
+// transient node or transport failures.
+type rpcError struct {
+	Method  string
+	Status  int
+	Code    int
+	HasCode bool
+	Message string
+}
+
+func (e *rpcError) Error() string {
+	if e.Status != 0 && e.Status != http.StatusOK {
+		return fmt.Sprintf("method %s failed with status %d: %s", e.Method, e.Status, e.Message)
+	}
+	return fmt.Sprintf("method %s returned error: %s", e.Method, e.Message)
+}
+
 func newRpcClient(
 	addr string, timeout int,
 ) (c *rpcClient, err error) {
@@ -122,7 +140,21 @@ func (c *rpcClient) callContext(
 	// A 200 response can still carry a JSON-RPC error (result null, error set);
 	// surface it so callers never type-assert a nil result into a string/map.
 	if resp.Err != nil {
-		return nil, fmt.Errorf("method %s returned error: %v", method, resp.Err)
+		rerr := &rpcError{
+			Method:  method,
+			Status:  http.StatusOK,
+			Message: fmt.Sprintf("%v", resp.Err),
+		}
+		if em, ok := resp.Err.(map[string]interface{}); ok {
+			if c, ok := em["code"].(float64); ok {
+				rerr.Code = int(c)
+				rerr.HasCode = true
+			}
+			if m, ok := em["message"].(string); ok && m != "" {
+				rerr.Message = m
+			}
+		}
+		return nil, rerr
 	}
 	var out interface{}
 	err = json.Unmarshal(resp.Result, &out)
@@ -218,20 +250,33 @@ func (c *rpcClient) handleRPCRequestContext(
 		// whole wallet, which systemd then restarted into a fresh full re-scan,
 		// re-overloading the node in a crash loop.
 		msg := strings.TrimSpace(string(data))
-		out := map[string]map[string]interface{}{}
-		if json.Unmarshal(data, &out) == nil {
-			if e, ok := out["error"]; ok {
-				if m, ok := e["message"].(string); ok && m != "" {
-					msg = m
-				}
+		var code int
+		var hasCode bool
+		var envelope struct {
+			Error *struct {
+				Code    *int   `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(data, &envelope) == nil && envelope.Error != nil {
+			if envelope.Error.Code != nil {
+				code = *envelope.Error.Code
+				hasCode = true
+			}
+			if envelope.Error.Message != "" {
+				msg = envelope.Error.Message
 			}
 		}
 		if msg == "" {
 			msg = resp.Status
 		}
-		err = fmt.Errorf(
-			"method %s failed with status %d: %s", method, resp.StatusCode, msg,
-		)
+		err = &rpcError{
+			Method:  method,
+			Status:  resp.StatusCode,
+			Code:    code,
+			HasCode: hasCode,
+			Message: msg,
+		}
 		status = resp.StatusCode
 		return
 	}
