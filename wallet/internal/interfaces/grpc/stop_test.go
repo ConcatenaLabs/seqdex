@@ -494,11 +494,14 @@ func TestCleanStopDrainsListenersBeforeClosingDBAndPreservesCheckpoints(t *testi
 	if err != nil {
 		t.Fatalf("reading checkpoint file: %v", err)
 	}
-	saved := map[string]uint32{}
+	saved := map[string]struct {
+		Height uint32 `json:"height"`
+		Hash   string `json:"hash"`
+	}{}
 	if err := json.Unmarshal(rawCkpt, &saved); err != nil {
 		t.Fatalf("unmarshaling checkpoints: %v", err)
 	}
-	savedHeight := saved[acct.Namespace]
+	savedHeight := saved[acct.Namespace].Height
 
 	// Reopen BadgerDB from disk to verify durability after RepoManager().Close().
 	reopened, err := dbbadger.NewRepoManager(dbDir, nil)
@@ -847,7 +850,10 @@ func TestStopCutsSlowRPCCallsDuringMultiAccountCatchUp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reading checkpoint file: %v", err)
 	}
-	saved := map[string]uint32{}
+	saved := map[string]struct {
+		Height uint32 `json:"height"`
+		Hash   string `json:"hash"`
+	}{}
 	if err := json.Unmarshal(rawCkpt, &saved); err != nil {
 		t.Fatalf("unmarshaling checkpoints: %v", err)
 	}
@@ -869,7 +875,7 @@ func TestStopCutsSlowRPCCallsDuringMultiAccountCatchUp(t *testing.T) {
 			stored[u.TxID] = true
 		}
 		totalStored += len(stored)
-		savedHeight := saved[ns]
+		savedHeight := saved[ns].Height
 		for txid, h := range expectedByAccount[ns] {
 			if h < savedHeight && !stored[txid] {
 				t.Fatalf("account %s: saved checkpoint %d is past unstored coin at block %d (tx %s)",

@@ -181,6 +181,9 @@ func (r *utxoRepository) UnlockUtxos(
 func (r *utxoRepository) DeleteUtxosForAccount(
 	_ context.Context, accountName string,
 ) error {
+	r.store.lock.Lock()
+	defer r.store.lock.Unlock()
+
 	keys, ok := r.store.utxosByAccount[accountName]
 	if !ok {
 		return nil
@@ -189,6 +192,72 @@ func (r *utxoRepository) DeleteUtxosForAccount(
 		delete(r.store.utxos, key.Hash())
 	}
 	delete(r.store.utxosByAccount, accountName)
+	return nil
+}
+
+func inmemStatusOrphaned(st domain.UtxoStatus, forkHeight uint64, orphanedBlockHashes map[string]bool) bool {
+	if st.BlockHeight <= forkHeight {
+		return false
+	}
+	if orphanedBlockHashes == nil || st.BlockHash == "" {
+		return true
+	}
+	return orphanedBlockHashes[st.BlockHash]
+}
+
+func (r *utxoRepository) RollbackUtxosForAccount(
+	ctx context.Context,
+	accountName string,
+	forkHeight uint64,
+	evictedTxIDs map[string]bool,
+	orphanedBlockHashes map[string]bool,
+) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	r.store.lock.Lock()
+	defer r.store.lock.Unlock()
+
+	keys, ok := r.store.utxosByAccount[accountName]
+	if !ok {
+		return nil
+	}
+	kept := make([]domain.UtxoKey, 0, len(keys))
+	for _, key := range keys {
+		u, exists := r.store.utxos[key.Hash()]
+		if !exists || u == nil {
+			continue
+		}
+		confOrphaned := inmemStatusOrphaned(u.ConfirmedStatus, forkHeight, orphanedBlockHashes)
+		spentOrphaned := inmemStatusOrphaned(u.SpentStatus, forkHeight, orphanedBlockHashes)
+		if confOrphaned && evictedTxIDs[u.TxID] {
+			delete(r.store.utxos, key.Hash())
+			continue
+		}
+		if confOrphaned || spentOrphaned {
+			// Copy-on-write so readers holding earlier pointers never race.
+			updated := *u
+			if confOrphaned {
+				updated.ConfirmedStatus = domain.UtxoStatus{}
+			}
+			if spentOrphaned {
+				if updated.SpentStatus.Txid == "" || evictedTxIDs[updated.SpentStatus.Txid] {
+					updated.SpentStatus = domain.UtxoStatus{}
+					updated.LockTimestamp = 0
+					updated.LockExpiryTimestamp = 0
+				} else {
+					updated.SpentStatus = domain.UtxoStatus{Txid: updated.SpentStatus.Txid}
+				}
+			}
+			r.store.utxos[key.Hash()] = &updated
+		}
+		kept = append(kept, key)
+	}
+	if len(kept) == 0 {
+		delete(r.store.utxosByAccount, accountName)
+	} else {
+		r.store.utxosByAccount[accountName] = kept
+	}
 	return nil
 }
 

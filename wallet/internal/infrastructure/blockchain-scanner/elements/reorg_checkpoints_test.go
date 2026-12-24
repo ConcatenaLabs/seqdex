@@ -1,0 +1,569 @@
+package elements_scanner
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
+	"github.com/btcsuite/btcd/btcutil/gcs"
+	"github.com/btcsuite/btcd/btcutil/gcs/builder"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/vulpemventures/go-elements/transaction"
+)
+
+type reorgBlock struct {
+	hash   string
+	prev   string
+	height uint32
+	active bool
+	txs    []*transaction.Transaction
+	filter string
+}
+
+// reorgNodeRPC simulates an Elements/Sequentia JSON-RPC node supporting chain
+// reorganizations, orphaned block headers (confirmations: -1), and mempool /
+// txindex getrawtransaction replies.
+type reorgNodeRPC struct {
+	mu             sync.Mutex
+	tip            uint32
+	activeByHeight map[uint32]*reorgBlock
+	byHash         map[string]*reorgBlock
+	mempool        map[string]*transaction.Transaction
+	txIndex        map[string]*reorgBlock
+	failHeaderOnce atomic.Int32
+}
+
+func newReorgNodeRPC(tip uint32, txs map[uint32][]*transaction.Transaction) *reorgNodeRPC {
+	n := &reorgNodeRPC{
+		tip:            tip,
+		activeByHeight: make(map[uint32]*reorgBlock),
+		byHash:         make(map[string]*reorgBlock),
+		mempool:        make(map[string]*transaction.Transaction),
+		txIndex:        make(map[string]*reorgBlock),
+	}
+	var prev string
+	for h := uint32(0); h <= tip; h++ {
+		blk := buildReorgBlock(fmt.Sprintf("orig-%d", h), prev, h, true, txs[h])
+		n.activeByHeight[h] = blk
+		n.byHash[blk.hash] = blk
+		for _, tx := range blk.txs {
+			n.txIndex[tx.TxHash().String()] = blk
+		}
+		prev = blk.hash
+	}
+	return n
+}
+
+func buildReorgBlock(tag, prev string, height uint32, active bool, txs []*transaction.Transaction) *reorgBlock {
+	hh := chainhash.DoubleHashH([]byte(tag))
+	items := [][]byte{[]byte("filler")}
+	for _, tx := range txs {
+		for _, out := range tx.Outputs {
+			if len(out.Script) > 0 {
+				items = append(items, out.Script)
+			}
+		}
+	}
+	f, err := gcs.BuildGCSFilter(builder.DefaultP, builder.DefaultM, builder.DeriveKey(&hh), items)
+	if err != nil {
+		panic(err)
+	}
+	nBytes, err := f.NBytes()
+	if err != nil {
+		panic(err)
+	}
+	return &reorgBlock{
+		hash:   hh.String(),
+		prev:   prev,
+		height: height,
+		active: active,
+		txs:    txs,
+		filter: hex.EncodeToString(nBytes),
+	}
+}
+
+// reorgTo replaces blocks above forkHeight with a new active branch up to newTip.
+// Orphaned blocks stay in byHash with active=false so getblockheader returns confirmations=-1.
+func (n *reorgNodeRPC) reorgTo(forkHeight, newTip uint32, branchTag string, newTxs map[uint32][]*transaction.Transaction) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for h := forkHeight + 1; h <= n.tip; h++ {
+		if old, ok := n.activeByHeight[h]; ok {
+			old.active = false
+			delete(n.activeByHeight, h)
+		}
+	}
+	prev := n.activeByHeight[forkHeight].hash
+	for h := forkHeight + 1; h <= newTip; h++ {
+		blk := buildReorgBlock(fmt.Sprintf("%s-%d", branchTag, h), prev, h, true, newTxs[h])
+		n.activeByHeight[h] = blk
+		n.byHash[blk.hash] = blk
+		for _, tx := range blk.txs {
+			n.txIndex[tx.TxHash().String()] = blk
+			delete(n.mempool, tx.TxHash().String())
+		}
+		prev = blk.hash
+	}
+	n.tip = newTip
+}
+
+func (n *reorgNodeRPC) activeHash(h uint32) string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.activeByHeight[h].hash
+}
+
+func (n *reorgNodeRPC) handler(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Method string        `json:"method"`
+		Params []interface{} `json:"params"`
+		ID     interface{}   `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	if req.Method == "getblockheader" && n.failHeaderOnce.Add(-1) >= 0 {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("Work queue depth exceeded"))
+		return
+	}
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	var result interface{}
+	switch req.Method {
+	case "getblockchaininfo":
+		result = map[string]interface{}{"blocks": n.tip}
+	case "getbestblockhash":
+		result = n.activeByHeight[n.tip].hash
+	case "getblockhash":
+		h := uint32(req.Params[0].(float64))
+		blk, ok := n.activeByHeight[h]
+		if !ok {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"result":null,"error":{"code":-8,"message":"Block height out of range"}}`))
+			return
+		}
+		result = blk.hash
+	case "getblockheader":
+		hash := req.Params[0].(string)
+		blk, ok := n.byHash[hash]
+		if !ok {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"result":null,"error":{"code":-5,"message":"Block not found"}}`))
+			return
+		}
+		confs := -1
+		if blk.active {
+			confs = int(n.tip-blk.height) + 1
+		}
+		result = map[string]interface{}{
+			"hash":              blk.hash,
+			"height":            blk.height,
+			"version":           1,
+			"merkleroot":        blk.hash,
+			"time":              1700000000 + blk.height*60,
+			"previousblockhash": blk.prev,
+			"confirmations":     confs,
+		}
+	case "getblockfilter":
+		hash := req.Params[0].(string)
+		blk, ok := n.byHash[hash]
+		if !ok {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"result":null,"error":{"code":-5,"message":"Block not found"}}`))
+			return
+		}
+		result = map[string]interface{}{"filter": blk.filter}
+	case "getblock":
+		hash := req.Params[0].(string)
+		blk, ok := n.byHash[hash]
+		if !ok {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"result":null,"error":{"code":-5,"message":"Block not found"}}`))
+			return
+		}
+		txEntries := make([]map[string]interface{}, 0, len(blk.txs))
+		for _, tx := range blk.txs {
+			txHex, err := tx.ToHex()
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			txEntries = append(txEntries, map[string]interface{}{
+				"txid": tx.TxHash().String(),
+				"hex":  txHex,
+			})
+		}
+		result = map[string]interface{}{
+			"hash":   blk.hash,
+			"height": blk.height,
+			"time":   1700000000 + blk.height*60,
+			"tx":     txEntries,
+		}
+	case "getrawtransaction":
+		txid := req.Params[0].(string)
+		if tx, ok := n.mempool[txid]; ok {
+			txHex, _ := tx.ToHex()
+			result = map[string]interface{}{
+				"txid": txid,
+				"hex":  txHex,
+			}
+		} else if blk, ok := n.txIndex[txid]; ok {
+			var found *transaction.Transaction
+			for _, tx := range blk.txs {
+				if tx.TxHash().String() == txid {
+					found = tx
+					break
+				}
+			}
+			txHex, _ := found.ToHex()
+			confs := 0
+			if blk.active {
+				confs = int(n.tip-blk.height) + 1
+			}
+			result = map[string]interface{}{
+				"txid":          txid,
+				"hex":           txHex,
+				"blockhash":     blk.hash,
+				"confirmations": confs,
+			}
+		} else {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"result":null,"error":{"code":-5,"message":"No such mempool or blockchain transaction. Use gettransaction for wallet transactions."}}`))
+			return
+		}
+	default:
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"result":null,"error":{"code":-32601,"message":"Method not found"}}`))
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"result": result,
+		"error":  nil,
+		"id":     req.ID,
+	})
+}
+
+// Offline reorg deeper than the 12-block resume margin: save checkpoint at
+// height 50 with H50, reorg while stopped to fork height 20 (30 blocks deep),
+// place a deposit at height 25 on the new branch, and restart. The scanner must
+// walk back to height 20, trigger the reorg callback before delivering new-branch
+// reports, detect the deposit at height 25, and update checkpoints.json to the
+// new branch hash.
+func TestOfflineReorgDeepWalkbackAndDepositDetection(t *testing.T) {
+	script, err := hex.DecodeString("0014" + "22222222222222222222222222222222222222aa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := newReorgNodeRPC(50, nil)
+	srv := httptest.NewServer(http.HandlerFunc(node.handler))
+	defer srv.Close()
+
+	ckptFile := filepath.Join(t.TempDir(), "checkpoints.json")
+	acct := "maker0"
+
+	// Run 1: scan up to tip 50 and save hash-anchored checkpoint.
+	raw1, err := NewElementsScanner(ServiceArgs{
+		RpcAddr:        srv.URL,
+		Network:        "regtest",
+		CheckpointFile: ckptFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc1 := raw1.(*service)
+	svc1.Start()
+	svc1.WatchForAccount(acct, 0, []domain.AddressInfo{{Account: acct, Script: hex.EncodeToString(script)}})
+	waitAccountScanned(t, svc1, acct, 51, 10*time.Second)
+	svc1.Stop()
+
+	saved1 := loadCheckpoints(ckptFile)
+	if saved1[acct].Height != 51 || saved1[acct].Hash != node.activeHash(50) {
+		t.Fatalf("run 1 checkpoint = %+v, want height 51 hash %s", saved1[acct], node.activeHash(50))
+	}
+
+	// Simulate offline reorg 30 blocks deep (fork at height 20) with a deposit at height 25.
+	deposit25 := explicitCoinTx(t, script, 7, 123456)
+	node.reorgTo(20, 55, "reorg-branch", map[uint32][]*transaction.Transaction{
+		25: {deposit25},
+	})
+
+	// Run 2: restart scanner with the saved checkpoint.
+	raw2, err := NewElementsScanner(ServiceArgs{
+		RpcAddr:        srv.URL,
+		Network:        "regtest",
+		CheckpointFile: ckptFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc2 := raw2.(*service)
+
+	var orderMu sync.Mutex
+	var events []string
+	var gotForkHeight uint64
+	svc2.SetReorgHandler(func(_ context.Context, accountName string, forkHeight uint64) error {
+		orderMu.Lock()
+		defer orderMu.Unlock()
+		if accountName == acct {
+			gotForkHeight = forkHeight
+			events = append(events, fmt.Sprintf("reorg:%d", forkHeight))
+		}
+		return nil
+	})
+	svc2.Start()
+	defer svc2.Stop()
+
+	svc2.WatchForAccount(acct, 0, []domain.AddressInfo{{Account: acct, Script: hex.EncodeToString(script)}})
+	chTxs := svc2.GetTxChannel(acct)
+	chUtxos := svc2.GetUtxoChannel(acct)
+
+	var foundTxID string
+	var foundHeight uint64
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for tx := range chTxs {
+			orderMu.Lock()
+			events = append(events, fmt.Sprintf("tx:%d", tx.BlockHeight))
+			if tx.TxID == deposit25.TxHash().String() {
+				foundTxID = tx.TxID
+				foundHeight = tx.BlockHeight
+			}
+			orderMu.Unlock()
+			svc2.AcknowledgeTransactionForChannel(acct, chTxs, nil)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for batch := range chUtxos {
+			if len(batch) == 0 {
+				svc2.AcknowledgeRecoveryForChannel(acct, chUtxos, true)
+				continue
+			}
+			svc2.AcknowledgeUtxos(acct, chUtxos, nil)
+		}
+	}()
+
+	waitAccountScanned(t, svc2, acct, 56, 10*time.Second)
+	svc2.Stop()
+	wg.Wait()
+	svc2.SaveCheckpoints()
+
+	orderMu.Lock()
+	defer orderMu.Unlock()
+	if gotForkHeight != 20 {
+		t.Fatalf("reorg fork height = %d, want 20", gotForkHeight)
+	}
+	if foundTxID != deposit25.TxHash().String() || foundHeight != 25 {
+		t.Fatalf("deposit at height 25 not detected: txid=%q height=%d", foundTxID, foundHeight)
+	}
+	if len(events) < 2 || events[0] != "reorg:20" || events[1] != "tx:25" {
+		t.Fatalf("expected reorg rollback before new-branch tx report, got events=%v", events)
+	}
+
+	saved2 := loadCheckpoints(ckptFile)
+	if saved2[acct].Height != 56 || saved2[acct].Hash != node.activeHash(55) {
+		t.Fatalf("run 2 checkpoint = %+v, want height 56 hash %s", saved2[acct], node.activeHash(55))
+	}
+}
+
+func TestLegacyHeightOnlyCheckpointsBackwardCompatibility(t *testing.T) {
+	dir := t.TempDir()
+	legacyFile := filepath.Join(dir, "legacy.json")
+	if err := os.WriteFile(legacyFile, []byte(`{"acctA": 190500, "acctB": 42}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := loadCheckpoints(legacyFile)
+	if got["acctA"] != (checkpoint{Height: 190500, Hash: ""}) || got["acctB"] != (checkpoint{Height: 42, Hash: ""}) {
+		t.Fatalf("legacy load mismatch: %+v", got)
+	}
+	if h := resumeHeight(got, "acctA", 1000); h != 190500-checkpointMargin {
+		t.Fatalf("legacy resumeHeight = %d, want %d", h, 190500-checkpointMargin)
+	}
+
+	mixedFile := filepath.Join(dir, "mixed.json")
+	if err := os.WriteFile(mixedFile, []byte(`{"legacy": 500, "v2": {"height": 600, "hash": "abcd"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mixed := loadCheckpoints(mixedFile)
+	if mixed["legacy"] != (checkpoint{Height: 500}) || mixed["v2"] != (checkpoint{Height: 600, Hash: "abcd"}) {
+		t.Fatalf("mixed load mismatch: %+v", mixed)
+	}
+}
+
+func TestOnChainCheckpointPreserves12BlockMargin(t *testing.T) {
+	node := newReorgNodeRPC(50, nil)
+	srv := httptest.NewServer(http.HandlerFunc(node.handler))
+	defer srv.Close()
+
+	ckptFile := filepath.Join(t.TempDir(), "checkpoints.json")
+	raw, _ := json.Marshal(map[string]checkpoint{
+		"acct": {Height: 51, Hash: node.activeHash(50)},
+	})
+	if err := os.WriteFile(ckptFile, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rawSvc, err := NewElementsScanner(ServiceArgs{
+		RpcAddr:        srv.URL,
+		Network:        "regtest",
+		CheckpointFile: ckptFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := rawSvc.(*service)
+	defer svc.Stop()
+
+	plan := svc.resolveResume(10, svc.checkpoints["acct"], true)
+	if plan.hasStartupReorg {
+		t.Fatalf("unexpected startup reorg for on-chain checkpoint: %+v", plan)
+	}
+	if plan.resumeHeight != 51-checkpointMargin {
+		t.Fatalf("resumeHeight = %d, want %d", plan.resumeHeight, 51-checkpointMargin)
+	}
+}
+
+func TestOfflineReorgTransientRPCErrorDefersWithoutFalseRollback(t *testing.T) {
+	node := newReorgNodeRPC(50, nil)
+	srv := httptest.NewServer(http.HandlerFunc(node.handler))
+	defer srv.Close()
+
+	rawSvc, err := NewElementsScanner(ServiceArgs{
+		RpcAddr: srv.URL,
+		Network: "regtest",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := rawSvc.(*service)
+	defer svc.Stop()
+
+	// Make the first getblockheader fail transiently.
+	node.failHeaderOnce.Store(1)
+	saved := checkpoint{Height: 51, Hash: node.activeHash(50)}
+	plan := svc.resolveResume(0, saved, true)
+	if plan.hasStartupReorg {
+		t.Fatalf("transient RPC error must not trigger immediate startup reorg rollback: %+v", plan)
+	}
+	if plan.resumeHeight != 51 || plan.lastBlockHash == nil || plan.lastBlockHash.String() != saved.Hash {
+		t.Fatalf("expected deferred check at height 51 with saved hash, got %+v", plan)
+	}
+}
+
+func TestCheckTxReorgStatusClassifications(t *testing.T) {
+	var mode atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+			ID     any    `json:"id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Method == "getblockchaininfo" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"blocks": 10}, "id": req.ID})
+			return
+		}
+		if req.Method == "getblockhash" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": chainhash.Hash{1}.String(), "id": req.ID})
+			return
+		}
+		switch mode.Load() {
+		case 0: // mempool (no blockhash)
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"txid": "t", "hex": "00"}, "id": req.ID})
+		case 1: // confirmed on active chain
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"txid": "t", "blockhash": "bb", "confirmations": 3}, "id": req.ID})
+		case 2: // orphaned in txindex (blockhash present, confirmations: 0)
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"txid": "t", "blockhash": "bb", "confirmations": 0}, "id": req.ID})
+		case 3: // RPC -5 missing with numeric id (exact sequentiad wire format)
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"result":null,"error":{"code":-5,"message":"No such mempool or blockchain transaction. Use gettransaction for wallet transactions."},"id":12345}`))
+		case 4: // RPC -5 txindex still indexing (transient!)
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"result":null,"error":{"code":-5,"message":"No such mempool transaction. Blockchain transactions are still in the process of being indexed"},"id":12345}`))
+		case 5: // HTTP 500 work queue depth (transient!)
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("Work queue depth exceeded"))
+		case 6: // RPC -5 txindex disabled (ambiguous, must NOT evict!)
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"result":null,"error":{"code":-5,"message":"No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries."},"id":12345}`))
+		case 7: // Malformed verbose reply: blockhash present but confirmations missing
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"txid": "t", "blockhash": "bb"}, "id": req.ID})
+		}
+	}))
+	defer srv.Close()
+
+	rawSvc, err := NewElementsScanner(ServiceArgs{RpcAddr: srv.URL, Network: "regtest"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := rawSvc.(*service)
+	defer svc.Stop()
+
+	ctx := context.Background()
+
+	mode.Store(0)
+	evicted, err := svc.CheckTxReorgStatus(ctx, "tx0")
+	if err != nil || evicted {
+		t.Fatalf("mempool tx: evicted=%v err=%v", evicted, err)
+	}
+
+	mode.Store(1)
+	evicted, err = svc.CheckTxReorgStatus(ctx, "tx1")
+	if err != nil || evicted {
+		t.Fatalf("active confirmed tx: evicted=%v err=%v", evicted, err)
+	}
+
+	mode.Store(2)
+	evicted, err = svc.CheckTxReorgStatus(ctx, "tx2")
+	if err != nil || !evicted {
+		t.Fatalf("orphaned txindex tx (confirmations=0): evicted=%v err=%v", evicted, err)
+	}
+
+	mode.Store(3)
+	evicted, err = svc.CheckTxReorgStatus(ctx, "tx3")
+	if err != nil || !evicted {
+		t.Fatalf("missing tx (-5): evicted=%v err=%v", evicted, err)
+	}
+
+	mode.Store(4)
+	evicted, err = svc.CheckTxReorgStatus(ctx, "tx4")
+	if err == nil || evicted {
+		t.Fatalf("txindex still indexing must be transient error, not eviction: evicted=%v err=%v", evicted, err)
+	}
+
+	mode.Store(5)
+	evicted, err = svc.CheckTxReorgStatus(ctx, "tx5")
+	if err == nil || evicted {
+		t.Fatalf("work queue error must be transient error, not eviction: evicted=%v err=%v", evicted, err)
+	}
+
+	mode.Store(6)
+	evicted, err = svc.CheckTxReorgStatus(ctx, "tx6")
+	if err == nil || evicted {
+		t.Fatalf("disabled txindex must not trigger eviction: evicted=%v err=%v", evicted, err)
+	}
+
+	mode.Store(7)
+	evicted, err = svc.CheckTxReorgStatus(ctx, "tx7")
+	if err == nil || evicted {
+		t.Fatalf("missing confirmations field with blockhash must be error, not eviction: evicted=%v err=%v", evicted, err)
+	}
+}

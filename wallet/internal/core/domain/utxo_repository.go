@@ -83,6 +83,19 @@ type UtxoRepository interface {
 	// DeleteUtxosForAccount deletes every utxo associated to the given account
 	// from the repository.
 	DeleteUtxosForAccount(ctx context.Context, accountName string) error
+	// RollbackUtxosForAccount retracts orphaned confirmations and spends strictly
+	// above forkHeight for accountName. When orphanedBlockHashes is non-nil, only
+	// confirmations/spends whose BlockHash is empty or present in orphanedBlockHashes
+	// are rolled back, preventing cross-account rollback from erasing a valid
+	// replacement confirmation. Any affected UTXO whose ConfirmedStatus is rolled
+	// back is deleted if its creation txid is in evictedTxIDs, or marked unconfirmed
+	// otherwise. Any remaining UTXO whose SpentStatus is rolled back has its spend
+	// cleared if its spending txid is empty or in evictedTxIDs, or downgraded to an
+	// unconfirmed spend otherwise.
+	RollbackUtxosForAccount(
+		ctx context.Context, accountName string, forkHeight uint64,
+		evictedTxIDs map[string]bool, orphanedBlockHashes map[string]bool,
+	) error
 	// GetEventChannel returns the channel of UtxoEvents.
 	GetEventChannel() chan UtxoEvent
 }

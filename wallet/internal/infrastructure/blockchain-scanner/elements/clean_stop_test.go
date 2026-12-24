@@ -239,8 +239,8 @@ func TestElementsStopHaltsScannersAndClampsCheckpointToUnackedReports(t *testing
 	// Periodic checkpoint save while block 20 and 30 UTXOs are still buffered
 	// and unacknowledged must clamp to <= 20 (well below 81-12 = 69).
 	svc.SaveCheckpoints()
-	if got := loadCheckpoints(ckptFile); got[acct] != 20 {
-		t.Fatalf("pre-stop checkpoint advanced past unacked block 20: got %d", got[acct])
+	if got := loadCheckpoints(ckptFile); got[acct].Height != 20 {
+		t.Fatalf("pre-stop checkpoint advanced past unacked block 20: got %+v", got[acct])
 	}
 
 	// Stop halts scanners and closes channels even while chUtxos has unread
@@ -261,8 +261,8 @@ func TestElementsStopHaltsScannersAndClampsCheckpointToUnackedReports(t *testing
 		t.Fatal("chTxs was not closed by Stop()")
 	}
 
-	if got := loadCheckpoints(ckptFile); got[acct] != 20 {
-		t.Fatalf("checkpoint right after Stop() advanced past unacked block 20: got %d", got[acct])
+	if got := loadCheckpoints(ckptFile); got[acct].Height != 20 {
+		t.Fatalf("checkpoint right after Stop() advanced past unacked block 20: got %+v", got[acct])
 	}
 
 	// Drain every buffered batch from the now-closed chUtxos and acknowledge it.
@@ -279,10 +279,10 @@ func TestElementsStopHaltsScannersAndClampsCheckpointToUnackedReports(t *testing
 	}
 
 	// Now that all reports are durably stored and acknowledged, SaveCheckpoints
-	// can advance to the full stopped scan height (81).
+	// can advance to the full stopped scan height (81) anchored to block 80's hash.
 	svc.SaveCheckpoints()
-	if got := loadCheckpoints(ckptFile); got[acct] != 81 {
-		t.Fatalf("post-drain checkpoint: got %d, want 81", got[acct])
+	if got := loadCheckpoints(ckptFile); got[acct].Height != 81 || got[acct].Hash != node.hashes[80] {
+		t.Fatalf("post-drain checkpoint: got %+v, want height 81 hash %s", got[acct], node.hashes[80])
 	}
 }
 
@@ -322,8 +322,8 @@ func TestElementsCheckpointNeverAdvancesPastFailedUtxoWrite(t *testing.T) {
 
 	s.SaveCheckpoints()
 	got := loadCheckpoints(ckptFile)
-	if got["acct"] != 120 {
-		t.Fatalf("checkpoint advanced past failed block 120: got %d", got["acct"])
+	if got["acct"].Height != 120 {
+		t.Fatalf("checkpoint advanced past failed block 120: got %+v", got["acct"])
 	}
 	if resume := resumeHeight(got, "acct", 0); resume > 120 {
 		t.Fatalf("resume height %d skips failed block 120", resume)
@@ -361,15 +361,15 @@ func TestElementsLateAckDoesNotReleaseReplacementScannerPendingReport(t *testing
 	// Stale ack from oldCh must be ignored; checkpoint must stay pinned at 250.
 	s.AcknowledgeUtxos("watch-x", oldCh, nil)
 	s.SaveCheckpoints()
-	if got := loadCheckpoints(ckptFile); got["watch-x"] != 250 {
-		t.Fatalf("stale ack from old channel released replacement pending height: got %d, want 250", got["watch-x"])
+	if got := loadCheckpoints(ckptFile); got["watch-x"].Height != 250 {
+		t.Fatalf("stale ack from old channel released replacement pending height: got %+v, want 250", got["watch-x"])
 	}
 
 	// Ack from the replacement's own channel releases 250.
 	s.AcknowledgeUtxos("watch-x", newCh, nil)
 	s.SaveCheckpoints()
-	if got := loadCheckpoints(ckptFile); got["watch-x"] != 400 {
-		t.Fatalf("replacement ack did not advance checkpoint: got %d, want 400", got["watch-x"])
+	if got := loadCheckpoints(ckptFile); got["watch-x"].Height != 400 {
+		t.Fatalf("replacement ack did not advance checkpoint: got %+v, want 400", got["watch-x"])
 	}
 }
 
@@ -444,8 +444,8 @@ func TestElementsStopIsIdempotentAndHandlesFullChannels(t *testing.T) {
 		t.Fatal("concurrent Stop() hung on full chUtxos")
 	}
 
-	if got := loadCheckpoints(ckptFile); got["full"] != 100 {
-		t.Fatalf("saved checkpoint %d, want 100 (lowest unacked height)", got["full"])
+	if got := loadCheckpoints(ckptFile); got["full"].Height != 100 {
+		t.Fatalf("saved checkpoint %+v, want 100 (lowest unacked height)", got["full"])
 	}
 
 	// Calls after Stop() must be safe no-ops returning already-closed channels.

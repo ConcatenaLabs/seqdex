@@ -7,10 +7,11 @@ import (
 )
 
 type scanRequestQueue struct {
-	requests []*ScanRequest
-	inFlight uint32
-	mu       sync.Mutex
-	cond     *sync.Cond
+	requests     []*ScanRequest
+	inFlight     uint32
+	inFlightHash *chainhash.Hash
+	mu           sync.Mutex
+	cond         *sync.Cond
 }
 
 func newScanRequestQueue() *scanRequestQueue {
@@ -104,27 +105,45 @@ func (queue *scanRequestQueue) isEmpty() bool {
 // lowestHeight returns the minimum unscanned block height across all queued
 // requests and any active in-flight pass under a single queue mutex acquisition.
 func (queue *scanRequestQueue) lowestHeight() (uint32, bool) {
+	h, _, ok := queue.lowestCheckpoint()
+	return h, ok
+}
+
+// lowestCheckpoint returns the minimum unscanned block height across all queued
+// requests and any active in-flight pass, along with the hash of block height-1
+// when known from a request or the active pass at that height.
+func (queue *scanRequestQueue) lowestCheckpoint() (uint32, *chainhash.Hash, bool) {
 	queue.mu.Lock()
 	defer queue.mu.Unlock()
 	var lowest uint32
+	var hash *chainhash.Hash
 	ok := false
 	for _, r := range queue.requests {
 		if !ok || r.StartHeight < lowest {
-			lowest, ok = r.StartHeight, true
+			lowest, hash, ok = r.StartHeight, r.LastBlockHash, true
+		} else if r.StartHeight == lowest && hash == nil && r.LastBlockHash != nil {
+			hash = r.LastBlockHash
 		}
 	}
 	if queue.inFlight > 0 {
 		h := queue.inFlight - 1
 		if !ok || h < lowest {
-			lowest, ok = h, true
+			lowest, hash, ok = h, queue.inFlightHash, true
+		} else if h == lowest && hash == nil && queue.inFlightHash != nil {
+			hash = queue.inFlightHash
 		}
 	}
-	return lowest, ok
+	return lowest, hash, ok
 }
 
 func (queue *scanRequestQueue) setInFlight(heightPlusOne uint32) {
+	queue.setInFlightWithHash(heightPlusOne, nil)
+}
+
+func (queue *scanRequestQueue) setInFlightWithHash(heightPlusOne uint32, lastHash *chainhash.Hash) {
 	queue.mu.Lock()
 	queue.inFlight = heightPlusOne
+	queue.inFlightHash = lastHash
 	queue.mu.Unlock()
 }
 
@@ -143,6 +162,7 @@ func (queue *scanRequestQueue) finishPass(batch []*ScanRequest, nextHeight uint3
 		queue.requests = append(queue.requests, r)
 	}
 	queue.inFlight = 0
+	queue.inFlightHash = nil
 	if len(batch) > 0 {
 		queue.cond.Signal()
 	}
@@ -156,5 +176,24 @@ func (queue *scanRequestQueue) updateStart(req *ScanRequest, startHeight uint32,
 	req.StartHeight = startHeight
 	req.LastBlockHash = lastHash
 	queue.inFlight = startHeight + 1
+	queue.inFlightHash = lastHash
+	queue.mu.Unlock()
+}
+
+// rollbackTo resets every queued request at or above startHeight (when past
+// startHeight or anchored to a different block hash) back to startHeight so all
+// watches rescan the new branch together after a reorg.
+func (queue *scanRequestQueue) rollbackTo(startHeight uint32, forkHash *chainhash.Hash) {
+	queue.mu.Lock()
+	for _, r := range queue.requests {
+		if r.StartHeight > startHeight {
+			r.StartHeight = startHeight
+			r.LastBlockHash = forkHash
+		} else if r.StartHeight == startHeight && r.LastBlockHash != nil && (forkHash == nil || !r.LastBlockHash.IsEqual(forkHash)) {
+			r.LastBlockHash = forkHash
+		}
+	}
+	queue.inFlight = startHeight + 1
+	queue.inFlightHash = forkHash
 	queue.mu.Unlock()
 }

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
 	"github.com/aejkcs50/seqdex/wallet/internal/infrastructure/storage/db/postgres/sqlc/queries"
@@ -150,6 +151,115 @@ func (t *txRepositoryPg) UpdateTransaction(
 	}
 
 	return t.updateTx(ctx, t.querier, *updatedTx)
+}
+
+func (t *txRepositoryPg) RollbackTransactionsForAccount(
+	ctx context.Context,
+	accountName string,
+	forkHeight uint64,
+	evictedTxIDs map[string]bool,
+	orphanedBlockHashes map[string]bool,
+) error {
+	conn, err := t.pgxPool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Release()
+
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = tx.Rollback(cleanupCtx)
+	}()
+
+	rows, err := tx.Query(
+		ctx,
+		"SELECT t.tx_id, t.block_hash FROM transaction t WHERE t.block_height > $2 AND EXISTS (SELECT 1 FROM tx_input_account tia WHERE tia.fk_tx_id = t.tx_id AND tia.account_name = $1) FOR UPDATE OF t",
+		accountName, forkHeight,
+	)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id, blockHash string
+		if err := rows.Scan(&id, &blockHash); err != nil {
+			rows.Close()
+			return err
+		}
+		if orphanedBlockHashes != nil && blockHash != "" && !orphanedBlockHashes[blockHash] {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+
+	q := t.querier.WithTx(tx)
+	var unconfirmed []*domain.Transaction
+	for _, txid := range ids {
+		if evictedTxIDs[txid] {
+			if err := q.DeleteTransactionInputAccounts(ctx, txid); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, "DELETE FROM transaction WHERE tx_id = $1", txid); err != nil {
+				return err
+			}
+			continue
+		}
+		txRows, err := q.GetTransaction(ctx, txid)
+		if err != nil {
+			return err
+		}
+		if len(txRows) == 0 {
+			continue
+		}
+		accounts := make(map[string]struct{}, len(txRows))
+		for _, v := range txRows {
+			if v.AccountName.Valid {
+				accounts[v.AccountName.String] = struct{}{}
+			}
+		}
+		updated := &domain.Transaction{
+			TxID:        txRows[0].TxID,
+			TxHex:       txRows[0].TxHex,
+			BlockHash:   "",
+			BlockHeight: 0,
+			BlockTime:   0,
+			Accounts:    accounts,
+		}
+		if _, err := q.UpdateTransaction(ctx, queries.UpdateTransactionParams{
+			TxHex:       updated.TxHex,
+			BlockHash:   "",
+			BlockHeight: 0,
+			BlockTime:   sql.NullInt64{Int64: 0, Valid: true},
+			TxID:        updated.TxID,
+		}); err != nil {
+			return err
+		}
+		unconfirmed = append(unconfirmed, updated)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+
+	for _, trx := range unconfirmed {
+		go t.publishEvent(domain.TransactionEvent{
+			EventType:   domain.TransactionUnconfirmed,
+			Transaction: trx,
+		})
+	}
+	return nil
 }
 
 func (t *txRepositoryPg) GetEventChannel() chan domain.TransactionEvent {

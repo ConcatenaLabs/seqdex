@@ -37,7 +37,7 @@ func (f *fakeSvc) WatchDescriptorWallet(uuid.UUID, string, []scanner.EventType, 
 func (f *fakeSvc) LowestUnscanned() (uint32, bool) { return f.low, true }
 
 func TestResumeHeight(t *testing.T) {
-	saved := map[string]uint32{"a": 190000, "low": 5}
+	saved := map[string]checkpoint{"a": {Height: 190000}, "low": {Height: 5}}
 	if h := resumeHeight(saved, "a", 1000); h != 190000-checkpointMargin {
 		t.Fatalf("resumes below its saved height by the margin: %d", h)
 	}
@@ -61,7 +61,7 @@ func TestCheckpointsRoundTripAndResume(t *testing.T) {
 		scanners: map[string]*scannerService{"a": {svc: fa}, "b": {svc: fb}}}
 	s.saveCheckpoints()
 	got := loadCheckpoints(file)
-	if got["a"] != 190500 || got["b"] != 42 {
+	if got["a"].Height != 190500 || got["b"].Height != 42 {
 		t.Fatalf("read back: %v", got)
 	}
 	f := &fakeSvc{}
@@ -80,7 +80,7 @@ func TestCheckpointsRoundTripAndResume(t *testing.T) {
 // keeps it. A checkpoint saved at 0 by such a scan does not pull it back to genesis either.
 func TestAScannerTakesItsAccountsBirthday(t *testing.T) {
 	f := &fakeSvc{}
-	s := &service{lock: &sync.RWMutex{}, checkpoints: map[string]uint32{"late": 0},
+	s := &service{lock: &sync.RWMutex{}, checkpoints: map[string]checkpoint{"late": {Height: 0}},
 		scanners: map[string]*scannerService{"late": {svc: f, blindingKeys: map[string][]byte{}, lock: &sync.RWMutex{},
 			log: func(string, ...interface{}) {}, warn: func(error, string, ...interface{}) {}}}}
 	sc := s.getOrCreateScanner("late", 191900)
@@ -104,7 +104,7 @@ func quietScanner(f *fakeSvc, birth, resume uint32) *scannerService {
 // start again, and held its saved height back there, so a wallet up for days resumed days back.
 func TestAnAddressDerivedLaterIsWatchedFromTheTip(t *testing.T) {
 	f := &fakeSvc{low: 209401} // caught up
-	s := &service{lock: &sync.RWMutex{}, checkpoints: map[string]uint32{"a": 199023},
+	s := &service{lock: &sync.RWMutex{}, checkpoints: map[string]checkpoint{"a": {Height: 199023}},
 		scanners: map[string]*scannerService{"a": quietScanner(f, 93800, 199011)},
 		tip:      func() (uint32, error) { return 209400, nil }}
 	s.WatchForAccount("a", 93800, []domain.AddressInfo{{Script: "0014" + "44444444444444444444444444444444444444dd"}})
@@ -135,14 +135,14 @@ func TestAnAddressDerivedLaterIsWatchedFromTheTip(t *testing.T) {
 func TestASaveKeepsTheAccountsNotOpenYet(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "checkpoints.json")
 	s := &service{args: ServiceArgs{CheckpointFile: file}, lock: &sync.RWMutex{},
-		checkpoints: map[string]uint32{"a": 209000, "b": 208500}, scanners: map[string]*scannerService{}}
+		checkpoints: map[string]checkpoint{"a": {Height: 209000}, "b": {Height: 208500}}, scanners: map[string]*scannerService{}}
 	s.saveCheckpoints() // locked: no scanner yet
-	if got := loadCheckpoints(file); got["a"] != 209000 || got["b"] != 208500 || len(got) != 2 {
+	if got := loadCheckpoints(file); got["a"].Height != 209000 || got["b"].Height != 208500 || len(got) != 2 {
 		t.Fatalf("a save while locked keeps every saved height: %v", got)
 	}
 	s.scanners["a"] = quietScanner(&fakeSvc{low: 209100}, 93800, 0) // "a" opened, "b" not yet
 	s.saveCheckpoints()
-	if got := loadCheckpoints(file); got["a"] != 209100 || got["b"] != 208500 || len(got) != 2 {
+	if got := loadCheckpoints(file); got["a"].Height != 209100 || got["b"].Height != 208500 || len(got) != 2 {
 		t.Fatalf("an opened account's height is its scanner's, the other's is kept: %v", got)
 	}
 }

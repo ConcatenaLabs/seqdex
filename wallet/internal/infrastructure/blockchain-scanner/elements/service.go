@@ -3,6 +3,7 @@ package elements_scanner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -39,8 +40,11 @@ type service struct {
 	saveMu   sync.Mutex
 	// tip, when set, gives the node's tip height in place of the headers repository (tests)
 	tip func() (uint32, error)
-	// checkpoints: each account's scanned height as the last run saved it (CheckpointFile)
-	checkpoints         map[string]uint32
+	// checkpoints: each account's scanned height and block hash as the last run saved it (CheckpointFile)
+	checkpoints         map[string]checkpoint
+	accountGen          map[string]uint64
+	onReorg             func(ctx context.Context, accountName string, forkHeight uint64) error
+	onStartupReconcile  func(ctx context.Context, accountName string, fromHeight uint64) error
 	rebroadcast         *rebroadcaster
 	rebroadcastInterval time.Duration
 	startedAt           time.Time
@@ -232,12 +236,61 @@ func (s *service) SaveCheckpoints() {
 	s.saveCheckpoints()
 }
 
-// checkpointMargin is how far below its saved height an account resumes: a reorg of the
-// last blocks before a stop is scanned again.
+// checkpointMargin is how far below its saved height an account resumes when its
+// saved block hash is still on the active chain (or for legacy height-only checkpoints).
 const checkpointMargin = 12
 
-func loadCheckpoints(path string) map[string]uint32 {
-	out := map[string]uint32{}
+// startupFallbackHorizon is how far back startup falls back when an orphaned
+// checkpoint block is no longer known to the node.
+const startupFallbackHorizon = 1000
+
+// maxStartupReorgWalkback bounds parent-header walkback on startup.
+const maxStartupReorgWalkback = 100000
+
+// checkpoint records an account's lowest unscanned height along with the block
+// hash of height-1 observed by the scanner. Legacy checkpoints.json files that
+// store plain uint32 heights unmarshal with an empty Hash.
+type checkpoint struct {
+	Height uint32 `json:"height"`
+	Hash   string `json:"hash,omitempty"`
+}
+
+func (c *checkpoint) UnmarshalJSON(data []byte) error {
+	var h uint32
+	if err := json.Unmarshal(data, &h); err == nil {
+		c.Height = h
+		c.Hash = ""
+		return nil
+	}
+	type alias checkpoint
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	*c = checkpoint(a)
+	return nil
+}
+
+type activeChainReader interface {
+	BlockOnActiveChain(ctx context.Context, hash chainhash.Hash) (height uint32, prev *chainhash.Hash, onChain bool, err error)
+}
+
+type heightForgetter interface {
+	ForgetHeights()
+}
+
+type resumePlan struct {
+	resumeHeight    uint32
+	lastBlockHash   *chainhash.Hash
+	hasStartupReorg bool
+	forkHeight      uint32
+	orphanedHeight  uint32
+	orphanedHash    string
+	reorgChecked    bool
+}
+
+func loadCheckpoints(path string) map[string]checkpoint {
+	out := map[string]checkpoint{}
 	if path == "" {
 		return out
 	}
@@ -249,10 +302,10 @@ func loadCheckpoints(path string) map[string]uint32 {
 	return out
 }
 
-// saveCheckpoints writes every account's lowest unscanned height (written whole, then renamed).
-// An account the wallet holds no scanner for at the moment keeps the height saved for it: the
+// saveCheckpoints writes every account's lowest unscanned height and block hash (written whole, then renamed).
+// An account the wallet holds no scanner for at the moment keeps the checkpoint saved for it: the
 // wallet holds none while it is locked, and before it holds them all as it unlocks, so a save
-// then would otherwise erase the heights of every account it has not opened yet, and each of
+// then would otherwise erase the checkpoints of every account it has not opened yet, and each of
 // them would scan again from its birth at the next start.
 func (s *service) saveCheckpoints() {
 	if s.args.CheckpointFile == "" {
@@ -263,19 +316,19 @@ func (s *service) saveCheckpoints() {
 
 	s.lock.Lock()
 	if s.checkpoints == nil {
-		s.checkpoints = map[string]uint32{}
+		s.checkpoints = map[string]checkpoint{}
 	}
 	for name, sc := range s.scanners {
 		if sc == nil {
 			continue
 		}
-		if h, ok := sc.checkpointHeight(); ok {
-			s.checkpoints[name] = h
+		if cp, ok := sc.checkpoint(); ok {
+			s.checkpoints[name] = cp
 		}
 	}
-	out := make(map[string]uint32, len(s.checkpoints))
-	for name, h := range s.checkpoints {
-		out[name] = h
+	out := make(map[string]checkpoint, len(s.checkpoints))
+	for name, cp := range s.checkpoints {
+		out[name] = cp
 	}
 	s.lock.Unlock()
 	b, _ := json.Marshal(out)
@@ -285,17 +338,342 @@ func (s *service) saveCheckpoints() {
 	}
 }
 
-// resumeHeight is where an account's watches start after a restart: its saved height less the
-// margin, never below its birth.
-func resumeHeight(saved map[string]uint32, account string, birth uint32) uint32 {
-	h, ok := saved[account]
-	if !ok || h <= checkpointMargin {
+// resumeHeight is where an account's watches start after a restart when its
+// saved checkpoint is still on the active chain (or has no block hash): its
+// saved height less the margin, never below its birth.
+func resumeHeight(saved map[string]checkpoint, account string, birth uint32) uint32 {
+	cp, ok := saved[account]
+	if !ok {
 		return birth
 	}
-	if h-checkpointMargin > birth {
-		return h - checkpointMargin
+	return resumeHeightFor(cp.Height, birth)
+}
+
+func resumeHeightFor(savedHeight, birth uint32) uint32 {
+	if savedHeight <= checkpointMargin {
+		return birth
+	}
+	if savedHeight-checkpointMargin > birth {
+		return savedHeight - checkpointMargin
 	}
 	return birth
+}
+
+// SetReorgHandler registers a callback invoked before rescanning the new branch
+// whenever a live or offline reorg is detected for an account.
+func (s *service) SetReorgHandler(fn func(ctx context.Context, accountName string, forkHeight uint64) error) {
+	s.lock.Lock()
+	s.onReorg = fn
+	s.lock.Unlock()
+}
+
+func (s *service) reorgHandler() func(ctx context.Context, accountName string, forkHeight uint64) error {
+	s.lock.RLock()
+	fn := s.onReorg
+	s.lock.RUnlock()
+	return fn
+}
+
+// SetStartupReconcileHandler registers a callback invoked once on scanner startup
+// (when no offline checkpoint fork was already triggered) to check persisted
+// records above the resume height against the node's active chain.
+func (s *service) SetStartupReconcileHandler(fn func(ctx context.Context, accountName string, fromHeight uint64) error) {
+	s.lock.Lock()
+	s.onStartupReconcile = fn
+	s.lock.Unlock()
+}
+
+func (s *service) reconcileHandler() func(ctx context.Context, accountName string, fromHeight uint64) error {
+	s.lock.RLock()
+	fn := s.onStartupReconcile
+	s.lock.RUnlock()
+	return fn
+}
+
+// IsBlockOnActiveChain asks the node directly (uncached when supported) whether
+// blockHash is currently on the active chain. Returns (false, nil) for orphaned
+// or unknown blocks, and (false, err) on transient RPC failures.
+func (s *service) IsBlockOnActiveChain(ctx context.Context, blockHash string) (bool, error) {
+	if s.headersRepo == nil || blockHash == "" {
+		return false, fmt.Errorf("missing headers repo or block hash")
+	}
+	h, err := chainhash.NewHashFromStr(blockHash)
+	if err != nil {
+		return false, err
+	}
+	if ac, ok := s.headersRepo.(activeChainReader); ok {
+		_, _, onChain, aerr := ac.BlockOnActiveChain(ctx, *h)
+		if aerr != nil {
+			if errors.Is(aerr, repository.ErrBlockNotFound) {
+				return false, nil
+			}
+			return false, aerr
+		}
+		return onChain, nil
+	}
+	hdr, herr := s.headersRepo.GetBlockHeader(ctx, *h)
+	if herr != nil {
+		if errors.Is(herr, repository.ErrBlockNotFound) {
+			return false, nil
+		}
+		return false, herr
+	}
+	if hdr == nil {
+		return false, nil
+	}
+	active, cerr := s.headersRepo.GetBlockHashByHeight(ctx, hdr.Height)
+	if cerr != nil {
+		if errors.Is(cerr, repository.ErrBlockNotFound) {
+			return false, nil
+		}
+		return false, cerr
+	}
+	return active.IsEqual(h), nil
+}
+
+// CheckTxReorgStatus queries the node to determine whether txid has been evicted
+// (not in the mempool and not on the active chain). Returns (true, nil) only on
+// definitive eviction evidence; transient, disabled-txindex, indexing, or
+// malformed responses return (false, err) so callers never falsely drop coins.
+func (s *service) CheckTxReorgStatus(ctx context.Context, txid string) (bool, error) {
+	if s.rpcClient == nil {
+		return false, fmt.Errorf("no rpc client")
+	}
+	resp, err := s.rpcClient.callContext(ctx, "getrawtransaction", []interface{}{txid, true})
+	if err != nil {
+		lower := strings.ToLower(err.Error())
+		var rerr *rpcError
+		if errors.As(err, &rerr) && rerr.HasCode && rerr.Code == -5 &&
+			strings.Contains(lower, "no such mempool or blockchain transaction") {
+			return true, nil
+		}
+		return false, err
+	}
+	m, ok := resp.(map[string]interface{})
+	if !ok {
+		return false, fmt.Errorf("getrawtransaction %s: unexpected response %T", txid, resp)
+	}
+	blockHash, _ := m["blockhash"].(string)
+	if blockHash == "" {
+		// Present in mempool (GetTransaction checks mempool before txindex).
+		return false, nil
+	}
+	conf, ok := m["confirmations"].(float64)
+	if !ok {
+		return false, fmt.Errorf("getrawtransaction %s: blockhash %s present without numeric confirmations", txid, blockHash)
+	}
+	if conf > 0 {
+		// Confirmed on the active chain.
+		return false, nil
+	}
+	// Found only in an orphaned block via txindex, absent from mempool and active chain.
+	return true, nil
+}
+
+func (s *service) startupContext() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s.lock.RLock()
+	quit := s.quit
+	stopped := s.stopped
+	s.lock.RUnlock()
+	if stopped {
+		cancel()
+		return ctx, cancel
+	}
+	if quit != nil {
+		go func() {
+			select {
+			case <-quit:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
+	return ctx, cancel
+}
+
+func (s *service) resolveResume(birth uint32, saved checkpoint, hasSaved bool) resumePlan {
+	if !hasSaved || saved.Height == 0 {
+		return resumePlan{resumeHeight: birth}
+	}
+	if saved.Hash == "" || s.headersRepo == nil {
+		return resumePlan{resumeHeight: resumeHeightFor(saved.Height, birth)}
+	}
+	savedHash, err := chainhash.NewHashFromStr(saved.Hash)
+	if err != nil {
+		return resumePlan{resumeHeight: resumeHeightFor(saved.Height, birth)}
+	}
+
+	ctx, cancel := s.startupContext()
+	defer cancel()
+
+	onChainPlan := func() resumePlan {
+		resume := resumeHeightFor(saved.Height, birth)
+		var parentHash *chainhash.Hash
+		if resume > 0 {
+			if h, herr := s.headersRepo.GetBlockHashByHeight(ctx, resume-1); herr == nil {
+				parentHash = h
+			}
+		}
+		return resumePlan{
+			resumeHeight:  resume,
+			lastBlockHash: parentHash,
+			reorgChecked:  true,
+		}
+	}
+	fallbackPlan := func(lowestProvenOrphan uint32) resumePlan {
+		fb := uint32(0)
+		base := saved.Height
+		if lowestProvenOrphan < base {
+			base = lowestProvenOrphan
+		}
+		if base > startupFallbackHorizon {
+			fb = base - startupFallbackHorizon
+		}
+		fbFork := uint32(0)
+		if fb > 0 {
+			fbFork = fb - 1
+		}
+		return resumePlan{
+			resumeHeight:    fb,
+			hasStartupReorg: true,
+			forkHeight:      fbFork,
+			orphanedHeight:  saved.Height,
+			orphanedHash:    saved.Hash,
+			reorgChecked:    true,
+		}
+	}
+	deferredPlan := func() resumePlan {
+		return resumePlan{
+			resumeHeight:  saved.Height,
+			lastBlockHash: savedHash,
+			reorgChecked:  true,
+		}
+	}
+
+	if ac, ok := s.headersRepo.(activeChainReader); ok {
+		h, prev, onChain, aerr := ac.BlockOnActiveChain(ctx, *savedHash)
+		if aerr != nil {
+			if errors.Is(aerr, repository.ErrBlockNotFound) {
+				return fallbackPlan(saved.Height)
+			}
+			return deferredPlan()
+		}
+		if onChain {
+			return onChainPlan()
+		}
+		if f, ok := s.headersRepo.(heightForgetter); ok {
+			f.ForgetHeights()
+		}
+		cur := prev
+		prevHeight := h
+		lowestOrphan := h
+		for steps := 0; steps < maxStartupReorgWalkback; steps++ {
+			if cur == nil || prevHeight == 0 {
+				return resumePlan{
+					resumeHeight:    0,
+					hasStartupReorg: true,
+					forkHeight:      0,
+					orphanedHeight:  saved.Height,
+					orphanedHash:    saved.Hash,
+					reorgChecked:    true,
+				}
+			}
+			ch, nextPrev, chOnChain, cerr := ac.BlockOnActiveChain(ctx, *cur)
+			if cerr != nil {
+				if errors.Is(cerr, repository.ErrBlockNotFound) {
+					return fallbackPlan(lowestOrphan)
+				}
+				return deferredPlan()
+			}
+			if ch >= prevHeight {
+				return fallbackPlan(lowestOrphan)
+			}
+			prevHeight = ch
+			if chOnChain {
+				forkHash := *cur
+				return resumePlan{
+					resumeHeight:    ch + 1,
+					lastBlockHash:   &forkHash,
+					hasStartupReorg: true,
+					forkHeight:      ch,
+					orphanedHeight:  saved.Height,
+					orphanedHash:    saved.Hash,
+					reorgChecked:    true,
+				}
+			}
+			if ch < lowestOrphan {
+				lowestOrphan = ch
+			}
+			cur = nextPrev
+		}
+		return fallbackPlan(lowestOrphan)
+	}
+
+	// Fallback when headersRepo does not implement activeChainReader.
+	cur := *savedHash
+	var prevHeight uint32
+	hasPrevHeight := false
+	lowestOrphan := saved.Height
+	for steps := 0; steps <= maxStartupReorgWalkback; steps++ {
+		hdr, herr := s.headersRepo.GetBlockHeader(ctx, cur)
+		if herr != nil {
+			if errors.Is(herr, repository.ErrBlockNotFound) {
+				return fallbackPlan(lowestOrphan)
+			}
+			return deferredPlan()
+		}
+		if hdr == nil {
+			return fallbackPlan(lowestOrphan)
+		}
+		if hasPrevHeight && hdr.Height >= prevHeight {
+			return fallbackPlan(lowestOrphan)
+		}
+		prevHeight, hasPrevHeight = hdr.Height, true
+		activeHash, cerr := s.headersRepo.GetBlockHashByHeight(ctx, hdr.Height)
+		if cerr != nil && !errors.Is(cerr, repository.ErrBlockNotFound) {
+			return deferredPlan()
+		}
+		if cerr == nil && activeHash.IsEqual(&cur) {
+			if steps == 0 {
+				return onChainPlan()
+			}
+			forkHash := cur
+			return resumePlan{
+				resumeHeight:    hdr.Height + 1,
+				lastBlockHash:   &forkHash,
+				hasStartupReorg: true,
+				forkHeight:      hdr.Height,
+				orphanedHeight:  saved.Height,
+				orphanedHash:    saved.Hash,
+				reorgChecked:    true,
+			}
+		}
+		if hdr.Height < lowestOrphan {
+			lowestOrphan = hdr.Height
+		}
+		if steps == 0 {
+			if f, ok := s.headersRepo.(heightForgetter); ok {
+				f.ForgetHeights()
+			}
+		}
+		if hdr.Height == 0 {
+			return resumePlan{
+				resumeHeight:    0,
+				hasStartupReorg: true,
+				forkHeight:      0,
+				orphanedHeight:  saved.Height,
+				orphanedHash:    saved.Hash,
+				reorgChecked:    true,
+			}
+		}
+		prev, perr := chainhash.NewHash(hdr.PrevBlockHash)
+		if perr != nil {
+			return fallbackPlan(lowestOrphan)
+		}
+		cur = *prev
+	}
+	return fallbackPlan(lowestOrphan)
 }
 
 func (s *service) GetUtxoChannel(accountName string) chan []*domain.Utxo {
@@ -369,6 +747,24 @@ func (s *service) WatchForUtxos(
 	scannerSvc.watchUtxos(utxos)
 }
 
+// WatchUtxosFrom installs persistent spend watches for utxos starting from
+// startHeight, used after a reorg restores coins whose prior spend was evicted
+// so a replacement spend with no wallet change output is still detected.
+func (s *service) WatchUtxosFrom(
+	accountName string, startHeight uint32, utxos []domain.UtxoInfo,
+) {
+	if len(utxos) == 0 {
+		return
+	}
+	s.lock.RLock()
+	sc := s.scanners[accountName]
+	s.lock.RUnlock()
+	if sc == nil {
+		return
+	}
+	sc.watchUtxosFrom(utxos, startHeight, true)
+}
+
 func (s *service) RestoreAccount(
 	accountIndex uint32, accountName, xpub string, masterBlindingKey []byte,
 	startingBlockHeight, _ uint32,
@@ -383,6 +779,10 @@ func (s *service) StopWatchForAccount(accountName string) {
 	sc := s.scanners[accountName]
 	delete(s.scanners, accountName)
 	delete(s.checkpoints, accountName)
+	if s.accountGen == nil {
+		s.accountGen = make(map[string]uint64)
+	}
+	s.accountGen[accountName]++
 	s.lock.Unlock()
 	if sc != nil {
 		sc.stop()
@@ -593,29 +993,59 @@ func (s *service) GetBlockHashContext(ctx context.Context, height uint32) ([]byt
 func (s *service) getOrCreateScanner(
 	accountName string, startingBlock uint32,
 ) *scannerService {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-
-	if scannerSvc, ok := s.scanners[accountName]; ok {
-		// made before the account's birthday was known (by a caller that knows none): it
-		// takes the birthday now, so its watches start there and not at genesis
-		if !s.stopped && startingBlock > 0 {
-			scannerSvc.adoptBirthday(startingBlock, resumeHeight(s.checkpoints, accountName, startingBlock))
+	for {
+		s.lock.RLock()
+		if scannerSvc, ok := s.scanners[accountName]; ok {
+			stopped := s.stopped
+			saved := s.checkpoints[accountName]
+			s.lock.RUnlock()
+			// made before the account's birthday was known (by a caller that knows none): it
+			// takes the birthday now, so its watches start there and not at genesis
+			if !stopped && startingBlock > 0 {
+				scannerSvc.adoptBirthday(startingBlock, resumeHeightFor(saved.Height, startingBlock))
+			}
+			return scannerSvc
 		}
+		if s.stopped {
+			s.lock.RUnlock()
+			return newStoppedScannerSvc(accountName)
+		}
+		saved, hasSaved := s.checkpoints[accountName]
+		gen := s.accountGen[accountName]
+		s.lock.RUnlock()
+
+		plan := s.resolveResume(startingBlock, saved, hasSaved)
+
+		s.lock.Lock()
+		if scannerSvc, ok := s.scanners[accountName]; ok {
+			stopped := s.stopped
+			curSaved := s.checkpoints[accountName]
+			s.lock.Unlock()
+			if !stopped && startingBlock > 0 {
+				scannerSvc.adoptBirthday(startingBlock, resumeHeightFor(curSaved.Height, startingBlock))
+			}
+			return scannerSvc
+		}
+		if s.stopped {
+			s.lock.Unlock()
+			return newStoppedScannerSvc(accountName)
+		}
+		if s.accountGen[accountName] != gen {
+			// Account was deleted (and possibly recreated) while resolveResume ran;
+			// discard the stale checkpoint plan and re-evaluate cleanly.
+			s.lock.Unlock()
+			continue
+		}
+
+		scannerSvc := newScannerSvc(
+			accountName, startingBlock, plan, s.reorgHandler, s.reconcileHandler,
+			s.onStartupReconcile != nil,
+			s.filtersRepo, s.headersRepo, s.blockSvc, s.genesisHash,
+		)
+		s.scanners[accountName] = scannerSvc
+		s.lock.Unlock()
 		return scannerSvc
 	}
-	if s.stopped {
-		return newStoppedScannerSvc(accountName)
-	}
-
-	scannerSvc := newScannerSvc(
-		accountName, startingBlock, s.filtersRepo, s.headersRepo, s.blockSvc,
-		s.genesisHash,
-	)
-	// Every watch resumes where the last run had scanned the account to.
-	scannerSvc.resumeFrom = resumeHeight(s.checkpoints, accountName, startingBlock)
-	s.scanners[accountName] = scannerSvc
-	return scannerSvc
 }
 
 func (s *service) removeScanner(accountName string) {
@@ -655,61 +1085,119 @@ func addressFromScript(script []byte, net network.Network) string {
 	}
 }
 
-// RecoveryTime returns a watermark only after all earlier UTXO reports have
-// been persisted. Header synchronization alone is not a wallet scan watermark.
-func (s *service) RecoveryTime(ctx context.Context, accounts []string) (int64, error) {
-	var oldest int64
+type accountRecoverySample struct {
+	account string
+	sc      *scannerService
+	gen     uint64
+	height  uint32
+}
+
+// recoverySnapshot captures every account's durable scanned height atomically
+// against reorg generations, passing each account's UTXO persistence barrier
+// and revalidating every account's scanner identity and reorg generation before
+// returning. Both RecoveryTime and RecoveryHeight derive from this snapshot so
+// neither can report a pre-reorg height or advance past unacknowledged reports.
+func (s *service) recoverySnapshot(ctx context.Context, accounts []string) (uint32, int64, bool, error) {
+	if len(accounts) == 0 {
+		return 0, 0, false, nil
+	}
+	samples := make([]accountRecoverySample, 0, len(accounts))
 	for _, account := range accounts {
 		if err := ctx.Err(); err != nil {
-			return 0, err
+			return 0, 0, false, err
 		}
 		s.lock.RLock()
 		sc := s.scanners[account]
 		s.lock.RUnlock()
-		if sc == nil {
-			return 0, nil
+		if sc == nil || sc.isPendingReorg() {
+			return 0, 0, false, nil
 		}
+		genBefore := sc.reorgGeneration()
 		progress, ok := sc.svc.(interface{ LowestUnscanned() (uint32, bool) })
 		if !ok {
-			return 0, nil
+			return 0, 0, false, nil
 		}
 		height, ok := progress.LowestUnscanned()
 		if !ok || height == 0 {
-			return 0, nil
+			return 0, 0, false, nil
 		}
 		result := make(chan bool, 1)
 		select {
 		case sc.recoveryBarrier <- result:
 		case <-ctx.Done():
-			return 0, ctx.Err()
+			return 0, 0, false, ctx.Err()
 		case <-sc.done:
-			return 0, nil
+			return 0, 0, false, nil
 		}
 		select {
 		case persisted := <-result:
 			if !persisted {
-				return 0, nil
+				return 0, 0, false, nil
 			}
 		case <-ctx.Done():
-			return 0, ctx.Err()
+			return 0, 0, false, ctx.Err()
 		case <-sc.done:
-			return 0, nil
+			return 0, 0, false, nil
 		}
-		hash, err := s.headersRepo.GetBlockHashByHeight(ctx, height-1)
+		if sc.isPendingReorg() || sc.reorgGeneration() != genBefore {
+			return 0, 0, false, nil
+		}
+		samples = append(samples, accountRecoverySample{
+			account: account,
+			sc:      sc,
+			gen:     genBefore,
+			height:  height,
+		})
+	}
+
+	var oldest int64
+	var minHeight uint32
+	for _, sample := range samples {
+		if err := ctx.Err(); err != nil {
+			return 0, 0, false, err
+		}
+		hash, err := s.headersRepo.GetBlockHashByHeight(ctx, sample.height-1)
 		if err != nil {
-			return 0, err
+			return 0, 0, false, err
 		}
 		header, err := s.headersRepo.GetBlockHeader(ctx, *hash)
 		if err != nil {
-			return 0, err
+			return 0, 0, false, err
 		}
 		timestamp := int64(header.Timestamp)
 		if timestamp <= 0 {
-			return 0, nil
+			return 0, 0, false, nil
 		}
 		if oldest == 0 || timestamp < oldest {
 			oldest = timestamp
 		}
+		if minHeight == 0 || sample.height < minHeight {
+			minHeight = sample.height
+		}
+	}
+
+	// Revalidate every account's scanner identity, pending-reorg state, and reorg
+	// generation after all barriers and header lookups complete.
+	for _, sample := range samples {
+		s.lock.RLock()
+		cur := s.scanners[sample.account]
+		s.lock.RUnlock()
+		if cur != sample.sc || cur.isPendingReorg() || cur.reorgGeneration() != sample.gen {
+			return 0, 0, false, nil
+		}
+	}
+	if minHeight == 0 || oldest == 0 {
+		return 0, 0, false, nil
+	}
+	return minHeight, oldest, true, nil
+}
+
+// RecoveryTime returns a watermark only after all earlier UTXO reports have
+// been persisted. Header synchronization alone is not a wallet scan watermark.
+func (s *service) RecoveryTime(ctx context.Context, accounts []string) (int64, error) {
+	_, oldest, ok, err := s.recoverySnapshot(ctx, accounts)
+	if err != nil || !ok {
+		return 0, err
 	}
 	return oldest, nil
 }
@@ -769,35 +1257,9 @@ func (s *service) AcknowledgeUtxos(account string, ch chan []*domain.Utxo, err e
 
 // RecoveryHeight is the minimum completed height across every watched account.
 func (s *service) RecoveryHeight(ctx context.Context, accounts []string) (uint64, error) {
-	var minimum uint32
-	for _, account := range accounts {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		s.lock.RLock()
-		sc := s.scanners[account]
-		s.lock.RUnlock()
-		if sc == nil {
-			return 0, nil
-		}
-		progress, ok := sc.svc.(interface{ LowestUnscanned() (uint32, bool) })
-		if !ok {
-			return 0, nil
-		}
-		height, ok := progress.LowestUnscanned()
-		if !ok || height == 0 {
-			return 0, nil
-		}
-		if minimum == 0 || height < minimum {
-			minimum = height
-		}
-	}
-	if minimum == 0 {
-		return 0, nil
-	}
-	stamp, err := s.RecoveryTime(ctx, accounts)
-	if err != nil || stamp == 0 {
+	minHeight, _, ok, err := s.recoverySnapshot(ctx, accounts)
+	if err != nil || !ok {
 		return 0, err
 	}
-	return uint64(minimum - 1), nil
+	return uint64(minHeight - 1), nil
 }
