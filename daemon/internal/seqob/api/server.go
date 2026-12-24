@@ -95,6 +95,15 @@ type Server struct {
 	// naming, so wsSwapMsg reports it instead of letting the frame vanish.
 	pumpMu sync.Mutex
 	pumped map[string]map[session.Role]int // session id -> role -> live pumps
+
+	nowFn func() time.Time // optional clock override for tests; defaults to time.Now
+}
+
+func (s *Server) now() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
 }
 
 // New builds a Server.
@@ -258,7 +267,7 @@ func (s *Server) handleMarkets(w http.ResponseWriter, r *http.Request) {
 // book would hide as an unliftable ghost must not count toward n_orders or set the
 // best price, or a market reads as deep and quoted while its book comes back empty.
 func (s *Server) markets() []*seqobv1.Market {
-	now := time.Now().Unix()
+	now := s.now().Unix()
 	return s.store.MarketsFiltered(func(o *seqobv1.Offer) bool { return s.offerLiftable(o, now) })
 }
 
@@ -650,7 +659,7 @@ func clientIP(r *http.Request) string {
 // offer_amount it was signed for; a book that showed the signed size would
 // overstate its depth.
 func (s *Server) publicBook(pair *seqobv1.AssetPair, entries []offerstore.Entry) *seqobv1.PublicBook {
-	now := time.Now().Unix()
+	now := s.now().Unix()
 	b := &seqobv1.PublicBook{Pair: pair}
 	for i := range entries {
 		e := &entries[i]
@@ -682,10 +691,7 @@ func (s *Server) publicBook(pair *seqobv1.AssetPair, entries []offerstore.Entry)
 //   - CROSS-CHAIN and LIGHTNING/sub-asset offers are serviced by an always-online agent that
 //     reconnects; hiding them on a transient blip emptied the cross book once already.
 func (s *Server) liftableOffers(offers []*seqobv1.Offer) []*seqobv1.Offer {
-	if s.makerConns == nil {
-		return offers
-	}
-	now := time.Now().Unix()
+	now := s.now().Unix()
 	out := offers[:0:0]
 	for _, o := range offers {
 		if s.offerLiftable(o, now) {
@@ -697,6 +703,9 @@ func (s *Server) liftableOffers(offers []*seqobv1.Offer) []*seqobv1.Offer {
 
 // offerLiftable is the per-offer rule behind liftableOffers.
 func (s *Server) offerLiftable(o *seqobv1.Offer, now int64) bool {
+	if gt := o.GetGatedOrder(); gt != nil && offer.GatedDelistAt(gt) <= now {
+		return false
+	}
 	if s.makerConns == nil || !needsLiveMaker(o) {
 		return true
 	}

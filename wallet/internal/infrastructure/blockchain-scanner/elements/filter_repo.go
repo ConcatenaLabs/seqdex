@@ -3,6 +3,7 @@ package elements_scanner
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
 	"strings"
 
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
@@ -48,12 +49,22 @@ func (r *filtersRepo) loadFilter(key repository.FilterKey, hash *chainhash.Hash)
 		return nil, err
 	}
 
-	m := resp.(map[string]interface{})
+	m, ok := resp.(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("getblockfilter %s gave %T", hash, resp)
+	}
 	filter, ok := m["filter"]
 	if !ok {
 		return nil, repository.ErrFilterNotFound
 	}
-	nBytes, _ := hex.DecodeString(filter.(string))
+	filterHex, ok := filter.(string)
+	if !ok {
+		return nil, fmt.Errorf("getblockfilter %s filter field gave %T", hash, filter)
+	}
+	nBytes, err := hex.DecodeString(filterHex)
+	if err != nil {
+		return nil, fmt.Errorf("getblockfilter %s decode: %w", hash, err)
+	}
 	return &repository.FilterEntry{
 		Key:    key,
 		NBytes: nBytes,

@@ -34,6 +34,15 @@ var (
 	)
 )
 
+// MaxUnconfirmedChain caps the unconfirmed ancestor chain length a wallet
+// transaction may build (the node's mempool ancestor limit is 25; keeping a
+// safety margin at 20 leaves room for reorg-disconnected ancestors).
+const MaxUnconfirmedChain = 20
+
+type unconfirmedAncestorCounter interface {
+	UnconfirmedAncestorCount(txid string) (int, bool)
+}
+
 // TransactionService is responsible for operations related to one or more
 // accounts:
 //   - Get info about a wallet-related transaction.
@@ -124,7 +133,9 @@ func (ts *TransactionService) SelectUtxos(
 		coinSelector = factory()
 	}
 
-	utxos, change, err := coinSelector.SelectUtxos(utxos, targetAmount, targetAsset)
+	utxos, change, err := ts.selectUtxosWithinChainCap(
+		ctx, coinSelector, utxos, nil, targetAmount, targetAsset, MaxUnconfirmedChain,
+	)
 	if err != nil {
 		return nil, 0, -1, err
 	}
@@ -654,11 +665,13 @@ func (ts *TransactionService) Transfer(
 	selectedUtxos := make([]*domain.Utxo, 0)
 	dust := uint64(0)
 	for targetAsset, targetAmount := range outputs.totalAmountByAsset() {
-		utxos, change, err := DefaultCoinSelector.SelectUtxos(utxos, targetAmount, targetAsset)
+		picked, change, err := ts.selectUtxosWithinChainCap(
+			ctx, DefaultCoinSelector, utxos, selectedUtxos, targetAmount, targetAsset, MaxUnconfirmedChain,
+		)
 		if err != nil {
 			return "", err
 		}
-		selectedUtxos = append(selectedUtxos, utxos...)
+		selectedUtxos = append(selectedUtxos, picked...)
 		if change > 0 {
 			// If the feeAsset change is dust, it is added as fee amount.
 			if targetAsset == feeAsset && change < ts.dustAmount {
@@ -839,8 +852,9 @@ func (ts *TransactionService) Transfer(
 
 					// Every input added raises the fee, so this goes on until they pay for
 					// themselves too, or the account has no more of them.
-					feeUtxos, _, err := DefaultCoinSelector.SelectUtxos(
-						getRemainingUtxos(utxos, selectedUtxos), feeAmount-available, feeAsset,
+					feeUtxos, _, err := ts.selectUtxosWithinChainCap(
+						ctx, DefaultCoinSelector, getRemainingUtxos(utxos, selectedUtxos), selectedUtxos,
+						feeAmount-available, feeAsset, MaxUnconfirmedChain,
 					)
 					if err != nil {
 						return "", fmt.Errorf("not enough funds to pay the fee: %w", err)

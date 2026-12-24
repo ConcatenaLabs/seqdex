@@ -32,11 +32,17 @@ type service struct {
 	headersRepo repository.BlockHeaderRepository
 	lock        *sync.RWMutex
 
-	quit chan struct{}
+	quit     chan struct{}
+	stopOnce sync.Once
 	// tip, when set, gives the node's tip height in place of the headers repository (tests)
 	tip func() (uint32, error)
 	// checkpoints: each account's scanned height as the last run saved it (CheckpointFile)
-	checkpoints map[string]uint32
+	checkpoints         map[string]uint32
+	rebroadcast         *rebroadcaster
+	rebroadcastInterval time.Duration
+	startedAt           time.Time
+	healthStallAfter    time.Duration
+	clock               func() time.Time
 }
 
 type ServiceArgs struct {
@@ -114,9 +120,11 @@ func NewElementsScanner(args ServiceArgs) (ports.BlockchainScanner, error) {
 		genesisHash: genesisHash,
 		filtersRepo: filtersDb,
 		checkpoints: loadCheckpoints(args.CheckpointFile),
+		rebroadcast: newRebroadcaster(broadcastPathFor(args.CheckpointFile)),
 		headersRepo: headersDb,
 		lock:        lock,
 		quit:        make(chan struct{}),
+		startedAt:   time.Now(),
 	}, nil
 }
 
@@ -126,26 +134,47 @@ func NewElementsScanner(args ServiceArgs) (ports.BlockchainScanner, error) {
 // Start saves each account's scanned height every minute (CheckpointFile), and once more at
 // Stop. Each account's scanner follows the node's tip by itself.
 func (s *service) Start() {
-	if s.args.CheckpointFile == "" {
-		return
-	}
-	go func() {
-		t := time.NewTicker(time.Minute)
-		defer t.Stop()
-		for {
-			select {
-			case <-s.quit:
-				return
-			case <-t.C:
-				s.saveCheckpoints()
+	if s.args.CheckpointFile != "" {
+		go func() {
+			t := time.NewTicker(time.Minute)
+			defer t.Stop()
+			for {
+				select {
+				case <-s.quit:
+					return
+				case <-t.C:
+					s.saveCheckpoints()
+				}
 			}
+		}()
+	}
+	if s.rebroadcast != nil && s.rpcClient != nil {
+		interval := s.rebroadcastInterval
+		if interval <= 0 {
+			interval = defaultRebroadcastInterval
 		}
-	}()
+		go func() {
+			t := time.NewTicker(interval)
+			defer t.Stop()
+			for {
+				select {
+				case <-s.quit:
+					return
+				case <-t.C:
+					s.ReconcileBroadcasts()
+				}
+			}
+		}()
+	}
 }
 
 func (s *service) Stop() {
 	s.saveCheckpoints()
-	close(s.quit)
+	s.stopOnce.Do(func() {
+		if s.quit != nil {
+			close(s.quit)
+		}
+	})
 }
 
 // checkpointMargin is how far below its saved height an account resumes: a reorg of the
@@ -374,7 +403,13 @@ func (s *service) BroadcastTransaction(txHex string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	txid := resp.(string)
+	txid, ok := resp.(string)
+	if !ok {
+		return "", fmt.Errorf("sendrawtransaction gave %T", resp)
+	}
+	if s.rebroadcast != nil {
+		s.rebroadcast.record(txid, txHex)
+	}
 	return txid, nil
 }
 

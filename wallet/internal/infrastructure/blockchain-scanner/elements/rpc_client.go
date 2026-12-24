@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -53,6 +54,7 @@ type rpcClient struct {
 	serverAddr string
 	httpClient *http.Client
 	timeout    int
+	inFlight   atomic.Int64
 }
 
 // rpcRequest represent a RCP request
@@ -126,8 +128,20 @@ func (c *rpcClient) handleRPCRequest(
 	req.Header.Add("Content-Type", "application/json;charset=utf-8")
 	req.Header.Add("Accept", "application/json")
 
+	c.inFlight.Add(1)
+	var transportErr bool
+	defer func() {
+		// Drop pooled idle keep-alive sockets after a timeout or transport error
+		// once no other call is in flight, so the next retry dials a fresh
+		// connection without racing concurrent dials against MaxConnsPerHost.
+		if c.inFlight.Add(-1) == 0 && transportErr {
+			c.httpClient.CloseIdleConnections()
+		}
+	}()
+
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		transportErr = true
 		if ctx.Err() != nil {
 			err = fmt.Errorf("method %s: request timed out after %ds", method, c.timeout)
 		}
@@ -137,6 +151,10 @@ func (c *rpcClient) handleRPCRequest(
 
 	data, err := ioutil.ReadAll(resp.Body)
 	if err != nil {
+		transportErr = true
+		if ctx.Err() != nil {
+			err = fmt.Errorf("method %s: request timed out after %ds", method, c.timeout)
+		}
 		return
 	}
 	if resp.StatusCode != http.StatusOK {

@@ -111,3 +111,50 @@ func TestGatedOrderDelistedAtItsExpiry(t *testing.T) {
 		}
 	}
 }
+
+// ProbeListing refuses to admit or readmit a gated order once the chain's
+// median time past has reached its delist time, even when the relay's local
+// clock is still behind the chain tip.
+func TestSubmitProbeRefusesGatedOrderPastMedianTimeExpiry(t *testing.T) {
+	terms := gatedTerms()
+	// Put expiry well in the future of time.Now() so only chain MTP triggers expiry.
+	terms.Expiry = 2_100_000_000
+	goOrder, err := offer.GatedOrderOf(terms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := goOrder.Tree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := &seqobv1.Offer{
+		OfferId:     "G",
+		OfferAmount: 500,
+		BaseAmount:  500,
+		Settlement:  &seqobv1.Offer_GatedOrder{GatedOrder: terms},
+	}
+
+	chain := newFakeChain()
+	chain.states[terms.CovenantTxid+":0"] = CovState{
+		Unspent:      true,
+		Value:        500,
+		SPKHex:       hexOf(tr.ScriptPubKey),
+		AssetDisplay: strings.Repeat("0a", 32),
+	}
+
+	// Before delist time: admitted at the funded outpoint size.
+	listed, err := ProbeListing(mtpChain{chain, offer.GatedDelistAt(terms) - 1}, nil, o)
+	if err != nil || listed != 500 {
+		t.Fatalf("before delist: got (%d, %v), want (500, nil)", listed, err)
+	}
+
+	// At delist time by MTP: refused before inspecting the outpoint.
+	if _, err := ProbeListing(mtpChain{chain, offer.GatedDelistAt(terms)}, nil, o); err == nil || !strings.Contains(err.Error(), "already passed") {
+		t.Fatalf("at delist by MTP: err = %v, want expiry error", err)
+	}
+
+	// Past expiry by MTP: refused.
+	if _, err := ProbeListing(mtpChain{chain, int64(terms.GetExpiry()) + 60}, nil, o); err == nil || !strings.Contains(err.Error(), "already passed") {
+		t.Fatalf("past expiry by MTP: err = %v, want expiry error", err)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -79,6 +80,14 @@ type scannerService struct {
 	genesisHash   *chainhash.Hash
 	blockService  blockservice.BlockService
 	quitCh        chan struct{}
+	stopOnce      sync.Once
+
+	retryBase     time.Duration
+	retryMax      time.Duration
+	caughtUpWait  time.Duration
+	stopPassWait  time.Duration
+	lastHealthyAt atomic.Int64
+	clock         func() time.Time
 }
 
 var _ Service = (*scannerService)(nil)
@@ -86,8 +95,84 @@ var _ Service = (*scannerService)(nil)
 // SetName names the scanner in its log lines (the account it scans for).
 func (s *scannerService) SetName(name string) { s.name = name }
 
-// progressEvery is how often a pass says how far it has got.
-const progressEvery = time.Minute
+// LastHealthyAt reports when the scanner last advanced a block or observed that
+// it was caught up to the node tip (zero before Start).
+func (s *scannerService) LastHealthyAt() time.Time {
+	ns := s.lastHealthyAt.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
+}
+
+func (s *scannerService) now() time.Time {
+	if s.clock != nil {
+		return s.clock()
+	}
+	return time.Now()
+}
+
+func (s *scannerService) markHealthy() {
+	s.lastHealthyAt.Store(s.now().UnixNano())
+}
+
+const (
+	// progressEvery is how often a pass says how far it has got.
+	progressEvery       = time.Minute
+	defaultRetryBase    = time.Second
+	defaultRetryMax     = 30 * time.Second
+	defaultCaughtUpWait = 2 * time.Second
+	defaultStopPassWait = 500 * time.Millisecond
+)
+
+func (s *scannerService) retryBounds() (time.Duration, time.Duration) {
+	base := s.retryBase
+	if base <= 0 {
+		base = defaultRetryBase
+	}
+	max := s.retryMax
+	if max <= 0 {
+		max = defaultRetryMax
+	}
+	if max < base {
+		max = base
+	}
+	return base, max
+}
+
+func (s *scannerService) caughtUpDelay() time.Duration {
+	if s.caughtUpWait > 0 {
+		return s.caughtUpWait
+	}
+	return defaultCaughtUpWait
+}
+
+func (s *scannerService) stopPassDelay() time.Duration {
+	if s.stopPassWait > 0 {
+		return s.stopPassWait
+	}
+	return defaultStopPassWait
+}
+
+// sleep waits d or stops early when quitCh is closed. Returns false if stopped.
+func (s *scannerService) sleep(d time.Duration) bool {
+	if d <= 0 {
+		select {
+		case <-s.quitCh:
+			return false
+		default:
+			return true
+		}
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-s.quitCh:
+		return false
+	}
+}
 
 func New(
 	filterDB repository.FilterRepository,
@@ -112,7 +197,9 @@ func (s *scannerService) Start() (<-chan Report, error) {
 		return nil, fmt.Errorf("scanner already started")
 	}
 
-	s.quitCh = make(chan struct{}, 1)
+	s.quitCh = make(chan struct{})
+	s.stopOnce = sync.Once{}
+	s.markHealthy()
 	resultCh := make(chan Report)
 	// start the requests manager
 	go s.requestsManager(resultCh)
@@ -124,9 +211,13 @@ func (s *scannerService) Start() (<-chan Report, error) {
 func (s *scannerService) Stop() {
 	log.Debugln("scanner: stopping scanner ...")
 
-	s.quitCh <- struct{}{}
+	s.stopOnce.Do(func() {
+		if s.quitCh != nil {
+			close(s.quitCh)
+		}
+		s.requestsQueue.broadcast()
+	})
 	s.started = false
-	//s.requestsQueue = newScanRequestQueue() TODO: commented cause data race
 }
 
 // LowestUnscanned is the lowest block height some watch has not scanned yet: every block
@@ -200,32 +291,36 @@ func (s *scannerService) WatchDescriptorWallet(
 
 // requestsManager is responsible to resolve the requests that are waiting for in the queue.
 func (s *scannerService) requestsManager(ch chan<- Report) {
-	defer close(s.quitCh)
-
+	var backoff time.Duration
 	for {
-		s.requestsQueue.cond.L.Lock()
-		for s.requestsQueue.isEmpty() {
-			logrus.Debug("scanner: scanner queue is empty, waiting for new requests")
-			s.requestsQueue.cond.Wait() // wait for new requests
-
-			// check if we should quit the routine
-			select {
-			case <-s.quitCh:
-				s.requestsQueue.cond.L.Unlock()
-				return
-			default:
-			}
+		if !s.requestsQueue.waitUntilReady(s.quitCh) {
+			return
 		}
-		s.requestsQueue.cond.L.Unlock()
 
 		// get the next request without removing it from the queue
 		nextRequest := s.requestsQueue.peek()
+		if nextRequest == nil {
+			continue
+		}
 		err := s.requestWorker(nextRequest, ch)
 		if err != nil {
-			logrus.Errorf("error while scanning: %v", err)
-			// the requests are back in the queue where they stopped: try again
-			// after a pause rather than hammer a node that is failing
-			time.Sleep(2 * time.Second)
+			base, max := s.retryBounds()
+			if backoff == 0 {
+				backoff = base
+			} else {
+				backoff *= 2
+				if backoff > max {
+					backoff = max
+				}
+			}
+			logrus.Errorf("error while scanning (retrying in %s): %v", backoff, err)
+			// the requests are back in the queue where they stopped: back off
+			// rather than hammer a node that is failing
+			if !s.sleep(backoff) {
+				return
+			}
+		} else {
+			backoff = 0
 		}
 
 		// check if we should quit the routine
@@ -233,9 +328,7 @@ func (s *scannerService) requestsManager(ch chan<- Report) {
 		case <-s.quitCh:
 			return
 		default:
-			continue
 		}
-
 	}
 }
 
@@ -346,6 +439,7 @@ const filterLagBlocks = 6
 func (s *scannerService) requestWorker(req *ScanRequest, reportsChan chan<- Report) (err error) {
 	nextBatch := make([]*ScanRequest, 0)
 	nextHeight := req.StartHeight
+	startHeight := req.StartHeight
 	s.inFlight.Store(req.StartHeight + 1)
 	defer s.inFlight.Store(0)
 	var lastHash *chainhash.Hash
@@ -360,7 +454,7 @@ func (s *scannerService) requestWorker(req *ScanRequest, reportsChan chan<- Repo
 			s.requestsQueue.enqueue(r)
 		}
 		if errors.Is(err, errNotYet) {
-			time.Sleep(2 * time.Second)
+			s.sleep(s.caughtUpDelay())
 			err = nil
 		}
 	}()
@@ -408,7 +502,8 @@ func (s *scannerService) requestWorker(req *ScanRequest, reportsChan chan<- Repo
 	// chain shrank below it after a reorg). Wait for the tip to advance instead of
 	// busy-looping on a request that cannot make progress.
 	if nextHeight > chainTip.Height {
-		time.Sleep(2 * time.Second)
+		s.markHealthy()
+		s.sleep(s.caughtUpDelay())
 		return nil
 	}
 
@@ -428,18 +523,33 @@ func (s *scannerService) requestWorker(req *ScanRequest, reportsChan chan<- Repo
 		}
 	}()
 	for nextHeight <= chainTip.Height {
+		select {
+		case <-s.quitCh:
+			return nil
+		default:
+		}
 		// far behind the tip, a block is read only while holding one of the catch-up slots;
 		// one is taken per block, so the scanners catching up take turns block by block
 		if behind := chainTip.Height-nextHeight > catchUpLag; behind && !held {
-			slots <- struct{}{}
-			held = true
+			select {
+			case slots <- struct{}{}:
+				held = true
+			case <-s.quitCh:
+				return nil
+			}
 		}
 		if err := s.scanOne(&nextHeight, &lastHash, &nextBatch, chainTip, reportsChan); err != nil {
 			if errors.Is(err, errStopPass) {
+				// Pause when a pass ends without advancing so a transient chain
+				// mismatch or shrunk tip never spins a core.
+				if nextHeight == startHeight {
+					s.sleep(s.stopPassDelay())
+				}
 				return nil
 			}
 			return err
 		}
+		s.markHealthy()
 		if held {
 			<-slots
 			held = false
@@ -449,6 +559,11 @@ func (s *scannerService) requestWorker(req *ScanRequest, reportsChan chan<- Repo
 			log.Infof("scanner %s: scanned to block %d of %d, %d to go", s.name, nextHeight-1, chainTip.Height, chainTip.Height-(nextHeight-1))
 		}
 
+		select {
+		case <-s.quitCh:
+			return nil
+		default:
+		}
 		chainTip, err = s.headerDB.ChainTip(context.Background())
 		if err != nil {
 			return err
@@ -544,7 +659,11 @@ func (s *scannerService) scanOne(
 		rewatched := make(map[*ScanRequest]bool)
 		for _, report := range reports {
 			// send the report to the output channel
-			reportsChan <- report
+			select {
+			case reportsChan <- report:
+			case <-s.quitCh:
+				return errStopPass
+			}
 
 			// if the request is persistent, the scanner keeps watching the item from the
 			// next block: once, however many of the block's transactions it matched

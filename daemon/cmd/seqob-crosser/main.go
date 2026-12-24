@@ -24,10 +24,13 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/aejkcs50/seqdex/daemon/internal/seqob/reorg"
 )
 
 type pairState struct {
@@ -169,6 +172,15 @@ func main() {
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	rebroadcastStop := make(chan struct{})
+	defer close(rebroadcastStop)
+	if rbChain := buildRebroadcastChain(*esplora, *seqRPC); rbChain != nil {
+		rb := reorg.NewRebroadcaster(rbChain, filepath.Join(*stateDir, "broadcasts.json"), lg)
+		rb.OnUndone = func(rec reorg.BroadcastRecord, err error) {
+			logf("TRADE UNDONE after reorg/conflict: tx %s (%s): %v", rec.TxID, rec.Label, err)
+		}
+		go rb.Run(*poll, rebroadcastStop)
+	}
 	ticker := time.NewTicker(*poll)
 	defer ticker.Stop()
 

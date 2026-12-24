@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	seqobv1 "github.com/aejkcs50/seqdex/daemon/api-spec/protobuf/gen/seqob/v1"
 	"github.com/aejkcs50/seqdex/daemon/internal/seqob/offer"
@@ -78,6 +79,9 @@ func ProbeListing(chain ChainView, book Listings, o *seqobv1.Offer) (uint64, err
 	}
 	if !offer.IsCovenant(o) || chain == nil {
 		return 0, nil
+	}
+	if gt := o.GetGatedOrder(); gt != nil && medianNow(chain, time.Now()) >= offer.GatedDelistAt(gt) {
+		return 0, fmt.Errorf("gated order expiry %d (delist at %d) has already passed", gt.GetExpiry(), offer.GatedDelistAt(gt))
 	}
 	c := CovEntry{Offer: o, Terms: o.GetCovenant(), Sim: o.GetSimplicityCovenant(), Round: o.GetRoundOrder(), Gated: o.GetGatedOrder()}
 	exp, err := c.expect()
