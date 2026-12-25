@@ -169,12 +169,32 @@ func (j *Journal) flushLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp := j.path + ".tmp"
-	if err := os.MkdirAll(filepath.Dir(j.path), 0o755); err != nil {
+	dir := filepath.Dir(j.path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, "journal-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, j.path)
+	tmp := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, j.path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }

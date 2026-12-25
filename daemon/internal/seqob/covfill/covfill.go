@@ -192,7 +192,13 @@ func ShrinkTake(locked, take, minLot uint64) uint64 {
 		return locked
 	}
 	if rem := locked - take; rem > 0 && rem < minLot {
-		return locked - minLot
+		// Only shrink when locked can still leave a valid min_lot remainder
+		// AND a valid min_lot fill; otherwise shrinking would return 0 or
+		// < minLot on a dust-floor UTXO (locked == minLot).
+		if locked >= 2*minLot {
+			return locked - minLot
+		}
+		return locked
 	}
 	return take
 }

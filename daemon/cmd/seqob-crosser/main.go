@@ -95,25 +95,6 @@ func main() {
 	lg := log.New(out, "", log.LstdFlags|log.Lmsgprefix)
 	logf := func(f string, a ...interface{}) { lg.Printf(f, a...) }
 
-	journal, stranded, err := OpenJournal(*stateDir + "/journal.json")
-	if err != nil {
-		lg.Fatalf("journal: %v", err)
-	}
-	if *clearStranded {
-		n := journal.ClearStranded()
-		logf("cleared %d stranded record(s)", n)
-		return
-	}
-	for _, r := range stranded {
-		logf("STRANDED execution from a previous run on %s (leg1 %s/%s %s, leg2 %s/%s %s) — this pair stays BLOCKED until -clear-stranded;",
-			r.Pair, r.First.Family, r.First.Side, r.First.Status, r.Second.Family, r.Second.Side, r.Second.Status)
-		for _, leg := range []LegRecord{r.First, r.Second} {
-			if leg.StateFile != "" {
-				logf("  resume/refund leg via its driver state: %s  (%s)", leg.StateFile, leg.Resume)
-			}
-		}
-	}
-
 	caps := Caps{
 		SeqRPC: *seqRPC, SeqWallet: *seqWallet,
 		BtcRPC: *btcRPC, BtcWallet: *btcWallet, BtcChain: *btcChain,
@@ -142,6 +123,25 @@ func main() {
 			os.Exit(1)
 		}
 		return
+	}
+
+	journal, stranded, err := OpenJournal(*stateDir + "/journal.json")
+	if err != nil {
+		lg.Fatalf("journal: %v", err)
+	}
+	if *clearStranded {
+		n := journal.ClearStranded()
+		logf("cleared %d stranded record(s)", n)
+		return
+	}
+	for _, r := range stranded {
+		logf("STRANDED execution from a previous run on %s (leg1 %s/%s %s, leg2 %s/%s %s) — this pair stays BLOCKED until -clear-stranded;",
+			r.Pair, r.First.Family, r.First.Side, r.First.Status, r.Second.Family, r.Second.Side, r.Second.Status)
+		for _, leg := range []LegRecord{r.First, r.Second} {
+			if leg.StateFile != "" {
+				logf("  resume/refund leg via its driver state: %s  (%s)", leg.StateFile, leg.Resume)
+			}
+		}
 	}
 	ledger := NewLedger(*maxExposure, journal.SeedDrift())
 	gate := GateConfig{MinProfitBps: *minProfitBps, SpendFeeAtoms: *spendFeeAtoms}

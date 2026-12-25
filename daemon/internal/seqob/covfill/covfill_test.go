@@ -365,6 +365,8 @@ func TestShrinkTakeUnit(t *testing.T) {
 		{100, 95, 5, 95},   // remainder == minLot: legal, untouched
 		{100, 120, 5, 100}, // over-ask clamps to whole
 		{100, 96, 0, 96},   // no min_lot: nothing to shrink
+		{166, 165, 166, 166}, // locked == min_lot: cannot shrink to 0, fill whole
+		{200, 150, 150, 200}, // locked < 2*min_lot: partial impossible, fill whole
 	} {
 		if got := ShrinkTake(c.locked, c.take, c.minLot); got != c.want {
 			t.Errorf("ShrinkTake(%d,%d,%d) = %d, want %d", c.locked, c.take, c.minLot, got, c.want)
