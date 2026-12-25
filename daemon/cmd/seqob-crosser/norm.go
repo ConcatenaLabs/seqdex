@@ -99,10 +99,84 @@ type NormOrder struct {
 	// when the offer itself says allow_partial.
 	Sliceable bool
 
-	MinLot uint64 // covenant only: floor on filled AND on any non-zero remainder
+	MinLot         uint64 // covenant only: floor on filled AND on any non-zero remainder (canonical-base atoms)
+	CovenantMinLot uint64 // covenant only: raw min_lot in the covenant's sold asset A
+	ActiveOwn      uint64 // remaining active_amount in the offer's own base, when reported by a relay status
 
 	ExpiresAt uint64 // unix
 	CreatedAt uint64 // unix; the time half of price-time priority
+}
+
+// flippedCovenantFillA returns the exact asset-A atoms filled by a take of
+// `take` canonical-base atoms on a flipped covenant bid, matching covfill's
+// ShrinkTake rule so RevenueFor, sizing, and legCommand never disagree.
+func (n *NormOrder) flippedCovenantFillA(take uint64) uint64 {
+	avail := n.ActiveOwn
+	if avail == 0 {
+		avail = n.QuoteNum
+	}
+	if take >= n.BaseSize {
+		return avail
+	}
+	a := floorMulDiv(take, n.QuoteNum, n.BaseDen)
+	if a > avail {
+		a = avail
+	}
+	if n.CovenantMinLot > 0 && avail-a < n.CovenantMinLot {
+		if avail >= 2*n.CovenantMinLot {
+			return avail - n.CovenantMinLot
+		}
+		return avail
+	}
+	return a
+}
+
+// maxFlippedCovenantPartialTake returns the largest canonical-base take strictly
+// below n.BaseSize whose asset-A fill (via flippedCovenantFillA) leaves at least
+// CovenantMinLot remaining on-chain AND whose canonical payment equals the
+// covenant's exact ceiling cost for that fill. Returns 0 when no valid partial
+// fill exists.
+func (n *NormOrder) maxFlippedCovenantPartialTake() uint64 {
+	if n.Family != FamCovenant || !n.Flipped || n.CovenantMinLot == 0 {
+		return 0
+	}
+	avail := n.ActiveOwn
+	if avail == 0 {
+		avail = n.QuoteNum
+	}
+	if avail < 2*n.CovenantMinLot {
+		return 0
+	}
+	maxFillA := avail - n.CovenantMinLot
+	maxTake := ceilMulDiv(maxFillA, n.BaseDen, n.QuoteNum)
+	if maxTake >= n.BaseSize {
+		maxTake = n.BaseSize - 1
+	}
+	if maxTake < n.MinLot {
+		return 0
+	}
+	return maxTake
+}
+
+// belowNativeMinFill reports whether a partial take on a flipped covenant bid
+// fills fewer asset-A atoms (after ShrinkTake dust adjustment) than the offer's
+// signed min_fill.
+func (n *NormOrder) belowNativeMinFill(take uint64) bool {
+	if n.Family != FamCovenant || !n.Flipped || take >= n.BaseSize {
+		return false
+	}
+	mf := n.Offer.GetMinFill()
+	return mf > 0 && n.flippedCovenantFillA(take) < mf
+}
+
+// snapFlippedCovenantPay returns the exact canonical-base payment required for
+// the asset-A atoms filled by a partial take on a flipped covenant bid.
+func (n *NormOrder) snapFlippedCovenantPay(take uint64) uint64 {
+	fillA := n.flippedCovenantFillA(take)
+	if fillA == 0 {
+		return 0
+	}
+	return ceilMulDiv(fillA, n.BaseDen, n.QuoteNum)
 }
 
 // ID is the global dedupe key: the same signed offer served by several relays is
@@ -119,8 +193,13 @@ func (n *NormOrder) CostFor(take uint64) uint64 {
 }
 
 // RevenueFor is the quote the crosser RECEIVES selling n base atoms into a BID,
-// rounded DOWN (maker's favour — the drivers' ProportionalBtcFloor).
+// rounded DOWN (maker's favour — the drivers' ProportionalBtcFloor). For a
+// flipped covenant bid, revenue matches flippedCovenantFillA so sizing,
+// profitability, and legCommand agree on the exact asset-A fill.
 func (n *NormOrder) RevenueFor(take uint64) uint64 {
+	if n.Family == FamCovenant && n.Flipped {
+		return n.flippedCovenantFillA(take)
+	}
 	return floorMulDiv(take, n.QuoteNum, n.BaseDen)
 }
 
@@ -292,7 +371,8 @@ func Normalize(o *seqobv1.Offer, relay, base, quote string) (*NormOrder, string)
 		n.Sliceable = false
 	}
 	if fam == FamCovenant {
-		n.MinLot = o.GetCovenant().GetMinLot()
+		n.CovenantMinLot = o.GetCovenant().GetMinLot()
+		n.MinLot = n.CovenantMinLot
 		if flipped && n.MinLot > 0 {
 			// min_lot is in the covenant's asset A, the offer's own base = our
 			// quote: in canonical-base atoms, rounded up.
@@ -305,6 +385,9 @@ func Normalize(o *seqobv1.Offer, relay, base, quote string) (*NormOrder, string)
 // Whole reports whether taking `take` takes the whole signed offer, which the
 // taker CLIs spell -amount 0.
 func (n *NormOrder) Whole(take uint64) bool {
+	if n.Flipped && n.ActiveOwn > 0 && n.ActiveOwn < n.QuoteNum {
+		return false
+	}
 	return take == n.BaseSize && n.BaseSize == n.BaseDen
 }
 

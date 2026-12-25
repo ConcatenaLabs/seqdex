@@ -105,6 +105,10 @@ type Take struct {
 	// the leaf requires. Dust folded into the credit (the taker's own change below
 	// the fold threshold) is not counted against the cap.
 	MaxPayB uint64
+	// ExactFillA, when > 0, requires the post-ShrinkTake filled asset-A atoms to
+	// equal ExactFillA (preventing a silent underfill or overfill if on-chain
+	// locked diverged from what the caller planned against relay status).
+	ExactFillA uint64
 }
 
 // Params configures one covenant fill transaction.
@@ -119,8 +123,9 @@ type Params struct {
 	Sim       *covenant.SimOrder
 	Txid      string
 	Vout      uint32
-	TakeAtoms uint64
-	MaxPayB   uint64
+	TakeAtoms  uint64
+	MaxPayB    uint64
+	ExactFillA uint64
 	// FeeAtoms/FeeAssetDisplay are the explicit network fee (open fee market:
 	// any accepted asset, denominated in that asset's own atoms). The fee asset
 	// must NOT be any taken covenant's sold asset A: the taker never funds asset
@@ -144,7 +149,7 @@ func (p Params) takes() []Take {
 	if len(p.Takes) > 0 {
 		return p.Takes
 	}
-	return []Take{{Order: p.Order, Sim: p.Sim, Txid: p.Txid, Vout: p.Vout, TakeAtoms: p.TakeAtoms, MaxPayB: p.MaxPayB}}
+	return []Take{{Order: p.Order, Sim: p.Sim, Txid: p.Txid, Vout: p.Vout, TakeAtoms: p.TakeAtoms, MaxPayB: p.MaxPayB, ExactFillA: p.ExactFillA}}
 }
 
 // leaf is the take's order, whichever covenant it rests under.
@@ -269,6 +274,9 @@ func FillCovenant(p Params) (*Result, error) {
 		plan, err := leaf.PlanFill(locked, take, uint32(k))
 		if err != nil {
 			return nil, fmt.Errorf("fill plan of %s:%d: %w", t.Txid, t.Vout, err)
+		}
+		if t.ExactFillA > 0 && plan.Filled != t.ExactFillA {
+			return nil, fmt.Errorf("covenant fill yields %d asset-A atoms (locked %d, min_lot %d), want exact %d requested", plan.Filled, locked, leaf.Lot(), t.ExactFillA)
 		}
 		if t.MaxPayB > 0 && plan.RequiredB > t.MaxPayB {
 			num, den := leaf.Rate()

@@ -247,7 +247,13 @@ func (e *Executor) legCommand(n *NormOrder, take uint64) (args []string, stateFi
 		// its own base, which is our quote.
 		covAmt := takeArg(n, take)
 		if n.Side == SideBid && covAmt != 0 {
-			covAmt = floorMulDiv(take, n.QuoteNum, n.BaseDen)
+			if n.Flipped {
+				// Use the same asset-A fill calculation as RevenueFor/sizing so
+				// ShrinkTake never diverges from the planned fill or trips -max-pay.
+				covAmt = n.flippedCovenantFillA(take)
+			} else {
+				covAmt = floorMulDiv(take, n.QuoteNum, n.BaseDen)
+			}
 		}
 		// What the fill pays is asset B: the quote on an ASK (priced by CostFor, the
 		// same number the profitability gate used) and our own base on a BID. The
@@ -255,14 +261,26 @@ func (e *Executor) legCommand(n *NormOrder, take uint64) (args []string, stateFi
 		// covfill refuse a covenant whose terms demand more than the offer advertised.
 		maxPay := n.CostFor(take)
 		if n.Side == SideBid {
-			maxPay = take
+			if covAmt != 0 {
+				maxPay = ceilMulDiv(covAmt, n.BaseDen, n.QuoteNum)
+			} else {
+				maxPay = take
+			}
 		}
-		args = append([]string{"covfill",
+		exactFillA := covAmt
+		if exactFillA == 0 {
+			exactFillA = n.Offer.GetOfferAmount()
+		}
+		covArgs := []string{"covfill",
 			"-base", n.Offer.GetPair().GetBaseAsset(), "-quote", n.Offer.GetPair().GetQuoteAsset(),
 			"-seq-wallet", c.SeqWallet,
 			"-spend-fee", fmt.Sprint(c.SpendFee),
 			"-max-pay", fmt.Sprint(maxPay),
-			"-amount", fmt.Sprint(covAmt)}, common...)
+			"-amount", fmt.Sprint(covAmt)}
+		if exactFillA > 0 {
+			covArgs = append(covArgs, "-exact-fill", fmt.Sprint(exactFillA))
+		}
+		args = append(covArgs, common...)
 		// Single-tx atomic: no refund state, nothing to resume.
 		resume = "covenant fill is one atomic FILL tx: nothing to refund on failure"
 

@@ -92,8 +92,31 @@ func ApplyStatuses(union []*NormOrder, statuses map[string]*seqobv1.OrderStatus)
 			continue
 		}
 		left := st.GetActiveAmount()
+		if left == 0 {
+			continue
+		}
+		if n.Family == FamCovenant && n.CovenantMinLot > 0 && left < n.CovenantMinLot {
+			continue
+		}
 		if n.Flipped {
-			left = floorMulDiv(left, n.BaseDen, n.QuoteNum)
+			// Clamp relay-reported active_amount to the signed offer's own whole
+			// (n.QuoteNum) so an untrusted relay can never inflate ActiveOwn or
+			// RevenueFor above the signed offer.
+			if left > n.QuoteNum {
+				left = n.QuoteNum
+			}
+			n.ActiveOwn = left
+			if n.Family == FamCovenant {
+				// A flipped covenant bid sells asset A (our quote) at rate
+				// BaseDen/QuoteNum, rounded UP by the FILL leaf. The canonical-base
+				// cost to fill all `left` remaining asset-A atoms is therefore
+				// ceil(left * BaseDen / QuoteNum), matching how Normalize converts
+				// MinLot. Flooring would understate a dust-floor fill by 1 atom
+				// (leaving BaseSize < MinLot) and trip covfill's -max-pay ceiling.
+				left = ceilMulDiv(left, n.BaseDen, n.QuoteNum)
+			} else {
+				left = floorMulDiv(left, n.BaseDen, n.QuoteNum)
+			}
 		}
 		if left == 0 {
 			continue

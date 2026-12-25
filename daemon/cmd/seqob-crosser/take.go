@@ -70,14 +70,39 @@ func SizeOne(n *NormOrder, want uint64) (uint64, string) {
 			}
 			take = n.MinLot
 		}
-		if rem := n.BaseSize - take; rem > 0 && rem < n.MinLot {
-			if n.BaseSize <= limit {
-				return n.BaseSize, ""
+		if take < n.BaseSize {
+			if n.Flipped && n.CovenantMinLot > 0 {
+				maxPartial := n.maxFlippedCovenantPartialTake()
+				if maxPartial == 0 {
+					if n.BaseSize <= limit {
+						return n.BaseSize, ""
+					}
+					return 0, "covenant leg cannot leave a valid remainder"
+				}
+				if take > maxPartial {
+					if n.BaseSize <= limit {
+						return n.BaseSize, ""
+					}
+					take = maxPartial
+				}
+				if snapped := n.snapFlippedCovenantPay(take); snapped > 0 && snapped < take {
+					take = snapped
+				}
+			} else if rem := n.BaseSize - take; rem > 0 && rem < n.MinLot {
+				if n.BaseSize <= limit {
+					return n.BaseSize, ""
+				}
+				if n.BaseSize-n.MinLot < n.MinLot {
+					return 0, "covenant leg cannot leave a valid remainder"
+				}
+				take = n.BaseSize - n.MinLot
 			}
-			if n.BaseSize-n.MinLot < n.MinLot {
-				return 0, "covenant leg cannot leave a valid remainder"
+			if (n.MinFill > 0 && take < n.MinFill) || n.belowNativeMinFill(take) {
+				if n.BaseSize <= limit {
+					return n.BaseSize, ""
+				}
+				return 0, fmt.Sprintf("covenant remainder shrinks take %d below min_fill %d", take, n.MinFill)
 			}
-			take = n.BaseSize - n.MinLot
 		}
 	}
 	if take > n.BaseSize {
