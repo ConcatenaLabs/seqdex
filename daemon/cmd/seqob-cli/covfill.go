@@ -54,6 +54,7 @@ func cmdCovFill(args []string) {
 	spendFee := fs.Uint64("spend-fee", 2000, "explicit network fee, in the fee asset's own atoms")
 	allowCancellable := fs.Bool("allow-maker-cancellable", false, "fill a non-NUMS-internal-key covenant (maker key-path cancel/rug risk); default: refuse")
 	maxPay := fs.Uint64("max-pay", 0, "refuse if a covenant demands more than this many asset-B atoms (0 = derive each from the offer's own advertised price)")
+	exactFill := fs.Uint64("exact-fill", 0, "refuse if a covenant fills any amount other than this many asset-A atoms after dust-shrink (0 = disabled)")
 	_ = fs.Parse(args)
 
 	if *offerIDs == "" || *makerPubs == "" || *seqRPCURL == "" || *seqWallet == "" {
@@ -98,7 +99,7 @@ func cmdCovFill(args []string) {
 			if ceiling == 0 {
 				ceiling = offerCeiling(target, amount)
 			}
-			takes = append(takes, covfill.Take{Sim: &so, Txid: st.GetCovenantTxid(), Vout: st.GetCovenantVout(), TakeAtoms: amount, MaxPayB: ceiling})
+			takes = append(takes, covfill.Take{Sim: &so, Txid: st.GetCovenantTxid(), Vout: st.GetCovenantVout(), TakeAtoms: amount, MaxPayB: ceiling, ExactFillA: *exactFill})
 			continue
 		}
 		ct := target.GetCovenant()
@@ -119,7 +120,7 @@ func cmdCovFill(args []string) {
 			// not demand more than that.
 			ceiling = offerCeiling(target, amount)
 		}
-		takes = append(takes, covfill.Take{Order: order, Txid: op.Txid, Vout: op.Vout, TakeAtoms: amount, MaxPayB: ceiling})
+		takes = append(takes, covfill.Take{Order: order, Txid: op.Txid, Vout: op.Vout, TakeAtoms: amount, MaxPayB: ceiling, ExactFillA: *exactFill})
 	}
 
 	seqRPC, err := xliftRPCFromURL(*seqRPCURL)

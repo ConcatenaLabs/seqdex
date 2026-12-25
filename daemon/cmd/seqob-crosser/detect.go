@@ -162,14 +162,30 @@ func ClampOverlap(bid, ask *NormOrder) (uint64, string) {
 				return 0, fmt.Sprintf("%s leg forbids partial fills (overlap %d < size %d)",
 					leg.Side, take, leg.BaseSize)
 			}
-			if leg.MinFill > 0 && take < leg.MinFill {
+			if (leg.MinFill > 0 && take < leg.MinFill) || leg.belowNativeMinFill(take) {
 				return 0, fmt.Sprintf("overlap %d below %s leg min_fill %d", take, leg.Side, leg.MinFill)
 			}
 			if leg.Family == FamCovenant && leg.MinLot > 0 {
 				if take < leg.MinLot {
 					return 0, fmt.Sprintf("overlap %d below covenant min_lot %d", take, leg.MinLot)
 				}
-				if rem := leg.BaseSize - take; rem > 0 && rem < leg.MinLot {
+				if leg.Flipped && leg.CovenantMinLot > 0 {
+					maxPartial := leg.maxFlippedCovenantPartialTake()
+					if maxPartial == 0 {
+						return 0, "covenant leg cannot leave a valid remainder"
+					}
+					if take > maxPartial {
+						take = maxPartial
+						reduced = true
+					}
+					if snapped := leg.snapFlippedCovenantPay(take); snapped < take {
+						if snapped == 0 {
+							return 0, "covenant leg fill rounds to zero"
+						}
+						take = snapped
+						reduced = true
+					}
+				} else if rem := leg.BaseSize - take; rem > 0 && rem < leg.MinLot {
 					if leg.BaseSize <= leg.MinLot {
 						return 0, "covenant leg cannot leave a valid remainder"
 					}
