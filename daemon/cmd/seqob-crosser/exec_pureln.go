@@ -82,10 +82,14 @@ func (e *Executor) runPureLN(n *NormOrder, take uint64) LegResult {
 	}
 	defer conn.Close()
 
+	takeAmt := take
+	if takeAmt == 0 {
+		takeAmt = o.GetBaseAmount()
+	}
 	if err := writeWS(conn, &seqobv1.To{Msg: &seqobv1.To_StartLift{StartLift: &seqobv1.StartLift{
 		OfferId:            o.GetOfferId(),
 		MakerPubkey:        o.GetMakerPubkey(),
-		TakeAmount:         o.GetBaseAmount(), // slice negotiated in-driver via TakeSeqMsat
+		TakeAmount:         takeAmt, // matches TakeSeqMsat; stays <= active_amount on partially-filled offers
 		TakerSessionPubkey: takerKey.PubKey().SerializeCompressed(),
 	}}}); err != nil {
 		return LegResult{Err: fmt.Sprintf("start lift: %v", err)}
