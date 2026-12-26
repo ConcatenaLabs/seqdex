@@ -113,6 +113,7 @@ type XcMsg struct {
 	DvpCoins  []restricted.Outpoint `json:"dvp_coins,omitempty"`  // dvp_coins: the maker's coins in the trade
 	DvpChange string                `json:"dvp_change,omitempty"` // dvp_coins: the maker's change script (hex), when it pays
 	DvpTx     string                `json:"dvp_tx,omitempty"`     // dvp_tx: the trade; dvp_signed: with the payer's inputs signed
+	DvpPopTx  string                `json:"dvp_pop_tx,omitempty"` // dvp_tx (maker sells): signed unmineable proof-of-ownership tx over taker's wallet inputs
 	UserSigs  map[string]string     `json:"user_sigs,omitempty"`  // dvp_signed: the seller's input signatures, by index
 	ExpiresAt int64                 `json:"expires_at,omitempty"` // dvp_signed: when the policy server stops accepting the trade
 	ExpirySig string                `json:"expiry_sig,omitempty"` // dvp_signed: the seller's signature of that expiry

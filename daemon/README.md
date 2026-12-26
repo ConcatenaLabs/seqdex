@@ -286,27 +286,47 @@ judged by the policy server before anything moves (`GET /v1/eligibility`).
 With an asset as the quote, the quote names `maker_recv_address` and the trade
 is one transaction moving both legs (delivery against payment;
 `pkg/restricted/dvp.go`, `internal/seqob/client/xdriver_restricted_dvp.go`):
-the maker names the coins it puts in, the taker builds the trade and has the
-policy server check it (`POST /v1/check`), and each side runs the same check on
-the whole transaction before it signs (`restricted.CheckTrade`): lock time 0
-and no relative lock, so no time-gated refund can share it; every input of its
-own one it offered, by wallet or by script; each payment it is owed its own
-output; per asset, what it gives and gets as agreed, each output counted once;
-one fee asset at or above its own floor; no input signalling replacement. A
-side's wallet signs only the inputs spending the coins it offered, and refuses
-a trade in which it would sign any other (`restricted.Node.SignOffered`): a
-wallet's list of its own coins misses a coin whose trade a reorg un-mined and
-something then cancelled. The seller of the asset signs with an expiry the
-server enforces, and the taker has the server co-sign and broadcast it in one
-step. The trade signals no replacement (BIP125), so a reorg that un-mines it
-returns it to the mempool and it is mined again as agreed. The maker reports
-the trade final only once its confirming block is certified and its Bitcoin
-anchor is buried. Until then, a paying maker whose signed trade is not mined
-in time — or disappears from both chain and mempool — abandons it in the
-wallet and spends its coin home (falling back to any accepted fee asset), so
-the trade can never be mined once that respend is final; that spend is refused
-while its own mempool holds the trade, and a trade that may still be mined or
-is confirmed but not yet final is reported pending, never failed.
+the maker names the coins it puts in, the taker confirms they are confirmed,
+explicit, distinct, and not owned by the taker's wallet or enclave, builds the
+trade, has the policy server check it (`POST /v1/check`), and proves standard
+wallet control of its non-enclave inputs (via a signed unmineable
+proof-of-ownership transaction `dvp_pop_tx` when buying from a selling maker so
+the trade itself stays unsigned until the maker signs, or by signing its fee
+inputs when selling while holding back its enclave signatures). Each side runs
+the same
+whole-transaction check before signing (`restricted.CheckTrade`): version 2,
+lock time 0, and every input sequence final (`0xffffffff`), so no time-gated
+keyless refund (gated order, swap HTLC, or fee pot) or replaceable input can
+share it; no issuance, peg-in, scriptSig, pre-populated witness, or duplicate
+input; every input of its own one it offered, by wallet or by script; explicit
+positive outputs with no blinding nonce or confidential proofs; per-asset
+return-script binding so unrestricted change never enters an enclave; each
+payment it is owed its own output; per asset, what it gives and gets as agreed,
+each output counted once; one fee asset at or above its own floor. Both sides
+also cryptographically verify every counterparty non-enclave wallet witness
+(`restricted.VerifyStandardWalletWitness`: P2WPKH ECDSA `SIGHASH_ALL` or P2TR
+key-path BIP340 Schnorr `SIGHASH_DEFAULT`/`SIGHASH_ALL`), excluding NUMS-keyed
+permissionless covenants even without timelocks. A side's wallet signs only the
+inputs spending the coins it offered, and refuses a trade in which it would sign
+any other witness or scriptSig (`restricted.Node.SignOffered`): a wallet's list of its own coins
+misses a coin whose trade a reorg un-mined and something then cancelled. The
+seller of the asset signs with an expiry the server enforces, and the taker has
+the server co-sign and broadcast it in one step. The trade signals no
+replacement (`restricted.Sequence`), so a reorg that un-mines it returns it to
+the mempool and it is mined again as agreed. Before sending its signed payment,
+the maker persists the trade's txid, inputs, paying coins, and wait deadline
+atomically under `-xstate-dir/dvp-<sid>.json` and keeps its paying coins
+persistently locked until finality. The maker reports the trade final only once
+its confirming block is certified and its Bitcoin anchor is buried. Until then,
+a paying maker whose signed trade is not mined in time — or disappears from
+both chain and mempool — abandons it in the wallet and spends its coin home
+(falling back to any accepted fee asset), so the trade can never be mined once
+that respend is final; that spend is refused while its own mempool holds the
+trade, and a trade that may still be mined or is confirmed but not yet final is
+reported pending, never failed. After a crash or restart, `seqob-maker -mode
+restricted -resume` (with or without `-quote-asset`) reconciles every pending
+`dvp-*.json` file, waiting for finality or respending paying coins after the
+wait deadline and releasing wallet locks only once finality is reached.
 `seqob-cli rlift` is the taker for both quotes.
 `pkg/restricted/testdata/start-regtest.sh` brings up a bitcoind, a Sequentia
 node anchored to it and openampd, for `TestRestrictedSwapRegtest` and the trade
