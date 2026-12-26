@@ -2,6 +2,7 @@ package elements_scanner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -205,10 +206,22 @@ func (r *headersRepo) getHeaderContext(ctx context.Context, hash string) (*block
 		func(h *block.Header) bool { return h != nil })
 }
 
+func isBlockNotFoundRPCError(err error) bool {
+	var rerr *rpcError
+	return errors.As(err, &rerr) && rerr.HasCode && rerr.Code == -5 &&
+		strings.Contains(strings.ToLower(rerr.Message), "not found")
+}
+
+func isBlockHeightOutOfRangeRPCError(err error) bool {
+	var rerr *rpcError
+	return errors.As(err, &rerr) && rerr.HasCode && rerr.Code == -8 &&
+		strings.Contains(strings.ToLower(rerr.Message), "out of range")
+}
+
 func (r *headersRepo) loadHeader(hash string) (*block.Header, error) {
 	resp, err := r.rpcClient.call("getblockheader", []interface{}{hash, true})
 	if err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "not found") {
+		if isBlockNotFoundRPCError(err) {
 			return nil, nil
 		}
 		return nil, err
@@ -254,7 +267,7 @@ func (r *headersRepo) loadHashByHeight(
 ) (*chainhash.Hash, error) {
 	resp, err := r.rpcClient.call("getblockhash", []interface{}{height})
 	if err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "out of range") {
+		if isBlockHeightOutOfRangeRPCError(err) {
 			return nil, repository.ErrBlockNotFound
 		}
 		return nil, err
@@ -320,7 +333,7 @@ func (r *headersRepo) BlockOnActiveChain(
 ) (uint32, *chainhash.Hash, bool, error) {
 	resp, err := r.rpcClient.callContext(ctx, "getblockheader", []interface{}{hash.String(), true})
 	if err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "not found") {
+		if isBlockNotFoundRPCError(err) {
 			return 0, nil, false, repository.ErrBlockNotFound
 		}
 		return 0, nil, false, err

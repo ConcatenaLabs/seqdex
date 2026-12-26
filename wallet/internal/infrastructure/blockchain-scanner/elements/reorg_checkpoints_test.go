@@ -392,7 +392,7 @@ func TestLegacyHeightOnlyCheckpointsBackwardCompatibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := loadCheckpoints(legacyFile)
-	if got["acctA"] != (checkpoint{Height: 190500, Hash: ""}) || got["acctB"] != (checkpoint{Height: 42, Hash: ""}) {
+	if got["acctA"].Height != 190500 || got["acctA"].Hash != "" || got["acctB"].Height != 42 || got["acctB"].Hash != "" {
 		t.Fatalf("legacy load mismatch: %+v", got)
 	}
 	if h := resumeHeight(got, "acctA", 1000); h != 190500-checkpointMargin {
@@ -404,7 +404,7 @@ func TestLegacyHeightOnlyCheckpointsBackwardCompatibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	mixed := loadCheckpoints(mixedFile)
-	if mixed["legacy"] != (checkpoint{Height: 500}) || mixed["v2"] != (checkpoint{Height: 600, Hash: "abcd"}) {
+	if mixed["legacy"].Height != 500 || mixed["legacy"].Hash != "" || mixed["v2"].Height != 600 || mixed["v2"].Hash != "abcd" {
 		t.Fatalf("mixed load mismatch: %+v", mixed)
 	}
 }
@@ -565,5 +565,376 @@ func TestCheckTxReorgStatusClassifications(t *testing.T) {
 	evicted, err = svc.CheckTxReorgStatus(ctx, "tx7")
 	if err == nil || evicted {
 		t.Fatalf("missing confirmations field with blockhash must be error, not eviction: evicted=%v err=%v", evicted, err)
+	}
+}
+
+func TestOfflineDeepReorgBeyond1000BlocksAndForgottenBranchFallback(t *testing.T) {
+	// Build a 1,300-block chain so a 1,200-block reorg (fork at 100) exceeds 1,000 blocks.
+	node := newReorgNodeRPC(1300, nil)
+	savedTipHash := node.activeHash(1300)
+	anchor50 := checkpointAnchor{Height: 50, Hash: node.activeHash(50)}
+	anchor96 := checkpointAnchor{Height: 96, Hash: node.activeHash(96)}
+	anchor200 := checkpointAnchor{Height: 200, Hash: node.activeHash(200)}
+	anchor1000 := checkpointAnchor{Height: 1000, Hash: node.activeHash(1000)}
+
+	// Reorg 1,200 blocks deep (fork at height 100).
+	node.reorgTo(100, 1305, "deep-branch", nil)
+
+	srv := httptest.NewServer(http.HandlerFunc(node.handler))
+	defer srv.Close()
+
+	rawSvc, err := NewElementsScanner(ServiceArgs{RpcAddr: srv.URL, Network: "regtest"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := rawSvc.(*service)
+	defer svc.Stop()
+
+	// 1. Node knows the orphaned branch: must walk past 1,000 blocks to true fork 100.
+	saved := checkpoint{Height: 1301, Hash: savedTipHash}
+	plan := svc.resolveResume(0, saved, true)
+	if !plan.hasStartupReorg || plan.forkHeight != 100 || plan.resumeHeight != 101 {
+		t.Fatalf("known 1,200-block offline reorg: got %+v, want fork=100 resume=101", plan)
+	}
+
+	// 2. Reorg deeper than account birthday (known branch): must still walk to true fork 100
+	// so any transaction re-mined below birthday 250 on the replacement branch is never missed.
+	planBirth := svc.resolveResume(250, saved, true)
+	if !planBirth.hasStartupReorg || planBirth.forkHeight != 100 || planBirth.resumeHeight != 101 {
+		t.Fatalf("offline reorg past birthday 250 (known branch): got %+v, want fork=100 resume=101", planBirth)
+	}
+
+	// 3. Node forgets orphaned branch: delete orphaned blocks from node.byHash.
+	node.mu.Lock()
+	for hash, blk := range node.byHash {
+		if !blk.active {
+			delete(node.byHash, hash)
+		}
+	}
+	node.mu.Unlock()
+
+	// 3a. With persisted anchors: resumes from highest active anchor (96 -> resume 97), never 1301-1000.
+	savedWithAnchors := checkpoint{
+		Height:  1301,
+		Hash:    savedTipHash,
+		Anchors: []checkpointAnchor{anchor50, anchor96, anchor200, anchor1000},
+	}
+	planAnchors := svc.resolveResume(0, savedWithAnchors, true)
+	if !planAnchors.hasStartupReorg || planAnchors.forkHeight != 96 || planAnchors.resumeHeight != 97 {
+		t.Fatalf("forgotten branch with anchors: got %+v, want fork=96 resume=97", planAnchors)
+	}
+
+	// 3b. Without persisted anchors: falls back to account birthday (150), NEVER 1301-1000=301.
+	planNoAnchors := svc.resolveResume(150, saved, true)
+	if !planNoAnchors.hasStartupReorg || planNoAnchors.forkHeight != 149 || planNoAnchors.resumeHeight != 150 {
+		t.Fatalf("forgotten branch without anchors: got %+v, want fork=149 resume=150", planNoAnchors)
+	}
+
+	// 3c. Transient RPC error while checking anchors must defer (fail closed).
+	var headerCalls atomic.Int32
+	flakySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string        `json:"method"`
+			Params []interface{} `json:"params"`
+			ID     interface{}   `json:"id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Method == "getblockchaininfo" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"blocks": 1305}, "id": req.ID})
+			return
+		}
+		if req.Method == "getblockhash" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": node.activeHash(0), "id": req.ID})
+			return
+		}
+		if req.Method == "getblockheader" {
+			if headerCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"result":null,"error":{"code":-5,"message":"Block not found"}}`))
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("Work queue depth exceeded"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer flakySrv.Close()
+
+	rawFlaky, err := NewElementsScanner(ServiceArgs{RpcAddr: flakySrv.URL, Network: "regtest"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcFlaky := rawFlaky.(*service)
+	defer svcFlaky.Stop()
+
+	planDeferred := svcFlaky.resolveResume(0, savedWithAnchors, true)
+	if planDeferred.hasStartupReorg || planDeferred.resumeHeight != 1301 || planDeferred.lastBlockHash == nil || planDeferred.lastBlockHash.String() != savedTipHash {
+		t.Fatalf("transient error during anchor fallback must defer without false rollback: %+v", planDeferred)
+	}
+}
+
+func TestBlockOnActiveChainNonMinus5NotFoundIsTransientError(t *testing.T) {
+	var mode atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+			ID     any    `json:"id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Method == "getblockchaininfo" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"blocks": 10}, "id": req.ID})
+			return
+		}
+		if req.Method == "getblockhash" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": chainhash.Hash{1}.String(), "id": req.ID})
+			return
+		}
+		switch mode.Load() {
+		case 0: // HTTP 404 Not Found from proxy (no RPC code -5) -> must be transient error!
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("404 page not found"))
+		case 1: // RPC -32601 Method not found -> must be transient error!
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"result":null,"error":{"code":-32601,"message":"Method not found"}}`))
+		case 2: // Genuine RPC -5 Block not found -> ErrBlockNotFound
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"result":null,"error":{"code":-5,"message":"Block not found"}}`))
+		}
+	}))
+	defer srv.Close()
+
+	rawSvc, err := NewElementsScanner(ServiceArgs{RpcAddr: srv.URL, Network: "regtest"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := rawSvc.(*service)
+	defer svc.Stop()
+
+	ctx := context.Background()
+	h := chainhash.Hash{2}.String()
+
+	mode.Store(0)
+	if onChain, err := svc.IsBlockOnActiveChain(ctx, h); err == nil || onChain {
+		t.Fatalf("HTTP 404 must be transient error, got onChain=%v err=%v", onChain, err)
+	}
+	mode.Store(1)
+	if onChain, err := svc.IsBlockOnActiveChain(ctx, h); err == nil || onChain {
+		t.Fatalf("RPC -32601 Method not found must be transient error, got onChain=%v err=%v", onChain, err)
+	}
+	mode.Store(2)
+	if onChain, err := svc.IsBlockOnActiveChain(ctx, h); err != nil || onChain {
+		t.Fatalf("RPC -5 Block not found must return (false, nil), got onChain=%v err=%v", onChain, err)
+	}
+}
+
+func TestHashlessCheckpointWithPersistedAnchorsDetectsDeepOfflineReorg(t *testing.T) {
+	node := newReorgNodeRPC(1300, nil)
+	anchor500 := checkpointAnchor{Height: 500, Hash: node.activeHash(500)}
+	anchor960 := checkpointAnchor{Height: 960, Hash: node.activeHash(960)}
+
+	// Reorg back to height 500 (fork at 500) so anchor 960 is orphaned while 500 is active.
+	node.reorgTo(500, 1305, "hashless-reorg", nil)
+
+	srv := httptest.NewServer(http.HandlerFunc(node.handler))
+	defer srv.Close()
+
+	rawSvc, err := NewElementsScanner(ServiceArgs{RpcAddr: srv.URL, Network: "regtest"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := rawSvc.(*service)
+	defer svc.Stop()
+
+	// Checkpoint has empty Hash (e.g. clamped to a height whose predecessor was pruned)
+	// alongside older retained anchors.
+	saved := checkpoint{
+		Height:  1001,
+		Hash:    "",
+		Anchors: []checkpointAnchor{anchor500, anchor960},
+	}
+
+	// 1. Known orphaned branch from anchor 960: walks back to exact fork 500.
+	plan := svc.resolveResume(0, saved, true)
+	if !plan.hasStartupReorg || plan.forkHeight != 500 || plan.resumeHeight != 501 {
+		t.Fatalf("hashless checkpoint with orphaned anchor (known branch): got %+v, want fork=500 resume=501", plan)
+	}
+
+	// 2. Forgotten orphaned branch: binary searches anchors below 960 and resumes at 501 (fork 500).
+	node.mu.Lock()
+	for hash, blk := range node.byHash {
+		if !blk.active {
+			delete(node.byHash, hash)
+		}
+	}
+	node.mu.Unlock()
+	planForgotten := svc.resolveResume(0, saved, true)
+	if !planForgotten.hasStartupReorg || planForgotten.forkHeight != 500 || planForgotten.resumeHeight != 501 {
+		t.Fatalf("hashless checkpoint with orphaned anchor (forgotten branch): got %+v, want fork=500 resume=501", planForgotten)
+	}
+
+	// 3. When highest anchor is STILL active (at 500), never skip unhashed gap (501..988).
+	savedActiveTop := checkpoint{
+		Height:  1001,
+		Hash:    "",
+		Anchors: []checkpointAnchor{anchor500},
+	}
+	planActive := svc.resolveResume(0, savedActiveTop, true)
+	if planActive.hasStartupReorg {
+		t.Fatalf("unexpected startup reorg when top anchor is active: %+v", planActive)
+	}
+	if planActive.resumeHeight != 501 {
+		t.Fatalf("hashless checkpoint with active top anchor 500 must resume at 501 (not 1001-12=989), got %d", planActive.resumeHeight)
+	}
+
+	// 4. Transient RPC error validating a nearby top anchor (999, within 12 blocks of 1001)
+	// must keep the deferred plan at 1000 with the orphaned anchor hash, never clamping to
+	// 1001-12=989 with the replacement chain's hash at 988.
+	orphaned999 := chainhash.DoubleHashH([]byte("orphaned-999")).String()
+	savedNearbyOrphan := checkpoint{
+		Height: 1001,
+		Hash:   "",
+		Anchors: []checkpointAnchor{
+			anchor500,
+			{Height: 999, Hash: orphaned999},
+		},
+	}
+	node.failHeaderOnce.Store(1)
+	planDeferred := svc.resolveResume(0, savedNearbyOrphan, true)
+	if planDeferred.hasStartupReorg || !planDeferred.deferred {
+		t.Fatalf("expected deferred plan on transient RPC error, got %+v", planDeferred)
+	}
+	if planDeferred.resumeHeight != 1000 || planDeferred.lastBlockHash == nil || planDeferred.lastBlockHash.String() != orphaned999 {
+		t.Fatalf("transient error overwrote deferred anchor: got height=%d hash=%v, want height=1000 hash=%s",
+			planDeferred.resumeHeight, planDeferred.lastBlockHash, orphaned999)
+	}
+}
+
+func TestFailedWriteWatermarkRetainsPredecessorHashAfterPruning(t *testing.T) {
+	sc := &scannerService{
+		svc:  &fakeSvc{low: 2500},
+		lock: &sync.RWMutex{},
+	}
+	prev1000 := chainhash.DoubleHashH([]byte("block 1000"))
+	sc.recordQueuedReport(1001, &prev1000)
+	wm := sc.beginReport(1001)
+	sc.ackMu.Lock()
+	sc.pendingUtxos = append(sc.pendingUtxos, wm)
+	sc.ackMu.Unlock()
+	sc.finishReport()
+	// DB write fails at height 1001 while scanner moves on to 2500 (pruning scannedHashes[1000]).
+	sc.acknowledgeUtxos(fmt.Errorf("disk full"))
+
+	cp, ok := sc.checkpoint()
+	if !ok {
+		t.Fatal("expected checkpoint")
+	}
+	if cp.Height != 1001 || cp.Hash != prev1000.String() {
+		t.Fatalf("checkpoint = %+v, want height 1001 hash %s", cp, prev1000.String())
+	}
+}
+
+// Restarting partway through a post-reorg rescan below the account's birthday
+// must resume the below-birthday rescan instead of clamping back up to birthday
+// and skipping replacement blocks between the saved checkpoint and birthday.
+func TestBelowBirthdayRescanPreservedAcrossRestart(t *testing.T) {
+	node := newReorgNodeRPC(500, nil)
+	srv := httptest.NewServer(http.HandlerFunc(node.handler))
+	defer srv.Close()
+
+	rawSvc, err := NewElementsScanner(ServiceArgs{RpcAddr: srv.URL, Network: "regtest"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := rawSvc.(*service)
+	defer svc.Stop()
+
+	const birthday = uint32(400)
+
+	// 1. Mid-rescan checkpoint at height 250 (< birthday 400) with BelowBirthday=true.
+	savedMid := checkpoint{
+		Height:        250,
+		Hash:          node.activeHash(249),
+		BelowBirthday: true,
+	}
+	planMid := svc.resolveResume(birthday, savedMid, true)
+	if planMid.hasStartupReorg {
+		t.Fatalf("unexpected startup reorg for active below-birthday checkpoint: %+v", planMid)
+	}
+	if planMid.resumeHeight != 250-checkpointMargin || !planMid.belowBirthday {
+		t.Fatalf("below-birthday restart got resume=%d belowBirthday=%v, want resume=%d belowBirthday=true",
+			planMid.resumeHeight, planMid.belowBirthday, 250-checkpointMargin)
+	}
+
+	// 2. Saved at height 0 with BelowBirthday=true must resume at 0 (not birthday).
+	savedGenesis := checkpoint{Height: 0, BelowBirthday: true}
+	planGenesis := svc.resolveResume(birthday, savedGenesis, true)
+	if planGenesis.resumeHeight != 0 || !planGenesis.belowBirthday {
+		t.Fatalf("below-birthday genesis checkpoint got %+v, want resume=0 belowBirthday=true", planGenesis)
+	}
+
+	// 3. ScannerService preserves BelowBirthday on checkpoint while low < birthday,
+	// honors it in startFor()/adoptBirthday(), and clears it once low >= birthday.
+	fake := &fakeSvc{low: 260}
+	sc := &scannerService{
+		svc:                 fake,
+		startingBlockHeight: 0, // late birthday adoption
+		resumeFrom:          planMid.resumeHeight,
+		belowBirthdayRescan: planMid.belowBirthday,
+		reorgChecked:        true,
+		lock:                &sync.RWMutex{},
+	}
+	sc.adoptBirthday(birthday, resumeHeightFor(savedMid.Height, birthday))
+	if got := sc.startFor(); got != 250-checkpointMargin {
+		t.Fatalf("startFor() after adoptBirthday = %d, want %d (must not jump to birthday %d)",
+			got, 250-checkpointMargin, birthday)
+	}
+	cpLow, ok := sc.checkpoint()
+	if !ok || cpLow.Height != 260 || !cpLow.BelowBirthday {
+		t.Fatalf("checkpoint below birthday = %+v (ok=%v), want height 260 BelowBirthday=true", cpLow, ok)
+	}
+
+	fake.low = 405 // crossed birthday 400
+	cpAbove, ok := sc.checkpoint()
+	if !ok || cpAbove.Height != 405 || cpAbove.BelowBirthday {
+		t.Fatalf("checkpoint above birthday = %+v (ok=%v), want height 405 BelowBirthday=false", cpAbove, ok)
+	}
+
+	// 4. A pending-reorg checkpoint clamped to a pre-reorg failed write (>= birthday)
+	// must NOT clear belowBirthdayRescan while rollback is still in flight.
+	fake2 := &fakeSvc{low: 250}
+	sc2 := &scannerService{
+		svc:                 fake2,
+		startingBlockHeight: 3000,
+		resumeFrom:          4988,
+		resumeLastHash:      &chainhash.Hash{9},
+		lock:                &sync.RWMutex{},
+	}
+	sc2.ackMu.Lock()
+	sc2.hasFailedHeight = true
+	sc2.failedReport = reportWatermark{height: 4500, prevHash: node.activeHash(450)}
+	sc2.pendingReorg = true
+	sc2.pendingReorgOrphaned = checkpoint{Height: 5001, Hash: node.activeHash(500)}
+	sc2.ackMu.Unlock()
+	sc2.noteLiveReorgRollback(2500)
+	// Saving during pending rollback reads failedReport (4500 >= 3000) without clearing flag.
+	_, _ = sc2.checkpoint()
+	sc2.clearPendingReorg(2499)
+	cpAfter, ok := sc2.checkpoint()
+	if !ok || !cpAfter.BelowBirthday {
+		t.Fatalf("pending-reorg failed write cleared belowBirthdayRescan prematurely: cp=%+v ok=%v", cpAfter, ok)
+	}
+	// noteLiveReorgRollback must also update resumeFrom/resumeLastHash so newly derived
+	// addresses do not start above the rescan with the stale pre-reorg hash.
+	if sc2.resumeFrom != 2500 || sc2.resumeLastHash != nil {
+		t.Fatalf("live reorg rollback left stale resumeFrom=%d resumeLastHash=%v", sc2.resumeFrom, sc2.resumeLastHash)
+	}
+
+	// 5. Pending startup reorg from a BelowBirthday checkpoint preserves BelowBirthday
+	// in pendingReorgOrphaned so a shutdown before rollback commits does not drop it.
+	node.reorgTo(200, 505, "startup-below-birth", nil)
+	planStartup := svc.resolveResume(birthday, savedMid, true)
+	if !planStartup.hasStartupReorg || !planStartup.orphanedBelowBirthday {
+		t.Fatalf("startup reorg from BelowBirthday checkpoint lost orphanedBelowBirthday: %+v", planStartup)
 	}
 }

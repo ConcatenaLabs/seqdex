@@ -29,16 +29,53 @@ type fakeChain struct {
 	onFilter  func(h uint32) // called, unlocked, as each block's filter is read
 }
 
+var (
+	hashCacheMu   sync.RWMutex
+	hashByHeight  = map[uint32]chainhash.Hash{}
+	heightByHash  = map[chainhash.Hash]uint32{}
+	hashCachedMax uint32
+)
+
+func ensureHashCache(maxH uint32) {
+	hashCacheMu.RLock()
+	if len(hashByHeight) > 0 && maxH <= hashCachedMax {
+		hashCacheMu.RUnlock()
+		return
+	}
+	hashCacheMu.RUnlock()
+
+	hashCacheMu.Lock()
+	defer hashCacheMu.Unlock()
+	start := uint32(0)
+	if len(hashByHeight) > 0 {
+		if maxH <= hashCachedMax {
+			return
+		}
+		start = hashCachedMax + 1
+	}
+	for h := start; h <= maxH; h++ {
+		x := chainhash.DoubleHashH([]byte(fmt.Sprintf("block %d", h)))
+		hashByHeight[h] = x
+		heightByHash[x] = h
+	}
+	hashCachedMax = maxH
+}
+
 func hashAt(h uint32) *chainhash.Hash {
-	x := chainhash.DoubleHashH([]byte(fmt.Sprintf("block %d", h)))
+	ensureHashCache(h)
+	hashCacheMu.RLock()
+	x := hashByHeight[h]
+	hashCacheMu.RUnlock()
 	return &x
 }
 
 func heightOf(c *fakeChain, hash *chainhash.Hash) uint32 {
-	for h := uint32(0); h <= c.tip; h++ {
-		if hashAt(h).IsEqual(hash) {
-			return h
-		}
+	ensureHashCache(c.tip)
+	hashCacheMu.RLock()
+	h, ok := heightByHash[*hash]
+	hashCacheMu.RUnlock()
+	if ok && h <= c.tip {
+		return h
 	}
 	return ^uint32(0)
 }

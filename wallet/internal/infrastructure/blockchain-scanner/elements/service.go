@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/ports"
+	"github.com/aejkcs50/seqdex/wallet/internal/infrastructure/blockchain-scanner/scanner"
 	"github.com/aejkcs50/seqdex/wallet/pkg/seqnet"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/vulpemventures/go-elements/address"
@@ -240,19 +242,25 @@ func (s *service) SaveCheckpoints() {
 // saved block hash is still on the active chain (or for legacy height-only checkpoints).
 const checkpointMargin = 12
 
-// startupFallbackHorizon is how far back startup falls back when an orphaned
-// checkpoint block is no longer known to the node.
-const startupFallbackHorizon = 1000
-
-// maxStartupReorgWalkback bounds parent-header walkback on startup.
-const maxStartupReorgWalkback = 100000
+// checkpointAnchor records an observed (height, block hash) pair kept along the
+// scanned chain so an offline reorg whose orphaned branch is no longer known to
+// the node can still locate the highest still-active anchor.
+type checkpointAnchor struct {
+	Height uint32 `json:"height"`
+	Hash   string `json:"hash"`
+}
 
 // checkpoint records an account's lowest unscanned height along with the block
-// hash of height-1 observed by the scanner. Legacy checkpoints.json files that
-// store plain uint32 heights unmarshal with an empty Hash.
+// hash of height-1 observed by the scanner and a sparse list of older anchors.
+// BelowBirthday is set while a post-reorg rescan is progressing below the
+// account's birthday so a restart resumes that rescan instead of jumping ahead
+// to the birthday. Legacy checkpoints.json files that store plain uint32 heights
+// unmarshal with empty Hash, nil Anchors, and BelowBirthday=false.
 type checkpoint struct {
-	Height uint32 `json:"height"`
-	Hash   string `json:"hash,omitempty"`
+	Height        uint32             `json:"height"`
+	Hash          string             `json:"hash,omitempty"`
+	Anchors       []checkpointAnchor `json:"anchors,omitempty"`
+	BelowBirthday bool               `json:"below_birthday,omitempty"`
 }
 
 func (c *checkpoint) UnmarshalJSON(data []byte) error {
@@ -260,6 +268,8 @@ func (c *checkpoint) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &h); err == nil {
 		c.Height = h
 		c.Hash = ""
+		c.Anchors = nil
+		c.BelowBirthday = false
 		return nil
 	}
 	type alias checkpoint
@@ -280,13 +290,18 @@ type heightForgetter interface {
 }
 
 type resumePlan struct {
-	resumeHeight    uint32
-	lastBlockHash   *chainhash.Hash
-	hasStartupReorg bool
-	forkHeight      uint32
-	orphanedHeight  uint32
-	orphanedHash    string
-	reorgChecked    bool
+	resumeHeight          uint32
+	lastBlockHash         *chainhash.Hash
+	hasStartupReorg       bool
+	deferred              bool
+	belowBirthday         bool
+	forkHeight            uint32
+	orphanedHeight        uint32
+	orphanedHash          string
+	orphanedAnchors       []checkpointAnchor
+	orphanedBelowBirthday bool
+	seedAnchors           []scanner.BlockAnchor
+	reorgChecked          bool
 }
 
 func loadCheckpoints(path string) map[string]checkpoint {
@@ -492,44 +507,194 @@ func (s *service) startupContext() (context.Context, context.CancelFunc) {
 	return ctx, cancel
 }
 
+func decodeAnchorsBelow(anchors []checkpointAnchor, upperBound uint32) []scanner.BlockAnchor {
+	if len(anchors) == 0 || upperBound == 0 {
+		return nil
+	}
+	out := make([]scanner.BlockAnchor, 0, len(anchors))
+	for _, a := range anchors {
+		if a.Height >= upperBound || a.Hash == "" {
+			continue
+		}
+		h, err := chainhash.NewHashFromStr(a.Hash)
+		if err != nil {
+			continue
+		}
+		out = append(out, scanner.BlockAnchor{Height: a.Height, Hash: *h})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Height < out[j].Height })
+	return out
+}
+
+func (s *service) isAnchorOnActiveChain(ctx context.Context, anchor scanner.BlockAnchor) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if ac, ok := s.headersRepo.(activeChainReader); ok {
+		height, _, onChain, err := ac.BlockOnActiveChain(ctx, anchor.Hash)
+		if err != nil {
+			if errors.Is(err, repository.ErrBlockNotFound) {
+				return false, nil
+			}
+			return false, err
+		}
+		return onChain && height == anchor.Height, nil
+	}
+	activeHash, err := s.headersRepo.GetBlockHashByHeight(ctx, anchor.Height)
+	if err != nil {
+		if errors.Is(err, repository.ErrBlockNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return activeHash != nil && activeHash.IsEqual(&anchor.Hash), nil
+}
+
+func resumeFloorFor(birth uint32, belowBirthday bool) uint32 {
+	if belowBirthday {
+		return 0
+	}
+	return birth
+}
+
 func (s *service) resolveResume(birth uint32, saved checkpoint, hasSaved bool) resumePlan {
-	if !hasSaved || saved.Height == 0 {
+	if !hasSaved {
 		return resumePlan{resumeHeight: birth}
 	}
-	if saved.Hash == "" || s.headersRepo == nil {
-		return resumePlan{resumeHeight: resumeHeightFor(saved.Height, birth)}
+	if saved.Height == 0 {
+		if saved.BelowBirthday {
+			return resumePlan{resumeHeight: 0, belowBirthday: true, reorgChecked: true}
+		}
+		return resumePlan{resumeHeight: birth}
+	}
+	floor := resumeFloorFor(birth, saved.BelowBirthday)
+	if s.headersRepo == nil {
+		resume := resumeHeightFor(saved.Height, floor)
+		return resumePlan{
+			resumeHeight:  resume,
+			belowBirthday: saved.BelowBirthday && (birth == 0 || resume < birth),
+		}
+	}
+	if saved.Hash == "" {
+		if len(saved.Anchors) == 0 {
+			resume := resumeHeightFor(saved.Height, floor)
+			return resumePlan{
+				resumeHeight:  resume,
+				belowBirthday: saved.BelowBirthday && (birth == 0 || resume < birth),
+			}
+		}
+		return s.resolveResumeFromAnchorsOnly(birth, saved)
 	}
 	savedHash, err := chainhash.NewHashFromStr(saved.Hash)
 	if err != nil {
-		return resumePlan{resumeHeight: resumeHeightFor(saved.Height, birth)}
+		if len(saved.Anchors) > 0 {
+			return s.resolveResumeFromAnchorsOnly(birth, saved)
+		}
+		resume := resumeHeightFor(saved.Height, floor)
+		return resumePlan{
+			resumeHeight:  resume,
+			belowBirthday: saved.BelowBirthday && (birth == 0 || resume < birth),
+		}
 	}
+	return s.resolveResumeFromHash(birth, saved.Height, savedHash, saved.Hash, saved.Anchors, saved.BelowBirthday, true)
+}
 
+// resolveResumeFromAnchorsOnly validates persisted anchors when a checkpoint has
+// no tip Hash (e.g. a legacy/clamped checkpoint that still carries anchors). It
+// verifies the highest anchor below saved.Height: if orphaned, it walks back or
+// binary-searches older anchors (falling back to birthday); if active, it resumes
+// no higher than top.Height+1 so no unverified gap above top is ever skipped.
+func (s *service) resolveResumeFromAnchorsOnly(birth uint32, saved checkpoint) resumePlan {
+	floor := resumeFloorFor(birth, saved.BelowBirthday)
+	all := decodeAnchorsBelow(saved.Anchors, saved.Height)
+	if len(all) == 0 {
+		resume := resumeHeightFor(saved.Height, floor)
+		return resumePlan{
+			resumeHeight:  resume,
+			belowBirthday: saved.BelowBirthday && (birth == 0 || resume < birth),
+		}
+	}
+	top := all[len(all)-1]
+	topHash := top.Hash
+	plan := s.resolveResumeFromHash(birth, top.Height+1, &topHash, topHash.String(), saved.Anchors, saved.BelowBirthday, false)
+	if plan.hasStartupReorg || plan.deferred {
+		return plan
+	}
+	// Top anchor is confirmed active: never jump past top.Height+1 (the gap
+	// between top.Height+1 and saved.Height-1 has no saved hash), while still
+	// preserving the normal 12-block margin when top is close to saved.Height.
+	normalResume := resumeHeightFor(saved.Height, floor)
+	if plan.resumeHeight > normalResume {
+		if normalResume > 0 {
+			ctx, cancel := s.startupContext()
+			defer cancel()
+			h, herr := s.headersRepo.GetBlockHashByHeight(ctx, normalResume-1)
+			if herr != nil {
+				cp := topHash
+				return resumePlan{
+					resumeHeight:  top.Height + 1,
+					lastBlockHash: &cp,
+					deferred:      true,
+					belowBirthday: saved.BelowBirthday && (birth == 0 || top.Height+1 < birth),
+					seedAnchors:   decodeAnchorsBelow(saved.Anchors, top.Height+1),
+					reorgChecked:  true,
+				}
+			}
+			stillActive, verr := s.isAnchorOnActiveChain(ctx, top)
+			if verr != nil || !stillActive {
+				cp := topHash
+				return resumePlan{
+					resumeHeight:  top.Height + 1,
+					lastBlockHash: &cp,
+					deferred:      true,
+					belowBirthday: saved.BelowBirthday && (birth == 0 || top.Height+1 < birth),
+					seedAnchors:   decodeAnchorsBelow(saved.Anchors, top.Height+1),
+					reorgChecked:  true,
+				}
+			}
+			plan.lastBlockHash = h
+		} else {
+			plan.lastBlockHash = nil
+		}
+		plan.resumeHeight = normalResume
+		plan.seedAnchors = decodeAnchorsBelow(saved.Anchors, plan.resumeHeight)
+	}
+	if plan.resumeHeight < floor {
+		plan.resumeHeight = floor
+		plan.lastBlockHash = nil
+		plan.seedAnchors = decodeAnchorsBelow(saved.Anchors, floor)
+	}
+	plan.belowBirthday = saved.BelowBirthday && (birth == 0 || plan.resumeHeight < birth)
+	return plan
+}
+
+func (s *service) resolveResumeFromHash(
+	birth uint32, savedHeight uint32, savedHash *chainhash.Hash, savedHashStr string,
+	savedAnchors []checkpointAnchor, savedBelowBirthday bool, applyMarginOnActive bool,
+) resumePlan {
 	ctx, cancel := s.startupContext()
 	defer cancel()
 
-	onChainPlan := func() resumePlan {
-		resume := resumeHeightFor(saved.Height, birth)
-		var parentHash *chainhash.Hash
-		if resume > 0 {
-			if h, herr := s.headersRepo.GetBlockHashByHeight(ctx, resume-1); herr == nil {
-				parentHash = h
-			}
-		}
+	floor := resumeFloorFor(birth, savedBelowBirthday)
+	birthdayFloor := floor
+	if birthdayFloor > savedHeight {
+		birthdayFloor = savedHeight
+	}
+	genesisPlan := func() resumePlan {
 		return resumePlan{
-			resumeHeight:  resume,
-			lastBlockHash: parentHash,
-			reorgChecked:  true,
+			resumeHeight:    0,
+			hasStartupReorg: true,
+			belowBirthday:   true,
+			forkHeight:      0,
+			orphanedHeight:        savedHeight,
+			orphanedHash:          savedHashStr,
+			orphanedAnchors:       savedAnchors,
+			orphanedBelowBirthday: savedBelowBirthday,
+			reorgChecked:    true,
 		}
 	}
-	fallbackPlan := func(lowestProvenOrphan uint32) resumePlan {
-		fb := uint32(0)
-		base := saved.Height
-		if lowestProvenOrphan < base {
-			base = lowestProvenOrphan
-		}
-		if base > startupFallbackHorizon {
-			fb = base - startupFallbackHorizon
-		}
+	birthdayFallbackPlan := func() resumePlan {
+		fb := birthdayFloor
 		fbFork := uint32(0)
 		if fb > 0 {
 			fbFork = fb - 1
@@ -537,25 +702,114 @@ func (s *service) resolveResume(birth uint32, saved checkpoint, hasSaved bool) r
 		return resumePlan{
 			resumeHeight:    fb,
 			hasStartupReorg: true,
+			belowBirthday:   birth == 0 || fb < birth,
 			forkHeight:      fbFork,
-			orphanedHeight:  saved.Height,
-			orphanedHash:    saved.Hash,
+			orphanedHeight:        savedHeight,
+			orphanedHash:          savedHashStr,
+			orphanedAnchors:       savedAnchors,
+			orphanedBelowBirthday: savedBelowBirthday,
+			seedAnchors:     decodeAnchorsBelow(savedAnchors, fb),
 			reorgChecked:    true,
 		}
 	}
 	deferredPlan := func() resumePlan {
+		cp := *savedHash
 		return resumePlan{
-			resumeHeight:  saved.Height,
-			lastBlockHash: savedHash,
+			resumeHeight:  savedHeight,
+			lastBlockHash: &cp,
+			deferred:      true,
+			belowBirthday: savedBelowBirthday && (birth == 0 || savedHeight < birth),
+			seedAnchors:   decodeAnchorsBelow(savedAnchors, savedHeight),
 			reorgChecked:  true,
 		}
 	}
+	onChainPlan := func() resumePlan {
+		resume := savedHeight
+		var parentHash *chainhash.Hash
+		if applyMarginOnActive {
+			resume = resumeHeightFor(savedHeight, floor)
+		} else if resume < floor {
+			resume = floor
+		}
+		if resume == savedHeight && savedHeight > 0 {
+			cp := *savedHash
+			parentHash = &cp
+		} else if resume > 0 {
+			h, herr := s.headersRepo.GetBlockHashByHeight(ctx, resume-1)
+			if herr != nil {
+				return deferredPlan()
+			}
+			// Revalidate that savedHash is still on the active chain after
+			// fetching resume-1 so a reorg between the two RPC calls cannot
+			// silently replace savedHash with a new-branch hash.
+			stillActive, verr := s.isAnchorOnActiveChain(ctx, scanner.BlockAnchor{
+				Height: savedHeight - 1,
+				Hash:   *savedHash,
+			})
+			if verr != nil || !stillActive {
+				return deferredPlan()
+			}
+			parentHash = h
+		}
+		return resumePlan{
+			resumeHeight:  resume,
+			lastBlockHash: parentHash,
+			belowBirthday: savedBelowBirthday && (birth == 0 || resume < birth),
+			seedAnchors:   decodeAnchorsBelow(savedAnchors, resume),
+			reorgChecked:  true,
+		}
+	}
+	fallbackPlan := func(upperBound uint32) resumePlan {
+		if f, ok := s.headersRepo.(heightForgetter); ok {
+			f.ForgetHeights()
+		}
+		candidates := decodeAnchorsBelow(savedAnchors, upperBound)
+		lo, hi := 0, len(candidates)-1
+		best := -1
+		for lo <= hi {
+			mid := lo + (hi-lo)/2
+			onChain, cerr := s.isAnchorOnActiveChain(ctx, candidates[mid])
+			if cerr != nil {
+				return deferredPlan()
+			}
+			if onChain {
+				best = mid
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+		if best >= 0 {
+			a := candidates[best]
+			forkHash := a.Hash
+			resume := a.Height + 1
+			return resumePlan{
+				resumeHeight:    resume,
+				lastBlockHash:   &forkHash,
+				hasStartupReorg: true,
+				belowBirthday:   birth == 0 || resume < birth,
+				forkHeight:      a.Height,
+				orphanedHeight:        savedHeight,
+				orphanedHash:          savedHashStr,
+				orphanedAnchors:       savedAnchors,
+				orphanedBelowBirthday: savedBelowBirthday,
+				seedAnchors:     decodeAnchorsBelow(savedAnchors, resume),
+				reorgChecked:    true,
+			}
+		}
+		if birthdayFloor > 0 && upperBound > birthdayFloor &&
+			(len(candidates) == 0 || candidates[0].Height > birthdayFloor) {
+			return birthdayFallbackPlan()
+		}
+		return genesisPlan()
+	}
 
+	var zeroHash chainhash.Hash
 	if ac, ok := s.headersRepo.(activeChainReader); ok {
 		h, prev, onChain, aerr := ac.BlockOnActiveChain(ctx, *savedHash)
 		if aerr != nil {
 			if errors.Is(aerr, repository.ErrBlockNotFound) {
-				return fallbackPlan(saved.Height)
+				return fallbackPlan(savedHeight - 1)
 			}
 			return deferredPlan()
 		}
@@ -565,19 +819,22 @@ func (s *service) resolveResume(birth uint32, saved checkpoint, hasSaved bool) r
 		if f, ok := s.headersRepo.(heightForgetter); ok {
 			f.ForgetHeights()
 		}
+		if h >= savedHeight {
+			return fallbackPlan(savedHeight - 1)
+		}
+		if h == 0 {
+			return genesisPlan()
+		}
 		cur := prev
+		curHash := *savedHash
 		prevHeight := h
 		lowestOrphan := h
-		for steps := 0; steps < maxStartupReorgWalkback; steps++ {
-			if cur == nil || prevHeight == 0 {
-				return resumePlan{
-					resumeHeight:    0,
-					hasStartupReorg: true,
-					forkHeight:      0,
-					orphanedHeight:  saved.Height,
-					orphanedHash:    saved.Hash,
-					reorgChecked:    true,
-				}
+		for {
+			if cerr := ctx.Err(); cerr != nil {
+				return deferredPlan()
+			}
+			if cur == nil || cur.IsEqual(&zeroHash) || cur.IsEqual(&curHash) {
+				return fallbackPlan(lowestOrphan)
 			}
 			ch, nextPrev, chOnChain, cerr := ac.BlockOnActiveChain(ctx, *cur)
 			if cerr != nil {
@@ -589,91 +846,108 @@ func (s *service) resolveResume(birth uint32, saved checkpoint, hasSaved bool) r
 			if ch >= prevHeight {
 				return fallbackPlan(lowestOrphan)
 			}
-			prevHeight = ch
 			if chOnChain {
 				forkHash := *cur
+				resume := ch + 1
 				return resumePlan{
-					resumeHeight:    ch + 1,
+					resumeHeight:    resume,
 					lastBlockHash:   &forkHash,
 					hasStartupReorg: true,
+					belowBirthday:   birth == 0 || resume < birth,
 					forkHeight:      ch,
-					orphanedHeight:  saved.Height,
-					orphanedHash:    saved.Hash,
+					orphanedHeight:        savedHeight,
+					orphanedHash:          savedHashStr,
+					orphanedAnchors:       savedAnchors,
+					orphanedBelowBirthday: savedBelowBirthday,
+					seedAnchors:     decodeAnchorsBelow(savedAnchors, resume),
 					reorgChecked:    true,
 				}
 			}
+			prevHeight = ch
 			if ch < lowestOrphan {
 				lowestOrphan = ch
 			}
+			if ch == 0 {
+				return genesisPlan()
+			}
+			curHash = *cur
 			cur = nextPrev
 		}
-		return fallbackPlan(lowestOrphan)
 	}
 
 	// Fallback when headersRepo does not implement activeChainReader.
 	cur := *savedHash
 	var prevHeight uint32
 	hasPrevHeight := false
-	lowestOrphan := saved.Height
-	for steps := 0; steps <= maxStartupReorgWalkback; steps++ {
+	lowestOrphan := savedHeight
+	for steps := uint32(0); ; steps++ {
+		if cerr := ctx.Err(); cerr != nil {
+			return deferredPlan()
+		}
 		hdr, herr := s.headersRepo.GetBlockHeader(ctx, cur)
 		if herr != nil {
 			if errors.Is(herr, repository.ErrBlockNotFound) {
+				if steps == 0 {
+					return fallbackPlan(savedHeight - 1)
+				}
 				return fallbackPlan(lowestOrphan)
 			}
 			return deferredPlan()
 		}
 		if hdr == nil {
+			if steps == 0 {
+				return fallbackPlan(savedHeight - 1)
+			}
 			return fallbackPlan(lowestOrphan)
 		}
 		if hasPrevHeight && hdr.Height >= prevHeight {
 			return fallbackPlan(lowestOrphan)
 		}
-		prevHeight, hasPrevHeight = hdr.Height, true
 		activeHash, cerr := s.headersRepo.GetBlockHashByHeight(ctx, hdr.Height)
 		if cerr != nil && !errors.Is(cerr, repository.ErrBlockNotFound) {
 			return deferredPlan()
 		}
-		if cerr == nil && activeHash.IsEqual(&cur) {
+		if cerr == nil && activeHash != nil && activeHash.IsEqual(&cur) {
 			if steps == 0 {
 				return onChainPlan()
 			}
 			forkHash := cur
+			resume := hdr.Height + 1
 			return resumePlan{
-				resumeHeight:    hdr.Height + 1,
+				resumeHeight:    resume,
 				lastBlockHash:   &forkHash,
 				hasStartupReorg: true,
+				belowBirthday:   birth == 0 || resume < birth,
 				forkHeight:      hdr.Height,
-				orphanedHeight:  saved.Height,
-				orphanedHash:    saved.Hash,
+				orphanedHeight:        savedHeight,
+				orphanedHash:          savedHashStr,
+				orphanedAnchors:       savedAnchors,
+				orphanedBelowBirthday: savedBelowBirthday,
+				seedAnchors:     decodeAnchorsBelow(savedAnchors, resume),
 				reorgChecked:    true,
 			}
-		}
-		if hdr.Height < lowestOrphan {
-			lowestOrphan = hdr.Height
 		}
 		if steps == 0 {
 			if f, ok := s.headersRepo.(heightForgetter); ok {
 				f.ForgetHeights()
 			}
-		}
-		if hdr.Height == 0 {
-			return resumePlan{
-				resumeHeight:    0,
-				hasStartupReorg: true,
-				forkHeight:      0,
-				orphanedHeight:  saved.Height,
-				orphanedHash:    saved.Hash,
-				reorgChecked:    true,
+			if hdr.Height >= savedHeight {
+				return fallbackPlan(savedHeight - 1)
 			}
 		}
+		prevHeight, hasPrevHeight = hdr.Height, true
+		if hdr.Height < lowestOrphan {
+			lowestOrphan = hdr.Height
+		}
+		if hdr.Height == 0 {
+			return genesisPlan()
+		}
 		prev, perr := chainhash.NewHash(hdr.PrevBlockHash)
-		if perr != nil {
+		if perr != nil || prev.IsEqual(&zeroHash) || prev.IsEqual(&cur) {
 			return fallbackPlan(lowestOrphan)
 		}
 		cur = *prev
 	}
-	return fallbackPlan(lowestOrphan)
 }
 
 func (s *service) GetUtxoChannel(accountName string) chan []*domain.Utxo {
