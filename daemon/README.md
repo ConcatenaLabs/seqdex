@@ -288,8 +288,12 @@ is one transaction moving both legs (delivery against payment;
 `pkg/restricted/dvp.go`, `internal/seqob/client/xdriver_restricted_dvp.go`):
 the maker names the coins it puts in, the taker confirms they are confirmed,
 explicit, distinct, and not owned by the taker's wallet or enclave, builds the
-trade, has the policy server check it (`POST /v1/check`), and signs its own
-non-enclave wallet inputs before sending the trade. Each side runs the same
+trade, has the policy server check it (`POST /v1/check`), and proves standard
+wallet control of its non-enclave inputs (via a signed unmineable
+proof-of-ownership transaction `dvp_pop_tx` when buying from a selling maker so
+the trade itself stays unsigned until the maker signs, or by signing its fee
+inputs when selling while holding back its enclave signatures). Each side runs
+the same
 whole-transaction check before signing (`restricted.CheckTrade`): version 2,
 lock time 0, and every input sequence final (`0xffffffff`), so no time-gated
 keyless refund (gated order, swap HTLC, or fee pot) or replaceable input can

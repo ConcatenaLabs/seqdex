@@ -819,7 +819,17 @@ func (e *dvpMockEnv) runSellerMakerHandshake(
 	if err != nil {
 		t.Fatalf("Genesis: %v", err)
 	}
-	for i, c := range u.Coins {
+	var popCoins []restricted.Coin
+	for _, c := range u.Coins {
+		if c.Asset != a {
+			popCoins = append(popCoins, c)
+		}
+	}
+	uPop, err := restricted.BuildDvPPopTx(popCoins, u.Txid())
+	if err != nil {
+		t.Fatalf("BuildDvPPopTx: %v", err)
+	}
+	for i, c := range uPop.Coins {
 		var k *btcec.PrivateKey
 		if bytes.Equal(c.Script, takerPaySPK) {
 			k = takerPayKey
@@ -827,18 +837,22 @@ func (e *dvpMockEnv) runSellerMakerHandshake(
 			k = takerFeeKey
 		}
 		if k != nil {
-			w, werr := restricted.SignStandardWalletInput(u, i, k, gen, txscript.SigHashAll)
+			w, werr := restricted.SignStandardWalletInput(uPop, i, k, gen, txscript.SigHashAll)
 			if werr != nil {
-				t.Fatalf("sign taker input %d: %v", i, werr)
+				t.Fatalf("sign taker pop input %d: %v", i, werr)
 			}
-			u.Tx.Inputs[i].Witness = w
+			uPop.Tx.Inputs[i].Witness = w
 		}
 	}
 	raw, err := u.Hex()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := sendXc(&XcMsg{Type: XcDvpTx, DvpTx: raw}, tc, tSend); err != nil {
+	rawPop, err := uPop.Hex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sendXc(&XcMsg{Type: XcDvpTx, DvpTx: raw, DvpPopTx: rawPop}, tc, tSend); err != nil {
 		t.Fatal(err)
 	}
 	sm, err := recvXcType(tRecv, tc, XcDvpSigned, 5*time.Second)

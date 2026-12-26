@@ -1689,8 +1689,175 @@ func TestMakerRestrictedDvPHardening139AndReturnScripts(t *testing.T) {
 		}
 	})
 
-	t.Run("selling_maker_refuses_forged_covenant_order_and_accepts_genuine_p2tr_keypath", func(t *testing.T) {
-		runSell := func(t *testing.T, forgedCov bool) (bool, error) {
+	t.Run("buying_maker_with_separate_pot_asset_accepts_honest_taker_fee_in_assetB", func(t *testing.T) {
+		e, maker, _ := newDvPHardeningEnv(t)
+		// Maker's local respend -pot-asset is e.feeHex (SEQ), while taker pays
+		// the trade fee in e.assetBHex (USDX), which the node also accepts!
+		e.rates[e.assetBHex] = 100_000_000
+		pay1 := strings.Repeat("91", 32)
+		takerSell := strings.Repeat("92", 32)
+		takerFeeB := strings.Repeat("93", 32)
+		paySPK := append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x91}, 20)...)
+		takerRecv := append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x92}, 20)...)
+		takerFeeKey, _ := btcec.NewPrivateKey()
+		takerFeeSPK := append([]byte{0x00, 0x14}, btcutil.Hash160(takerFeeKey.PubKey().SerializeCompressed())...)
+
+		payU := &dvpUTXO{txid: pay1, vout: 0, asset: e.assetBHex, value: 100_000_000, spkHex: hex.EncodeToString(paySPK), confirmations: 6, spendable: true}
+		e.chainUTXOs[pay1+":0"], e.walletUTXOs[pay1+":0"] = payU, payU
+		e.chainUTXOs[takerSell+":0"] = &dvpUTXO{txid: takerSell, vout: 0, asset: e.assetHex, value: 100, spkHex: hex.EncodeToString(e.takerEnc), confirmations: 6}
+		e.chainUTXOs[takerFeeB+":0"] = &dvpUTXO{txid: takerFeeB, vout: 0, asset: e.assetBHex, value: 1_000_000, spkHex: hex.EncodeToString(takerFeeSPK), confirmations: 6}
+
+		mk, _ := btcec.NewPrivateKey()
+		tk, _ := btcec.NewPrivateKey()
+		mc, _ := NewCrypter(mk, tk.PubKey())
+		tc, _ := NewCrypter(tk, mk.PubKey())
+		toMaker := make(chan []byte, 8)
+		toTaker := make(chan []byte, 8)
+		tSend := func(b []byte) error { toMaker <- b; return nil }
+		tRecv := chanRecv(toTaker)
+		mSend := func(b []byte) error { toTaker <- b; return nil }
+
+		d := &RestrictedDvP{
+			Party: maker, Crypter: mc, Value: 100, Price: 20_000_000,
+			AssetB: e.assetBHex, FeeAsset: e.feeHex, // local -pot-asset != AssetB!
+			RfaPerVb: 2, Wait: 50 * time.Millisecond, FinalityWait: 50 * time.Millisecond, MinAnchorDepth: 2,
+			Timing: XcTiming{Poll: 10 * time.Millisecond, TermsReqWait: 2 * time.Second},
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, merr := RunMakerRestrictedDvP(d, false, nil, toMaker, mSend)
+			done <- merr
+		}()
+		_ = sendXc(&XcMsg{Type: XcDvpRequest, TakerAID: e.takerAID, SeqAmount: 100}, tc, tSend)
+		cm, err := recvXcType(tRecv, tc, XcDvpCoins, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mChange, _ := hex.DecodeString(cm.DvpChange)
+		a, _ := restricted.ReverseHex(e.assetHex)
+		b, _ := restricted.ReverseHex(e.assetBHex)
+		u, err := restricted.BuildDvP(restricted.DvP{
+			Asset: a, Value: 100, AssetB: b, Price: 20_000_000,
+			SellerEnclave: e.takerEnc, BuyerEnclave: e.makerEnc, SellerRecv: takerRecv,
+			SellerCoins: []restricted.Coin{{Txid: takerSell, Vout: 0, Asset: a, Value: 100, Script: e.takerEnc}},
+			BuyerCoins:  []restricted.Coin{{Txid: pay1, Vout: 0, Asset: b, Value: 100_000_000, Script: paySPK}},
+			BuyerChange: mChange,
+			FeeCoins:    []restricted.Coin{{Txid: takerFeeB, Vout: 0, Asset: b, Value: 1_000_000, Script: takerFeeSPK}},
+			FeeAsset:    b, Fee: 3000, FeeChange: takerFeeSPK,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gen, _ := maker.Node.Genesis()
+		for i, c := range u.Coins {
+			if bytes.Equal(c.Script, takerFeeSPK) {
+				w, werr := restricted.SignStandardWalletInput(u, i, takerFeeKey, gen, txscript.SigHashAll)
+				if werr != nil {
+					t.Fatal(werr)
+				}
+				u.Tx.Inputs[i].Witness = w
+			}
+		}
+		raw, _ := u.Hex()
+		_ = sendXc(&XcMsg{Type: XcDvpTx, DvpTx: raw}, tc, tSend)
+		sm, rerr := recvXcType(tRecv, tc, XcDvpSigned, 2*time.Second)
+		if rerr != nil || sm.DvpTx == "" {
+			t.Fatalf("buying maker with separate -pot-asset must accept honest taker paying trade fee in AssetB: sm=%+v err=%v", sm, rerr)
+		}
+		if merr := <-done; !errors.Is(merr, ErrDvPPending) {
+			t.Fatalf("expected ErrDvPPending after signing, got %v", merr)
+		}
+	})
+
+	t.Run("buying_taker_sends_unsigned_u_plus_unmineable_dvp_pop_tx_no_free_option", func(t *testing.T) {
+		// End-to-end RunTakerRestrictedDvP(makerSells=true): verify XcDvpTx
+		// carries a 100% UNSIGNED live u alongside a signed unmineable u_pop
+		// (Locktime=0x7fffffff, Sequence=0xfffffffe), so a hostile selling
+		// maker replying XcFail obtains ZERO broadcastable signatures on u.
+		e, _, taker := newDvPHardeningEnv(t)
+		makerSellTx := strings.Repeat("a8", 32)
+		takerPayTx := strings.Repeat("a9", 32)
+		takerFeeTx := strings.Repeat("aa", 32)
+		takerPayKey, _ := btcec.NewPrivateKey()
+		takerFeeKey, _ := btcec.NewPrivateKey()
+		takerPaySPK := hex.EncodeToString(append([]byte{0x51, 0x20}, schnorr.SerializePubKey(takerPayKey.PubKey())...))
+		takerFeeSPK := hex.EncodeToString(append([]byte{0x00, 0x14}, btcutil.Hash160(takerFeeKey.PubKey().SerializeCompressed())...))
+		e.walletKeys[takerPaySPK] = takerPayKey
+		e.walletKeys[takerFeeSPK] = takerFeeKey
+
+		e.chainUTXOs[makerSellTx+":0"] = &dvpUTXO{txid: makerSellTx, vout: 0, asset: e.assetHex, value: 100, spkHex: hex.EncodeToString(e.makerEnc), confirmations: 6}
+		payU := &dvpUTXO{txid: takerPayTx, vout: 0, asset: e.assetBHex, value: 50_000_000, spkHex: takerPaySPK, confirmations: 6, spendable: true}
+		feeU := &dvpUTXO{txid: takerFeeTx, vout: 0, asset: e.feeHex, value: 5_000_000, spkHex: takerFeeSPK, confirmations: 6, spendable: true}
+		e.chainUTXOs[takerPayTx+":0"], e.walletUTXOs[takerPayTx+":0"] = payU, payU
+		e.chainUTXOs[takerFeeTx+":0"], e.walletUTXOs[takerFeeTx+":0"] = feeU, feeU
+
+		mk, _ := btcec.NewPrivateKey()
+		tk, _ := btcec.NewPrivateKey()
+		mc, _ := NewCrypter(mk, tk.PubKey())
+		tc, _ := NewCrypter(tk, mk.PubKey())
+		toMaker := make(chan []byte, 8)
+		toTaker := make(chan []byte, 8)
+		tSend := func(b []byte) error { toMaker <- b; return nil }
+		tRecv := chanRecv(toTaker)
+		mRecv := chanRecv(toMaker)
+		mSend := func(b []byte) error { toTaker <- b; return nil }
+
+		makerRecv := append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x66}, 20)...)
+		var capturedMsg *XcMsg
+		makerDone := make(chan struct{})
+		go func() {
+			defer close(makerDone)
+			if _, err := recvXcType(mRecv, mc, XcDvpRequest, 2*time.Second); err != nil {
+				return
+			}
+			_ = sendXc(&XcMsg{Type: XcDvpCoins, DvpCoins: []restricted.Outpoint{{Txid: makerSellTx, Vout: 0}}}, mc, mSend)
+			m, err := recvXcType(mRecv, mc, XcDvpTx, 2*time.Second)
+			if err != nil {
+				return
+			}
+			capturedMsg = m
+			// Hostile selling maker aborts instead of signing!
+			sendXcFail(mc, mSend, "abort", "no deal")
+		}()
+
+		d := &RestrictedDvP{
+			Party: taker, Crypter: tc, Value: 100, Price: 20_000_000,
+			AssetB: e.assetBHex, FeeAsset: e.feeHex, RfaPerVb: 2,
+			Timing: XcTiming{Poll: 10 * time.Millisecond, TermsReqWait: 2 * time.Second},
+		}
+		_, err := RunTakerRestrictedDvP(d, e.makerAID, true, makerRecv, tSend, tRecv)
+		<-makerDone
+		if err == nil {
+			t.Fatal("expected error when hostile maker sends XcFail")
+		}
+		if capturedMsg == nil || capturedMsg.DvpTx == "" || capturedMsg.DvpPopTx == "" {
+			t.Fatalf("expected both DvpTx and DvpPopTx from buying taker, got %+v", capturedMsg)
+		}
+		liveTx, perr := restricted.ParseTx(capturedMsg.DvpTx)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		for i, in := range liveTx.Tx.Inputs {
+			if len(in.Witness) != 0 || len(in.Script) != 0 {
+				t.Fatalf("buying taker must NOT pre-sign live DvpTx input %d (free option!)", i)
+			}
+		}
+		popTx, perr := restricted.ParseTx(capturedMsg.DvpPopTx)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		if popTx.Tx.Locktime != restricted.DvPPopLocktime {
+			t.Fatalf("DvpPopTx locktime = %#x, want %#x", popTx.Tx.Locktime, restricted.DvPPopLocktime)
+		}
+		for i, in := range popTx.Tx.Inputs {
+			if in.Sequence != 0xfffffffe || len(in.Witness) == 0 {
+				t.Fatalf("DvpPopTx input %d: sequence=%#x witnessLen=%d", i, in.Sequence, len(in.Witness))
+			}
+		}
+	})
+
+	t.Run("selling_maker_verifies_dvp_pop_tx_and_refuses_forged_covenant_or_presigned_u", func(t *testing.T) {
+		runSell := func(t *testing.T, mode string) (bool, error) {
 			t.Helper()
 			e, maker, _ := newDvPHardeningEnv(t)
 			sellTx := strings.Repeat("81", 32)
@@ -1705,7 +1872,7 @@ func TestMakerRestrictedDvPHardening139AndReturnScripts(t *testing.T) {
 			a, _ := restricted.ReverseHex(e.assetHex)
 			b, _ := restricted.ReverseHex(e.assetBHex)
 			fa, _ := restricted.ReverseHex(e.feeHex)
-			if forgedCov {
+			if mode == "forged_cov" {
 				covTree, err := covenant.DefaultOrder(b, a, 1, 10, 10, make([]byte, 32), 1_800_000_000, [32]byte{8}).Derive()
 				if err != nil {
 					t.Fatal(err)
@@ -1763,27 +1930,49 @@ func TestMakerRestrictedDvPHardening139AndReturnScripts(t *testing.T) {
 				t.Fatal(err)
 			}
 			gen, _ := maker.Node.Genesis()
-			for i, c := range u.Coins {
+			var popCoins []restricted.Coin
+			for _, c := range u.Coins {
+				if c.Asset != a {
+					popCoins = append(popCoins, c)
+				}
+			}
+			popTxid := u.Txid()
+			if mode == "wrong_txid" {
+				popTxid = strings.Repeat("ff", 32)
+			}
+			uPop, err := restricted.BuildDvPPopTx(popCoins, popTxid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, c := range uPop.Coins {
 				if bytes.Equal(c.Script, takerFeeSPK) {
-					w, werr := restricted.SignStandardWalletInput(u, i, takerFeeKey, gen, txscript.SigHashAll)
+					w, werr := restricted.SignStandardWalletInput(uPop, i, takerFeeKey, gen, txscript.SigHashAll)
 					if werr != nil {
 						t.Fatal(werr)
 					}
-					u.Tx.Inputs[i].Witness = w
+					uPop.Tx.Inputs[i].Witness = w
 				} else if bytes.Equal(c.Script, takerPaySPK) {
-					if forgedCov {
-						u.Tx.Inputs[i].Witness = [][]byte{bytes.Repeat([]byte{0x33}, 64)}
+					if mode == "forged_cov" {
+						uPop.Tx.Inputs[i].Witness = [][]byte{bytes.Repeat([]byte{0x33}, 64)}
 					} else {
-						w, werr := restricted.SignStandardWalletInput(u, i, takerPayKey, gen, txscript.SigHashAll)
+						w, werr := restricted.SignStandardWalletInput(uPop, i, takerPayKey, gen, txscript.SigHashDefault)
 						if werr != nil {
 							t.Fatal(werr)
 						}
-						u.Tx.Inputs[i].Witness = w
+						uPop.Tx.Inputs[i].Witness = w
 					}
 				}
 			}
+			rawPop, _ := uPop.Hex()
+			if mode == "missing_pop" {
+				rawPop = ""
+			}
+			if mode == "presigned_u" {
+				// Witness on live u itself must be refused by selling maker.
+				u.Tx.Inputs[1].Witness = [][]byte{bytes.Repeat([]byte{0x44}, 64)}
+			}
 			raw, _ := u.Hex()
-			_ = sendXc(&XcMsg{Type: XcDvpTx, DvpTx: raw}, tc, tSend)
+			_ = sendXc(&XcMsg{Type: XcDvpTx, DvpTx: raw, DvpPopTx: rawPop}, tc, tSend)
 			gotSigned := false
 			if sm, rerr := recvXcType(tRecv, tc, XcDvpSigned, 150*time.Millisecond); rerr == nil && len(sm.UserSigs) > 0 {
 				gotSigned = true
@@ -1791,11 +1980,20 @@ func TestMakerRestrictedDvPHardening139AndReturnScripts(t *testing.T) {
 			return gotSigned, <-done
 		}
 
-		if gotSigned, err := runSell(t, true); gotSigned || err == nil || !strings.Contains(err.Error(), "verification failed") {
-			t.Fatalf("forged covenant on selling maker: gotSigned=%v err=%v", gotSigned, err)
+		if gotSigned, err := runSell(t, "missing_pop"); gotSigned || err == nil || !strings.Contains(err.Error(), "missing dvp_pop_tx") {
+			t.Fatalf("missing_pop: gotSigned=%v err=%v", gotSigned, err)
 		}
-		if gotSigned, err := runSell(t, false); !gotSigned || !errors.Is(err, ErrDvPPending) {
-			t.Fatalf("honest P2TR+P2WPKH on selling maker: gotSigned=%v err=%v", gotSigned, err)
+		if gotSigned, err := runSell(t, "presigned_u"); gotSigned || err == nil || !strings.Contains(err.Error(), "pre-populated witness") {
+			t.Fatalf("presigned_u: gotSigned=%v err=%v", gotSigned, err)
+		}
+		if gotSigned, err := runSell(t, "wrong_txid"); gotSigned || err == nil || !strings.Contains(err.Error(), "does not match") {
+			t.Fatalf("wrong_txid: gotSigned=%v err=%v", gotSigned, err)
+		}
+		if gotSigned, err := runSell(t, "forged_cov"); gotSigned || err == nil || !strings.Contains(err.Error(), "verification failed") {
+			t.Fatalf("forged_cov: gotSigned=%v err=%v", gotSigned, err)
+		}
+		if gotSigned, err := runSell(t, "honest"); !gotSigned || !errors.Is(err, ErrDvPPending) {
+			t.Fatalf("honest P2TR+P2WPKH dvp_pop_tx on selling maker: gotSigned=%v err=%v", gotSigned, err)
 		}
 	})
 }

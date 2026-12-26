@@ -532,21 +532,84 @@ func TestCheckTradeRefusesMalformedElementsFieldsAndDuplicates(t *testing.T) {
 		wantRefused(t, CheckTrade(u2, sSide), "takes")
 	})
 
-	t.Run("DisallowCounterpartyAsset rejects unoffered AssetB input when fee is separate", func(t *testing.T) {
+	t.Run("DisallowCounterpartyAssetUnlessFee rejects unoffered AssetB when fee is separate but allows fee in AssetB", func(t *testing.T) {
 		extraB := Coin{Txid: tid(34), Vout: 0, Asset: tB, Value: 500, Script: sellerRecv}
 		u := build(t, []Coin{sellerCoin, buyerCoin, extraB, buyerFeeCoin}, []Out{
 			{tA, 100, buyerEnc}, {tB, 510, sellerRecv}, {tA, 300, sellerEnc}, {tB, 990, buyerChange}, {tF, 4700, feeChange}, {tF, 300, nil},
 		})
 		side := TradeSide{
-			Offered:                   []Coin{buyerCoin},
-			Ours:                      [][]byte{buyerEnc, buyerChange},
-			ReturnScripts:             map[[32]byte][][]byte{tA: {buyerEnc}, tB: {buyerChange}},
-			DisallowCounterpartyAsset: map[[32]byte]bool{tB: true},
-			Gives:                     map[[32]byte]uint64{tB: 10},
-			Gets:                      []Out{{Asset: tA, Value: 100, Script: buyerEnc}},
+			Offered:                            []Coin{buyerCoin},
+			Ours:                               [][]byte{buyerEnc, buyerChange},
+			ReturnScripts:                      map[[32]byte][][]byte{tA: {buyerEnc}, tB: {buyerChange}},
+			DisallowCounterpartyAssetUnlessFee: map[[32]byte]bool{tB: true},
+			Gives:                              map[[32]byte]uint64{tB: 10},
+			Gets:                               []Out{{Asset: tA, Value: 100, Script: buyerEnc}},
 		}
 		wantRefused(t, CheckTrade(u, side), "disallowed counterparty asset")
+
+		// Honest trade where taker pays the trade fee in AssetB (tB) MUST pass
+		// even when DisallowCounterpartyAssetUnlessFee[tB] is true!
+		uFeeB := build(t, []Coin{sellerCoin, buyerCoin, extraB}, []Out{
+			{tA, 100, buyerEnc}, {tB, 10, sellerRecv}, {tA, 300, sellerEnc}, {tB, 990, buyerChange}, {tB, 200, sellerRecv}, {tB, 300, nil},
+		})
+		if err := CheckTrade(uFeeB, side); err != nil {
+			t.Fatalf("honest trade paying fee in AssetB was wrongly refused: %v", err)
+		}
 	})
+}
+
+func TestBuildDvPPopTx(t *testing.T) {
+	var genesis [32]byte
+	genesis[0] = 0x55
+	p2wpkhKey, _ := btcec.NewPrivateKey()
+	p2trKey, _ := btcec.NewPrivateKey()
+	p2wpkhSPK := append([]byte{0x00, 0x14}, btcutil.Hash160(p2wpkhKey.PubKey().SerializeCompressed())...)
+	p2trSPK := append([]byte{0x51, 0x20}, schnorr.SerializePubKey(p2trKey.PubKey())...)
+	coins := []Coin{
+		{Txid: tid(51), Vout: 0, Asset: tB, Value: 1000, Script: p2wpkhSPK},
+		{Txid: tid(52), Vout: 1, Asset: tF, Value: 5000, Script: p2trSPK},
+	}
+	dvpTxid := tid(99)
+	uPop, err := BuildDvPPopTx(coins, dvpTxid)
+	if err != nil {
+		t.Fatalf("BuildDvPPopTx: %v", err)
+	}
+	if uPop.Tx.Version != 2 || uPop.Tx.Locktime != DvPPopLocktime {
+		t.Fatalf("want v2 locktime=%#x, got v%d locktime=%#x", DvPPopLocktime, uPop.Tx.Version, uPop.Tx.Locktime)
+	}
+	for i, in := range uPop.Tx.Inputs {
+		if in.Sequence != 0xfffffffe {
+			t.Fatalf("input %d sequence = %#x, want 0xfffffffe", i, in.Sequence)
+		}
+	}
+	if len(uPop.Tx.Outputs) != 1 || len(uPop.Tx.Outputs[0].Script) == 0 || uPop.Tx.Outputs[0].Script[0] != 0x6a {
+		t.Fatalf("expected single OP_RETURN output with zero fee, got %d outputs", len(uPop.Tx.Outputs))
+	}
+	w0, err := SignStandardWalletInput(uPop, 0, p2wpkhKey, genesis, txscript.SigHashAll)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w1, err := SignStandardWalletInput(uPop, 1, p2trKey, genesis, txscript.SigHashDefault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyStandardWalletWitness(uPop, 0, w0, genesis); err != nil {
+		t.Fatalf("verify u_pop P2WPKH: %v", err)
+	}
+	if err := VerifyStandardWalletWitness(uPop, 1, w1, genesis); err != nil {
+		t.Fatalf("verify u_pop P2TR: %v", err)
+	}
+	// Witness signed for one dvpTxid must NOT verify against a different dvpTxid!
+	uPopOther, err := BuildDvPPopTx(coins, tid(98))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyStandardWalletWitness(uPopOther, 0, w0, genesis); err == nil {
+		t.Fatal("u_pop signature must bind to dvpTxid")
+	}
+	if err := VerifyStandardWalletWitness(uPopOther, 1, w1, genesis); err == nil {
+		t.Fatal("u_pop P2TR signature must bind to dvpTxid")
+	}
 }
 
 func TestVerifyStandardWalletWitnessCrypto(t *testing.T) {

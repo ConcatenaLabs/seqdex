@@ -377,10 +377,13 @@ func RunMakerRestrictedDvP(d *RestrictedDvP, sell bool, recv []byte, in <-chan [
 		sendXcFail(d.Crypter, send, "bad_tx", err.Error())
 		return "", err
 	}
-	// Extract the taker's pre-signed witnesses from XcDvpTx and strip u to a
-	// clean unsigned transaction before CheckTrade, CheckDvPWithServer, and
-	// SignOffered. Every non-offered, non-enclave counterparty input must carry
-	// a cryptographically verified standard wallet signature before we sign.
+	// Extract any taker-supplied witnesses from XcDvpTx and strip u to a clean
+	// unsigned transaction before CheckTrade, CheckDvPWithServer, and
+	// SignOffered. When sell==true, u itself must arrive completely unsigned
+	// (the taker proves control via the unmineable DvpPopTx so the maker never
+	// holds a broadcastable pre-signed trade); when sell==false, the taker
+	// pre-signs its non-enclave fee inputs directly on u while holding back its
+	// enclave SellerSigs.
 	takerWitnesses := make([][][]byte, len(u.Tx.Inputs))
 	for i, in := range u.Tx.Inputs {
 		if len(in.Script) > 0 {
@@ -388,6 +391,10 @@ func RunMakerRestrictedDvP(d *RestrictedDvP, sell bool, recv []byte, in <-chan [
 			return "", fmt.Errorf("input %d carries a non-empty scriptSig", i)
 		}
 		if len(in.Witness) > 0 {
+			if sell {
+				sendXcFail(d.Crypter, send, "bad_tx", "unexpected pre-populated witness")
+				return "", fmt.Errorf("input %d carries an unexpected pre-populated witness", i)
+			}
 			takerWitnesses[i] = in.Witness
 			in.Witness = nil
 		}
@@ -436,9 +443,7 @@ func RunMakerRestrictedDvP(d *RestrictedDvP, sell bool, recv []byte, in <-chan [
 		side.ReturnScripts = map[[32]byte][][]byte{a: {myEnclave}, b: {change}}
 		side.Gives = map[[32]byte]uint64{b: d.Price}
 		side.Gets = []restricted.Out{{Asset: a, Value: d.Value, Script: myEnclave}}
-		if d.FeeAsset != "" && !strings.EqualFold(d.FeeAsset, d.AssetB) {
-			side.DisallowCounterpartyAsset = map[[32]byte]bool{b: true}
-		}
+		side.DisallowCounterpartyAssetUnlessFee = map[[32]byte]bool{b: true}
 	}
 	if err = restricted.CheckTrade(u, side); err != nil {
 		sendXcFail(d.Crypter, send, "bad_tx", err.Error())
@@ -452,22 +457,65 @@ func RunMakerRestrictedDvP(d *RestrictedDvP, sell bool, recv []byte, in <-chan [
 	if err != nil {
 		return "", fmt.Errorf("reading chain genesis hash before signing: %w", err)
 	}
-	for i, c := range u.Coins {
-		k := restricted.OutpointKey(c.Txid, c.Vout)
-		if offeredSet[k] || c.Asset == a {
-			if len(takerWitnesses[i]) > 0 {
-				sendXcFail(d.Crypter, send, "bad_tx", "unexpected pre-populated witness")
-				return "", fmt.Errorf("input %d carries an unexpected pre-populated witness", i)
+	if sell {
+		var popCoins []restricted.Coin
+		for _, c := range u.Coins {
+			k := restricted.OutpointKey(c.Txid, c.Vout)
+			if offeredSet[k] || c.Asset == a {
+				continue
 			}
-			continue
+			popCoins = append(popCoins, c)
 		}
-		if len(takerWitnesses[i]) == 0 {
-			sendXcFail(d.Crypter, send, "bad_tx", "counterparty input is unsigned")
-			return "", fmt.Errorf("counterparty input %d (%s) is missing its standard wallet signature", i, k)
+		if len(popCoins) == 0 {
+			sendXcFail(d.Crypter, send, "bad_tx", "missing counterparty inputs")
+			return "", errors.New("trade has no counterparty wallet inputs")
 		}
-		if werr := restricted.VerifyStandardWalletWitness(u, i, takerWitnesses[i], genesis); werr != nil {
-			sendXcFail(d.Crypter, send, "bad_tx", werr.Error())
-			return "", fmt.Errorf("counterparty input %d (%s): %w", i, k, werr)
+		if m.DvpPopTx == "" {
+			sendXcFail(d.Crypter, send, "bad_tx", "missing proof-of-ownership transaction")
+			return "", errors.New("missing dvp_pop_tx proof-of-ownership transaction")
+		}
+		expectedPop, perr := restricted.BuildDvPPopTx(popCoins, u.Txid())
+		if perr != nil {
+			sendXcFail(d.Crypter, send, "bad_tx", perr.Error())
+			return "", fmt.Errorf("building expected dvp_pop_tx: %w", perr)
+		}
+		popParsed, perr := restricted.ParseTx(m.DvpPopTx)
+		if perr != nil || popParsed.Tx == nil || len(popParsed.Tx.Inputs) != len(expectedPop.Tx.Inputs) || popParsed.Txid() != expectedPop.Txid() {
+			sendXcFail(d.Crypter, send, "bad_tx", "dvp_pop_tx does not match trade")
+			return "", errors.New("dvp_pop_tx does not match the trade's counterparty inputs and txid")
+		}
+		for i, in := range popParsed.Tx.Inputs {
+			if len(in.Script) > 0 {
+				sendXcFail(d.Crypter, send, "bad_tx", "dvp_pop_tx carries non-empty scriptSig")
+				return "", fmt.Errorf("dvp_pop_tx input %d carries non-empty scriptSig", i)
+			}
+			if len(in.Witness) == 0 {
+				sendXcFail(d.Crypter, send, "bad_tx", "dvp_pop_tx input is unsigned")
+				return "", fmt.Errorf("dvp_pop_tx input %d is missing its standard wallet signature", i)
+			}
+			if werr := restricted.VerifyStandardWalletWitness(expectedPop, i, in.Witness, genesis); werr != nil {
+				sendXcFail(d.Crypter, send, "bad_tx", werr.Error())
+				return "", fmt.Errorf("dvp_pop_tx input %d: %w", i, werr)
+			}
+		}
+	} else {
+		for i, c := range u.Coins {
+			k := restricted.OutpointKey(c.Txid, c.Vout)
+			if offeredSet[k] || c.Asset == a {
+				if len(takerWitnesses[i]) > 0 {
+					sendXcFail(d.Crypter, send, "bad_tx", "unexpected pre-populated witness")
+					return "", fmt.Errorf("input %d carries an unexpected pre-populated witness", i)
+				}
+				continue
+			}
+			if len(takerWitnesses[i]) == 0 {
+				sendXcFail(d.Crypter, send, "bad_tx", "counterparty input is unsigned")
+				return "", fmt.Errorf("counterparty input %d (%s) is missing its standard wallet signature", i, k)
+			}
+			if werr := restricted.VerifyStandardWalletWitness(u, i, takerWitnesses[i], genesis); werr != nil {
+				sendXcFail(d.Crypter, send, "bad_tx", werr.Error())
+				return "", fmt.Errorf("counterparty input %d (%s): %w", i, k, werr)
+			}
 		}
 	}
 	// The seller signs the inputs it offered and no other: an input the
@@ -1074,22 +1122,43 @@ func RunTakerRestrictedDvP(d *RestrictedDvP, makerAID string, makerSells bool, m
 		sendXcFail(d.Crypter, send, "refused", err.Error())
 		return "", err
 	}
-	// Sign our non-enclave wallet inputs BEFORE sending XcDvpTx:
-	// (1) SignOffered runs on clean u, independently confirming our wallet
-	// cannot sign any maker input; and
-	// (2) the maker cryptographically verifies our standard wallet signatures
-	// before releasing its own signatures, preventing unsigned P2TR covenant
-	// double-credit attacks.
-	takerWalletCoins := feeCoins
+	// Prove standard-wallet control of our non-enclave inputs BEFORE the maker
+	// signs, without ever handing a hostile selling maker a broadcastable
+	// pre-signed trade:
+	//   - makerSells == true: keep u completely unsigned in XcDvpTx and send a
+	//     signed unmineable proof-of-ownership transaction (DvpPopTx, locktime
+	//     0x7fffffff, sequence 0xfffffffe, OP_RETURN committing to u.Txid());
+	//     sign u last, right before BroadcastDvP.
+	//   - makerSells == false: sign only our fee inputs on u (we hold back our
+	//     enclave SellerSigs so the maker cannot broadcast u).
+	var rawPop string
 	if makerSells {
-		takerWalletCoins = side.Offered
-	}
-	if err := p.Node.SignOffered(u, takerWalletCoins); err != nil {
-		sendXcFail(d.Crypter, send, "bad_terms", err.Error())
-		return "", fmt.Errorf("%w: %v", ErrXcBadTerms, err)
+		var popCoins []restricted.Coin
+		for _, c := range u.Coins {
+			if c.Asset != a {
+				popCoins = append(popCoins, c)
+			}
+		}
+		uPop, perr := restricted.BuildDvPPopTx(popCoins, u.Txid())
+		if perr != nil {
+			return "", fmt.Errorf("build dvp_pop_tx: %w", perr)
+		}
+		if err := p.Node.SignOffered(uPop, popCoins); err != nil {
+			sendXcFail(d.Crypter, send, "bad_terms", err.Error())
+			return "", fmt.Errorf("%w: %v", ErrXcBadTerms, err)
+		}
+		rawPop, err = uPop.Hex()
+		if err != nil {
+			return "", err
+		}
+	} else {
+		if err := p.Node.SignOffered(u, feeCoins); err != nil {
+			sendXcFail(d.Crypter, send, "bad_terms", err.Error())
+			return "", fmt.Errorf("%w: %v", ErrXcBadTerms, err)
+		}
 	}
 	raw, _ := u.Hex()
-	if err := sendXc(&XcMsg{Type: XcDvpTx, DvpTx: raw}, d.Crypter, send); err != nil {
+	if err := sendXc(&XcMsg{Type: XcDvpTx, DvpTx: raw, DvpPopTx: rawPop}, d.Crypter, send); err != nil {
 		return "", err
 	}
 	sm, err := recvXcType(recv, d.Crypter, XcDvpSigned, d.Timing.TermsReqWait)
@@ -1116,6 +1185,10 @@ func RunTakerRestrictedDvP(d *RestrictedDvP, makerAID string, makerSells bool, m
 	if makerSells {
 		if sm.ExpiresAt <= p.Node.Now().Unix() {
 			return "", fmt.Errorf("%w: the maker's signatures have already expired", ErrXcBadTerms)
+		}
+		if err := p.Node.SignOffered(u, side.Offered); err != nil {
+			sendXcFail(d.Crypter, send, "bad_terms", err.Error())
+			return "", fmt.Errorf("%w: %v", ErrXcBadTerms, err)
 		}
 		txid, err = p.Policy.BroadcastDvP(u, p.Asset, seller, sellerIns, sm.UserSigs, sm.ExpiresAt, sm.ExpirySig)
 	} else {

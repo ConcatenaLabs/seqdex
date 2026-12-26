@@ -183,10 +183,11 @@ type TradeSide struct {
 	// routed into an enclave script (or restricted outputs into a wallet
 	// script). Ours still governs unoffered-input rejection across all scripts.
 	ReturnScripts map[[32]byte][][]byte
-	// DisallowCounterpartyAsset, when an asset key is true, rejects any
-	// non-offered input carrying that asset (for example, a buying maker's
-	// quote asset when the fee is paid in a separate asset).
-	DisallowCounterpartyAsset map[[32]byte]bool
+	// DisallowCounterpartyAssetUnlessFee, when an asset key is true, rejects
+	// any non-offered input carrying that asset UNLESS that asset is the
+	// transaction's actual fee output asset (for example, a buying maker's
+	// quote asset when the counterparty pays the trade fee in another asset).
+	DisallowCounterpartyAssetUnlessFee map[[32]byte]bool
 	// RequireStandardCounterpartyScripts, when true, requires every non-offered
 	// input not governed by AssetInputScript to use a standard native-segwit
 	// wallet script (P2WPKH or P2TR), rejecting P2WSH, P2SH, bare scripts, and
@@ -256,6 +257,7 @@ func CheckTrade(u *Unsigned, s TradeSide) error {
 		return false
 	}
 	offered := map[string]Coin{}
+	offeredSet := map[string]bool{}
 	in := map[[32]byte]uint64{}
 	for _, c := range s.Offered {
 		k := outpointKey(c.Txid, c.Vout)
@@ -266,6 +268,7 @@ func CheckTrade(u *Unsigned, s TradeSide) error {
 			return fmt.Errorf("offered coin %s has zero value", k)
 		}
 		offered[k] = c
+		offeredSet[k] = true
 		var err error
 		if in[c.Asset], err = addUint64(in[c.Asset], c.Value); err != nil {
 			return fmt.Errorf("offered input sum for %s: %w", Display(c.Asset), err)
@@ -328,9 +331,6 @@ func CheckTrade(u *Unsigned, s TradeSide) error {
 		}
 		if isOurs(u.Coins[i].Script) {
 			return fmt.Errorf("the trade spends %s at a script of ours, not offered", k)
-		}
-		if s.DisallowCounterpartyAsset[u.Coins[i].Asset] {
-			return fmt.Errorf("input %d (%s) carries disallowed counterparty asset %s", i, k, Display(u.Coins[i].Asset))
 		}
 	}
 	if len(offered) != 0 {
@@ -429,6 +429,12 @@ func CheckTrade(u *Unsigned, s TradeSide) error {
 	for i, c := range u.Coins {
 		if !allowedAssets[c.Asset] {
 			return fmt.Errorf("input %d carries unexpected asset %s outside the trade", i, Display(c.Asset))
+		}
+		if s.DisallowCounterpartyAssetUnlessFee[c.Asset] && fee[c.Asset] == 0 {
+			k := outpointKey(c.Txid, c.Vout)
+			if !offeredSet[k] {
+				return fmt.Errorf("input %d (%s) carries disallowed counterparty asset %s", i, k, Display(c.Asset))
+			}
 		}
 	}
 	for i, a := range assets {
@@ -585,6 +591,33 @@ func VerifyStandardWalletWitness(u *Unsigned, inputIdx int, witness [][]byte, ge
 	default:
 		return fmt.Errorf("input %d script %x is not a standard P2WPKH or P2TR wallet script", inputIdx, spk)
 	}
+}
+
+// DvPPopLocktime is a consensus non-final UNIX timestamp (year 2038) used on
+// DvP proof-of-ownership transactions so they can never be mined.
+const DvPPopLocktime uint32 = 0x7fffffff
+
+// BuildDvPPopTx deterministically constructs an unmineable proof-of-ownership
+// transaction binding coins (in exact input order) to dvpTxid (display hex).
+// It uses Version=2, Locktime=0x7fffffff, Sequence=0xfffffffe on every input
+// (consensus non-final), and a single unspendable OP_RETURN output carrying
+// "seqdex-dvp-pop-v1" and the 32-byte dvpTxid with zero fee.
+func BuildDvPPopTx(coins []Coin, dvpTxid string) (*Unsigned, error) {
+	if len(coins) == 0 {
+		return nil, fmt.Errorf("dvp pop tx requires at least one coin")
+	}
+	txidBytes, err := hex.DecodeString(dvpTxid)
+	if err != nil || len(txidBytes) != 32 {
+		return nil, fmt.Errorf("dvp pop tx: invalid dvp txid %q", dvpTxid)
+	}
+	const tag = "seqdex-dvp-pop-v1"
+	script := make([]byte, 0, 1+1+len(tag)+1+32)
+	script = append(script, 0x6a, byte(len(tag)))
+	script = append(script, tag...)
+	script = append(script, 32)
+	script = append(script, txidBytes...)
+	outs := []Out{{Asset: coins[0].Asset, Value: coins[0].Value, Script: script}}
+	return Build(coins, outs, DvPPopLocktime)
 }
 
 // SignStandardWalletInput creates a valid Elements P2WPKH ECDSA (SIGHASH_ALL)
