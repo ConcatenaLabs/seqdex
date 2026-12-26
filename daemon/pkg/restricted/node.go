@@ -713,6 +713,219 @@ func (n *Node) AbandonTransaction(txid string) error {
 	return nil
 }
 
+// TxAbsence classifies whether a persisted pre-broadcast Sequentia transaction
+// is present on-chain/mempool or provably absent via its funding inputs.
+type TxAbsence int
+
+const (
+	// TxAbsenceUnknown means absence could not be proved (RPC error, missing
+	// funding input metadata, or inputs spent by an unknown tx).
+	TxAbsenceUnknown TxAbsence = iota
+	// TxAbsencePresent means the transaction is in the mempool, confirmed on
+	// the active chain, has an unspent output, or spent one of its inputs.
+	TxAbsencePresent
+	// TxAbsenceConflictingSpend means the transaction is absent from
+	// mempool/chain/wallet AND at least one of its funding inputs was spent by
+	// a different transaction buried at least RefundDepth confirmations deep.
+	TxAbsenceConflictingSpend
+	// TxAbsenceConflictingUnconfirmed means the transaction is absent from
+	// mempool/chain/wallet AND at least one of its funding inputs was spent by
+	// a different transaction in the mempool or with fewer than RefundDepth confs.
+	TxAbsenceConflictingUnconfirmed
+	// TxAbsenceInputsUnspent means the transaction is absent from
+	// mempool/chain/wallet AND at least one of its funding inputs is still
+	// unspent in the UTXO set (mempool-aware).
+	TxAbsenceInputsUnspent
+)
+
+// CheckTxAbsence checks whether txid (expected to create outputs using inputs)
+// exists on Sequentia or is provably absent from the active chain and mempool.
+// Works even without -txindex by checking gettxout on the funding inputs.
+// Fails closed (TxAbsenceUnknown + err) on any transient/transport error.
+func (n *Node) CheckTxAbsence(txid string, outputs []uint32, inputs []Outpoint) (TxAbsence, error) {
+	if n == nil || n.Chain == nil || txid == "" || len(inputs) == 0 {
+		return TxAbsenceUnknown, nil
+	}
+
+	// 1) Any expected output still unspent (mempool-aware)?
+	for _, vout := range outputs {
+		c, err := n.CoinAt(txid, vout)
+		if err != nil {
+			return TxAbsenceUnknown, fmt.Errorf("check output %s:%d: %w", txid, vout, err)
+		}
+		if c != nil {
+			return TxAbsencePresent, nil
+		}
+	}
+
+	// 2) In mempool?
+	var mp json.RawMessage
+	if err := n.rpc().Call(&mp, "getmempoolentry", txid); err == nil {
+		return TxAbsencePresent, nil
+	} else if !xchain.IsRPCErrorCode(err, -5) {
+		return TxAbsenceUnknown, fmt.Errorf("getmempoolentry %s: %w", txid, err)
+	}
+
+	// 3) Confirmed or in mempool via getrawtransaction?
+	var raw struct {
+		BlockHash     string `json:"blockhash"`
+		Confirmations *int64 `json:"confirmations"`
+	}
+	if err := n.rpc().Call(&raw, "getrawtransaction", txid, true); err == nil {
+		if raw.BlockHash == "" || raw.Confirmations == nil || *raw.Confirmations > 0 {
+			return TxAbsencePresent, nil
+		}
+	} else if !xchain.IsRPCErrorCode(err, -5) {
+		return TxAbsenceUnknown, fmt.Errorf("getrawtransaction %s: %w", txid, err)
+	}
+
+	// 4) Known confirmed in wallet?
+	var wtx struct {
+		Confirmations int64 `json:"confirmations"`
+	}
+	if err := n.rpc().Call(&wtx, "gettransaction", txid); err == nil {
+		if wtx.Confirmations > 0 {
+			return TxAbsencePresent, nil
+		}
+	} else if !xchain.IsRPCErrorCode(err, -5) {
+		return TxAbsenceUnknown, fmt.Errorf("gettransaction %s: %w", txid, err)
+	}
+
+	// 5) Consensus proof via funding inputs (txindex-independent).
+	anyInputUnspent := false
+	anyConflictingBuried := false
+	anyConflictingUnconfirmed := false
+	var gettxoutErr error
+	var spendErr error
+	for _, in := range inputs {
+		if in.Txid == "" {
+			continue
+		}
+		var inUtxo *struct {
+			Confirmations int `json:"confirmations"`
+		}
+		if err := n.rpc().Call(&inUtxo, "gettxout", in.Txid, in.Vout, true); err != nil {
+			if gettxoutErr == nil {
+				gettxoutErr = fmt.Errorf("gettxout input %s:%d: %w", in.Txid, in.Vout, err)
+			}
+			continue
+		}
+		if inUtxo != nil {
+			anyInputUnspent = true
+			continue
+		}
+		info, serr := n.Chain.SpenderInfo(in.Txid, in.Vout)
+		if serr != nil {
+			if spendErr == nil {
+				spendErr = fmt.Errorf("find spender of input %s:%d: %w", in.Txid, in.Vout, serr)
+			}
+			continue
+		}
+		if info == nil || info.TxID == "" {
+			if spendErr == nil {
+				spendErr = fmt.Errorf("input %s:%d is spent by an unknown tx", in.Txid, in.Vout)
+			}
+			continue
+		}
+		if strings.EqualFold(info.TxID, txid) {
+			return TxAbsencePresent, nil
+		}
+		if info.BlockHash == "" {
+			anyConflictingUnconfirmed = true
+			continue
+		}
+		buried, berr := n.BlockBuried(info.BlockHash, RefundDepth)
+		if berr != nil {
+			if spendErr == nil {
+				spendErr = fmt.Errorf("check burial of conflicting spend %s (%s): %w", info.TxID, info.BlockHash, berr)
+			}
+			continue
+		}
+		if buried {
+			anyConflictingBuried = true
+		} else {
+			anyConflictingUnconfirmed = true
+		}
+	}
+	if gettxoutErr != nil {
+		return TxAbsenceUnknown, gettxoutErr
+	}
+	if anyConflictingBuried && spendErr == nil {
+		return TxAbsenceConflictingSpend, nil
+	}
+	if anyConflictingUnconfirmed && spendErr == nil {
+		return TxAbsenceConflictingUnconfirmed, nil
+	}
+	if spendErr != nil {
+		return TxAbsenceUnknown, spendErr
+	}
+	if anyInputUnspent {
+		return TxAbsenceInputsUnspent, nil
+	}
+	return TxAbsenceUnknown, fmt.Errorf("cannot verify disposition of %s", txid)
+}
+
+// CancelAbsentTx invalidates an unmined transaction by respend-sweeping its
+// largest still-unspent wallet fee input back to the wallet, keeping wallet
+// locks intact throughout (signrawtransactionwithwallet signs locked inputs,
+// so a failed cancellation never releases coin protection). Once that spend
+// is buried RefundDepth deep, the absent transaction can never confirm.
+func (n *Node) CancelAbsentTx(txid string, feeInputs []Outpoint, feeAsset string, rfaPerVb uint64) (string, error) {
+	if n == nil || n.Chain == nil {
+		return "", fmt.Errorf("cancel absent tx %s: node is nil", txid)
+	}
+	if len(feeInputs) == 0 {
+		return "", fmt.Errorf("cancel absent tx %s: no wallet fee inputs recorded", txid)
+	}
+	var unspent []Coin
+	for _, op := range feeInputs {
+		if op.Txid == "" {
+			continue
+		}
+		c, err := n.CoinAt(op.Txid, op.Vout)
+		if err != nil {
+			return "", fmt.Errorf("check fee input %s:%d for %s: %w", op.Txid, op.Vout, txid, err)
+		}
+		if c != nil {
+			unspent = append(unspent, *c)
+		}
+	}
+	if len(unspent) == 0 {
+		return "", fmt.Errorf("no unspent wallet fee input available to invalidate %s", txid)
+	}
+	sortCoinsLargestFirst(unspent)
+	best := unspent[0]
+	rtxid, rerr := n.Respend(best, feeAsset, rfaPerVb, respendBaseVsize)
+	if rerr != nil {
+		return "", fmt.Errorf("respend fee input %s:%d to invalidate %s: %w", best.Txid, best.Vout, txid, rerr)
+	}
+	return rtxid, nil
+}
+
+// UnlockOutpoints unlocks any non-reserved wallet outpoints individually,
+// ignoring "expected locked output" (already unlocked or already spent) and
+// returning any unexpected RPC error.
+func (n *Node) UnlockOutpoints(ops []Outpoint) error {
+	if n == nil || n.Chain == nil || len(ops) == 0 {
+		return nil
+	}
+	var firstErr error
+	for _, op := range ops {
+		if op.Txid == "" {
+			continue
+		}
+		if uerr := n.UnlockUnreserved([]Coin{{Txid: op.Txid, Vout: op.Vout}}); uerr != nil {
+			if strings.Contains(uerr.Error(), "expected locked output") {
+				continue
+			}
+			if firstErr == nil {
+				firstErr = uerr
+			}
+		}
+	}
+	return firstErr
+}
+
 // AnySpent says whether a block has spent an input of u, which then can no
 // longer be mined (short of a reorg).
 func (n *Node) AnySpent(u *Unsigned) (bool, error) {

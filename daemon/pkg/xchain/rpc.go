@@ -3,6 +3,7 @@ package xchain
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -55,6 +56,12 @@ type rpcErr struct {
 }
 
 func (e *rpcErr) Error() string { return fmt.Sprintf("rpc error %d: %s", e.Code, e.Message) }
+
+// IsRPCErrorCode reports whether err wraps a JSON-RPC error with the given code.
+func IsRPCErrorCode(err error, code int) bool {
+	var re *rpcErr
+	return errors.As(err, &re) && re.Code == code
+}
 
 // Call invokes method with positional params and unmarshals the result into
 // out (if non-nil).

@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -164,6 +165,54 @@ func cmdRLift(args []string) {
 		fatal("-btc-chain: %v", err)
 	}
 	btcChain := xchain.NewBitcoinChain(btcRPC, *btcWallet, params)
+	writeStateErr := func(res *client.RestrictedResult) error {
+		b, err := json.MarshalIndent(res, "", " ")
+		if err != nil {
+			return err
+		}
+		dir := filepath.Dir(*stateFile)
+		base := filepath.Base(*stateFile)
+		f, err := os.CreateTemp(dir, base+".tmp.*")
+		if err != nil {
+			return err
+		}
+		tmp := f.Name()
+		cleanup := true
+		defer func() {
+			if cleanup {
+				_ = os.Remove(tmp)
+			}
+		}()
+		if err := f.Chmod(0o600); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if _, err := f.Write(b); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+		if err := os.Rename(tmp, *stateFile); err != nil {
+			return err
+		}
+		cleanup = false
+		df, err := os.Open(dir)
+		if err != nil {
+			return err
+		}
+		serr := df.Sync()
+		cerr := df.Close()
+		if serr != nil {
+			return serr
+		}
+		return cerr
+	}
 	r := &client.RestrictedSwap{Party: party, Crypter: cr, Value: value, BtcAmount: price, PotAsset: rt.GetPotAsset(),
 		PotAmount: rt.GetPotAmount(), RfaPerVb: *rfaPerVb, MinBTCConf: 1, Log: logf,
 		BtcMedianTime: func() (int64, error) {
@@ -172,10 +221,7 @@ func cmdRLift(args []string) {
 			}
 			return i.MedianTime, btcRPC.Call(&i, "getblockchaininfo")
 		},
-		OnUpdate: func(res *client.RestrictedResult) {
-			b, _ := json.MarshalIndent(res, "", " ")
-			_ = os.WriteFile(*stateFile, b, 0o600)
-		}}
+		OnUpdateErr: writeStateErr}
 	var res *client.RestrictedResult
 	if buy {
 		secret := make([]byte, 32)
@@ -204,8 +250,9 @@ func cmdRLift(args []string) {
 		res, err = client.RunTakerRestrictedSell(r, rt.GetMakerAid(), send, rebind)
 	}
 	if res != nil {
-		b, _ := json.MarshalIndent(res, "", " ")
-		_ = os.WriteFile(*stateFile, b, 0o600)
+		if werr := writeStateErr(res); werr != nil {
+			fmt.Printf("warning: failed to persist final state to %s: %v\n", *stateFile, werr)
+		}
 	}
 	if err != nil {
 		fatal("swap: %v (state in %s)", err, *stateFile)

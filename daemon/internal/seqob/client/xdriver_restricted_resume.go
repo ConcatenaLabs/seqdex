@@ -143,8 +143,12 @@ func ResumeRestricted(r *RestrictedSwap, res *RestrictedResult, newOps func(hash
 		r.Ctx = context.Background()
 	}
 	end := func(why string) (*RestrictedResult, error) {
+		prevEnded := res.Ended
 		res.Ended = why
-		r.update(res)
+		if uerr := r.updateErr(res); uerr != nil {
+			res.Ended = prevEnded
+			return res, fmt.Errorf("persist ended state (%s): %w", why, uerr)
+		}
 		r.logf("resume: %s", why)
 		return res, nil
 	}
@@ -195,6 +199,63 @@ func ResumeRestricted(r *RestrictedSwap, res *RestrictedResult, newOps func(hash
 		if err := bind(); err != nil {
 			return res, err
 		}
+		if res.BtcClaimTxid == "" && res.Secret == "" && len(res.Locked.Inputs) > 0 {
+			l := res.Locked
+			tSeq := res.TSeq
+			if tSeq == 0 {
+				tSeq = l.Terms.TSeq
+			}
+			abs, aerr := r.Party.Node.CheckTxAbsence(l.Txid, []uint32{l.HTLCVout, l.PotVout}, l.Inputs)
+			if aerr != nil {
+				return res, fmt.Errorf("checking lock %s presence: %w", l.Txid, aerr)
+			}
+			switch abs {
+			case restricted.TxAbsencePresent:
+				// If the seller crashed between broadcast and persistent locking
+				// of l.Reserve, restore persistent wallet locks on any still-unspent
+				// reserve coins now before continuing settlement.
+				for _, rc := range l.Reserve {
+					if rc.Txid == "" {
+						continue
+					}
+					live, cerr := r.Party.Node.CoinAt(rc.Txid, rc.Vout)
+					if cerr != nil {
+						return res, fmt.Errorf("checking refund reserve %s:%d before settlement: %w", rc.Txid, rc.Vout, cerr)
+					}
+					if live != nil {
+						if lerr := r.Party.Node.Lock([]restricted.Coin{rc}); lerr != nil {
+							return res, fmt.Errorf("restoring persistent lock on refund reserve %s:%d: %w", rc.Txid, rc.Vout, lerr)
+						}
+					}
+				}
+			case restricted.TxAbsenceConflictingSpend:
+				if abErr := r.Party.Node.AbandonTransaction(l.Txid); abErr != nil {
+					return res, fmt.Errorf("abandon unmined lock %s: %w", l.Txid, abErr)
+				}
+				if uerr := r.Party.Node.UnlockOutpoints(l.FeeInputs); uerr != nil {
+					return res, fmt.Errorf("unlocking unused lock fee inputs: %w", uerr)
+				}
+				return end("lock never landed on chain (funding input spent elsewhere)")
+			case restricted.TxAbsenceConflictingUnconfirmed:
+				return res, fmt.Errorf("lock %s invalidated by unconfirmed conflicting spend; waiting for %d confirmations", l.Txid, restricted.RefundDepth)
+			case restricted.TxAbsenceInputsUnspent:
+				mtp, merr := r.Party.Node.MedianTime()
+				if merr != nil {
+					return res, fmt.Errorf("reading Sequentia median time for absent lock %s: %w", l.Txid, merr)
+				}
+				if mtp <= int64(tSeq) {
+					return res, fmt.Errorf("lock %s is absent from chain and mempool; waiting until T_seq %d (median time %d)", l.Txid, tSeq, mtp)
+				}
+				if abErr := r.Party.Node.AbandonTransaction(l.Txid); abErr != nil {
+					return res, fmt.Errorf("abandon unmined lock %s: %w", l.Txid, abErr)
+				}
+				rtxid, cerr := r.Party.Node.CancelAbsentTx(l.Txid, l.FeeInputs, l.Terms.PotAsset, r.RfaPerVb)
+				if cerr != nil {
+					return res, cerr
+				}
+				return res, fmt.Errorf("lock %s never landed; broadcast conflicting self-spend %s and waiting for %d confirmations before ending", l.Txid, rtxid, restricted.RefundDepth)
+			}
+		}
 		var hint []byte
 		if s, err := hex.DecodeString(res.Secret); err == nil && len(s) == 32 {
 			hint = s
@@ -223,6 +284,51 @@ func ResumeRestricted(r *RestrictedSwap, res *RestrictedResult, newOps func(hash
 			return res, errors.New("resume: the buyer's saved secret does not match hash_h")
 		}
 		minBtcConf := r.btcFinalDepth()
+		tBtc := res.TBtc
+		if tBtc == 0 {
+			tBtc = res.BtcLeg.Locktime
+		}
+		if res.BtcRefundTxid == "" && res.SeqClaimTxid == "" && res.BtcLeg.Funded != nil && len(res.BtcLeg.Inputs) > 0 {
+			if checker, ok := r.Ops.(btcTxAbsenceChecker); ok {
+				abs, aerr := checker.CheckBTCTxAbsence(res.BtcLeg, minBtcConf)
+				if aerr != nil {
+					return res, fmt.Errorf("checking BTC lock %s presence: %w", res.BtcLeg.Funded.TxID, aerr)
+				}
+				switch abs {
+				case xchain.BTCTxAbsenceConflictingSpend:
+					if ab, ok := r.Ops.(btcTxAbandoner); ok {
+						if abErr := ab.AbandonBTCTx(res.BtcLeg.Funded.TxID); abErr != nil {
+							return res, fmt.Errorf("abandon unmined BTC lock %s: %w", res.BtcLeg.Funded.TxID, abErr)
+						}
+					}
+					return end("BTC lock never landed on chain (funding input spent elsewhere)")
+				case xchain.BTCTxAbsenceConflictingUnconfirmed:
+					return res, fmt.Errorf("BTC lock %s invalidated by unconfirmed conflicting spend; waiting for %d confirmations", res.BtcLeg.Funded.TxID, minBtcConf)
+				case xchain.BTCTxAbsenceInputsUnspent:
+					btcMTP, merr := r.BtcMedianTime()
+					if merr != nil {
+						return res, merr
+					}
+					if btcMTP < int64(tBtc) {
+						return res, fmt.Errorf("BTC lock %s is absent from chain and mempool; waiting until T_btc %d", res.BtcLeg.Funded.TxID, tBtc)
+					}
+					if ab, ok := r.Ops.(btcTxAbandoner); ok {
+						if abErr := ab.AbandonBTCTx(res.BtcLeg.Funded.TxID); abErr != nil {
+							return res, fmt.Errorf("abandon unmined BTC lock %s: %w", res.BtcLeg.Funded.TxID, abErr)
+						}
+					}
+					resp, ok := r.Ops.(btcInputRespender)
+					if !ok {
+						return res, fmt.Errorf("BTC lock %s absent past T_btc %d with unspent inputs; cannot self-spend input to invalidate", res.BtcLeg.Funded.TxID, tBtc)
+					}
+					rtxid, rerr := resp.RespendBTCInputs(res.BtcLeg.Inputs)
+					if rerr != nil {
+						return res, fmt.Errorf("BTC lock %s never landed; failed to self-spend funding input: %w", res.BtcLeg.Funded.TxID, rerr)
+					}
+					return res, fmt.Errorf("BTC lock %s never landed; broadcast conflicting self-spend %s and waiting for %d confirmations before ending", res.BtcLeg.Funded.TxID, rtxid, minBtcConf)
+				}
+			}
+		}
 		btcClaimedBySeller := false
 
 		// Reconcile the BTC leg outpoint when the backend supports classification
@@ -274,10 +380,6 @@ func ResumeRestricted(r *RestrictedSwap, res *RestrictedResult, newOps func(hash
 			r.update(res)
 		}
 
-		tBtc := res.TBtc
-		if tBtc == 0 {
-			tBtc = res.BtcLeg.Locktime
-		}
 		htlcSpent := false
 		htlcUnknown := false
 		var spendErr error

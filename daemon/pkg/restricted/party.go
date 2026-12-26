@@ -194,6 +194,12 @@ type Locked struct {
 	// Reserve holds the wallet coins the lock set aside to pay the two refunds'
 	// fees, so a refund never waits on a coin the wallet spent meanwhile.
 	Reserve []Coin
+	// Inputs holds all funding input outpoints of the lock transaction so
+	// resume can verify whether a pre-broadcast persisted lock never landed.
+	Inputs []Outpoint `json:",omitempty"`
+	// FeeInputs holds the wallet fee input outpoints locked for the lock
+	// transaction so resume can unlock them if the lock never landed.
+	FeeInputs []Outpoint `json:",omitempty"`
 }
 
 // ReserveLockError reports that a lock transaction was broadcast on the chain
@@ -428,6 +434,14 @@ func (p *Party) ReserveLock(value uint64, potAsset string, potValue, rfaPerVb ui
 // LockReserved moves value of the asset from the seller's enclave into the HTLC,
 // with the pot beside it, spending the coins held by resv.
 func (p *Party) LockReserved(t SwapTerms, resv *LockReservation) (locked *Locked, retErr error) {
+	return p.LockReservedWithHook(t, resv, nil)
+}
+
+// LockReservedWithHook is LockReserved with an optional beforeBroadcast hook
+// invoked after the lock transaction is built, policy-cosigned, and
+// wallet-signed, immediately before sendrawtransaction. If beforeBroadcast
+// returns an error, the transaction is not broadcast and the error is returned.
+func (p *Party) LockReservedWithHook(t SwapTerms, resv *LockReservation, beforeBroadcast func(*Locked) error) (locked *Locked, retErr error) {
 	if p == nil || p.Node == nil || p.Node.Chain == nil || p.Policy == nil || p.Key == nil {
 		return nil, fmt.Errorf("restricted party is incomplete")
 	}
@@ -465,13 +479,14 @@ func (p *Party) LockReserved(t SwapTerms, resv *LockReservation) (locked *Locked
 	resv.mu.Unlock()
 
 	broadcastOK := false
+	keepLocked := false
 	defer func() {
 		var doClean, enclaveDone bool
 		var cleanFee, cleanEnclave []Coin
 		var node *Node
 		resv.mu.Lock()
 		resv.inUse = false
-		if broadcastOK {
+		if broadcastOK || keepLocked {
 			resv.spent = true
 		}
 		if resv.released && !resv.cleaning && !resv.cleaned {
@@ -484,7 +499,7 @@ func (p *Party) LockReserved(t SwapTerms, resv *LockReservation) (locked *Locked
 		}
 		resv.mu.Unlock()
 		if doClean {
-			if cerr := resv.finishCleanup(node, broadcastOK, enclaveDone, cleanEnclave, cleanFee); cerr != nil {
+			if cerr := resv.finishCleanup(node, broadcastOK || keepLocked, enclaveDone, cleanEnclave, cleanFee); cerr != nil {
 				retErr = errors.Join(retErr, fmt.Errorf("release lock reservation: %w", cerr))
 			}
 		}
@@ -578,11 +593,26 @@ func (p *Party) LockReserved(t SwapTerms, resv *LockReservation) (locked *Locked
 		return nil, err
 	}
 	l := &Locked{Terms: t, Txid: txid, HTLCVout: 0, PotVout: 1}
+	for _, in := range u.Tx.Inputs {
+		l.Inputs = append(l.Inputs, InputOutpoint(in))
+	}
+	for _, fc := range feeCoins {
+		l.FeeInputs = append(l.FeeInputs, Outpoint{Txid: fc.Txid, Vout: fc.Vout})
+	}
 	for i, o := range u.Tx.Outputs {
 		if bytes.Equal(o.Script, r1) {
 			c := Coin{Txid: txid, Vout: uint32(i), Asset: s.PotAsset, Value: refundFee, Script: r1}
 			l.Reserve = append(l.Reserve, c)
 		}
+	}
+	if beforeBroadcast != nil {
+		if err := beforeBroadcast(l); err != nil {
+			return nil, err
+		}
+	}
+	xInputs := make([]xchain.Outpoint, 0, len(l.Inputs))
+	for _, in := range l.Inputs {
+		xInputs = append(xInputs, xchain.Outpoint{TxID: in.Txid, Vout: in.Vout})
 	}
 	// Serialize broadcast and persistent locking of the newly created refund
 	// reserve outputs with coin selection (including SelectFeeCoins, which scans
@@ -601,6 +631,10 @@ func (p *Party) LockReserved(t SwapTerms, resv *LockReservation) (locked *Locked
 				}
 			}
 			if !onChain {
+				if p.Node.Chain.IsDefiniteBroadcastRejectionWithInputs(txid, xInputs, err) {
+					return nil, &xchain.DefiniteBroadcastRejectionError{TxID: txid, Err: err}
+				}
+				keepLocked = true
 				return nil, err
 			}
 		}
@@ -620,6 +654,12 @@ func (p *Party) LockReserved(t SwapTerms, resv *LockReservation) (locked *Locked
 // the pot beside it, as one transaction its policy server co-signs. The lock
 // also sets aside two coins of the pot's asset for the refunds' fees.
 func (p *Party) Lock(t SwapTerms, rfaPerVb uint64) (locked *Locked, retErr error) {
+	return p.LockWithHook(t, rfaPerVb, nil)
+}
+
+// LockWithHook is Lock with an optional beforeBroadcast hook invoked after the
+// lock transaction is built and signed, immediately before sendrawtransaction.
+func (p *Party) LockWithHook(t SwapTerms, rfaPerVb uint64, beforeBroadcast func(*Locked) error) (locked *Locked, retErr error) {
 	if p == nil {
 		return nil, fmt.Errorf("restricted party is incomplete")
 	}
@@ -632,10 +672,16 @@ func (p *Party) Lock(t SwapTerms, rfaPerVb uint64) (locked *Locked, retErr error
 	}
 	defer func() {
 		if rerr := resv.Release(); rerr != nil {
+			var defRej *xchain.DefiniteBroadcastRejectionError
+			if errors.As(retErr, &defRej) {
+				// Release failed: strip DefiniteBroadcastRejectionError so callers
+				// retain state to reconcile still-locked wallet coins.
+				retErr = defRej.Err
+			}
 			retErr = errors.Join(retErr, fmt.Errorf("release lock reservation: %w", rerr))
 		}
 	}()
-	return p.LockReserved(t, resv)
+	return p.LockReservedWithHook(t, resv, beforeBroadcast)
 }
 
 const (

@@ -9,12 +9,20 @@ package restricted
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/aejkcs50/seqdex/daemon/pkg/covenant"
+	"github.com/aejkcs50/seqdex/daemon/pkg/xchain"
 )
+
+// ErrGatedNeverLanded is returned by RefundGatedAt when a pre-broadcast
+// persisted placement transaction is proven absent from the active chain and
+// mempool (either its inputs were spent elsewhere and buried, or expiry has
+// passed with its inputs still unspent).
+var ErrGatedNeverLanded = errors.New("gated placement never landed on chain")
 
 // The policy server admits an order whose expiry is between 1 hour and 30 days
 // ahead; the maker keeps a margin on both sides of that window.
@@ -42,6 +50,12 @@ type Placed struct {
 	MakerProg []byte // the v1 program the fills pay
 	// Reserve is the wallet coin set aside to pay the refund's fee.
 	Reserve Coin
+	// Inputs holds all funding input outpoints of the placement transaction so
+	// resume can verify whether a pre-broadcast persisted placement never landed.
+	Inputs []Outpoint `json:",omitempty"`
+	// FeeInputs holds the wallet fee input outpoints locked for the placement
+	// transaction so resume can unlock them if the placement never landed.
+	FeeInputs []Outpoint `json:",omitempty"`
 }
 
 // GatedOrder builds the order's terms from the policy server's records: the
@@ -72,6 +86,14 @@ func (p *Party) GatedOrder(t GatedTerms, makerProg []byte, expiry uint32) (coven
 // order: output 0 the order, then the asset's change home to the enclave, the
 // reserve coin for the refund's fee, the fee asset's change, and the fee.
 func (p *Party) PlaceGated(t GatedTerms, rfaPerVb uint64) (*Placed, error) {
+	return p.PlaceGatedWithHook(t, rfaPerVb, nil)
+}
+
+// PlaceGatedWithHook is PlaceGated with an optional beforeBroadcast hook
+// invoked after the placement transaction is built, policy-cosigned, and
+// wallet-signed, immediately before sendrawtransaction. If beforeBroadcast
+// returns an error, the transaction is not broadcast and fee coins are unlocked.
+func (p *Party) PlaceGatedWithHook(t GatedTerms, rfaPerVb uint64, beforeBroadcast func(*Placed) error) (*Placed, error) {
 	if rfaPerVb == 0 {
 		return nil, fmt.Errorf("fee rate must be positive")
 	}
@@ -213,12 +235,55 @@ func (p *Party) PlaceGated(t GatedTerms, rfaPerVb uint64) (*Placed, error) {
 	if err := p.Node.SignWallet(u); err != nil {
 		return fail(err)
 	}
-	if _, err := p.Node.Broadcast(u); err != nil {
-		return fail(err)
-	}
 	pl := &Placed{Terms: t, Order: g, Txid: txid, Vout: 0, MakerProg: makerProg[:],
 		Reserve: Coin{Txid: txid, Vout: reserveVout, Asset: feeAsset, Value: refundFee, Script: reserveSPK}}
-	_ = p.Node.Lock([]Coin{pl.Reserve})
+	for _, in := range u.Tx.Inputs {
+		pl.Inputs = append(pl.Inputs, InputOutpoint(in))
+	}
+	for _, fc := range feeCoins {
+		pl.FeeInputs = append(pl.FeeInputs, Outpoint{Txid: fc.Txid, Vout: fc.Vout})
+	}
+	if beforeBroadcast != nil {
+		if err := beforeBroadcast(pl); err != nil {
+			return fail(err)
+		}
+	}
+	xInputs := make([]xchain.Outpoint, 0, len(pl.Inputs))
+	for _, in := range pl.Inputs {
+		xInputs = append(xInputs, xchain.Outpoint{TxID: in.Txid, Vout: in.Vout})
+	}
+	reserveErr, broadcastErr := func() (error, error) {
+		p.Node.selectMu.Lock()
+		defer p.Node.selectMu.Unlock()
+		if _, err := p.Node.Broadcast(u); err != nil {
+			onChain := p.Node.InMempool(txid)
+			if !onChain {
+				if bh, berr := p.Node.Chain.BlockHashOfTx(txid); berr == nil && bh != "" {
+					onChain = true
+				}
+			}
+			if !onChain {
+				return nil, err
+			}
+		}
+		return p.Node.Lock([]Coin{pl.Reserve}), nil
+	}()
+	if broadcastErr != nil {
+		if p.Node.Chain.IsDefiniteBroadcastRejectionWithInputs(txid, xInputs, broadcastErr) {
+			if uerr := p.Node.Unlock(feeCoins); uerr != nil {
+				// Keep the error non-definite if unlocking failed so callers
+				// retain state to reconcile the still-locked coins.
+				return nil, fmt.Errorf("%w (unlock fee coins failed: %v)", broadcastErr, uerr)
+			}
+			return nil, &xchain.DefiniteBroadcastRejectionError{TxID: txid, Err: broadcastErr}
+		}
+		// Ambiguous broadcast error: keep feeCoins locked so another operation
+		// does not double-spend them while exposure cannot be ruled out.
+		return nil, broadcastErr
+	}
+	if reserveErr != nil {
+		return pl, &ReserveLockError{Err: reserveErr}
+	}
 	return pl, nil
 }
 
@@ -256,7 +321,51 @@ func (p *Party) RefundGatedAt(pl *Placed, rfaPerVb uint64) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	reconcileNeverLanded := func(allowCancel bool) (bool, error) {
+		if len(pl.Inputs) == 0 {
+			return false, nil
+		}
+		abs, aerr := p.Node.CheckTxAbsence(pl.Txid, []uint32{pl.Vout}, pl.Inputs)
+		if aerr != nil {
+			return false, aerr
+		}
+		switch abs {
+		case TxAbsenceConflictingSpend:
+			if abErr := p.Node.AbandonTransaction(pl.Txid); abErr != nil {
+				return false, fmt.Errorf("abandon unmined placement %s: %w", pl.Txid, abErr)
+			}
+			if uerr := p.Node.UnlockOutpoints(pl.FeeInputs); uerr != nil {
+				return false, fmt.Errorf("unlocking unused placement fee inputs: %w", uerr)
+			}
+			if pl.Reserve.Txid != "" {
+				if uerr := p.Node.UnlockOutpoints([]Outpoint{{Txid: pl.Reserve.Txid, Vout: pl.Reserve.Vout}}); uerr != nil {
+					return false, fmt.Errorf("unlocking unused placement reserve: %w", uerr)
+				}
+			}
+			return true, nil
+		case TxAbsenceConflictingUnconfirmed:
+			return false, fmt.Errorf("placement %s invalidated by unconfirmed conflicting spend; waiting for %d confirmations", pl.Txid, RefundDepth)
+		case TxAbsenceInputsUnspent:
+			if !allowCancel {
+				return false, nil
+			}
+			if abErr := p.Node.AbandonTransaction(pl.Txid); abErr != nil {
+				return false, fmt.Errorf("abandon unmined placement %s: %w", pl.Txid, abErr)
+			}
+			rtxid, cerr := p.Node.CancelAbsentTx(pl.Txid, pl.FeeInputs, pl.Terms.FeeAsset, rfaPerVb)
+			if cerr != nil {
+				return false, cerr
+			}
+			return false, fmt.Errorf("placement %s never landed; broadcast conflicting self-spend %s and waiting for %d confirmations", pl.Txid, rtxid, RefundDepth)
+		}
+		return false, nil
+	}
 	if mtp <= int64(pl.Order.Expiry) {
+		if neverLanded, nerr := reconcileNeverLanded(false); nerr != nil {
+			return "", nerr
+		} else if neverLanded {
+			return "", ErrGatedNeverLanded
+		}
 		return "", fmt.Errorf("the refund opens at the expiry %d (median time %d)", pl.Order.Expiry, mtp)
 	}
 	tree, err := pl.Order.Tree()
@@ -299,6 +408,13 @@ func (p *Party) RefundGatedAt(pl *Placed, rfaPerVb uint64) (string, error) {
 			leaf := covenant.TapLeaf{Script: tree.RefundLeaf, Control: tree.RefundControl}
 			rtxid, _, err := p.refundLeg(*c, home, leaf, pl.Order.Expiry, reserve, nil, rates, excludeAssets, skipOutpoints, rfaPerVb)
 			return rtxid, err
+		}
+		if i == 0 {
+			if neverLanded, nerr := reconcileNeverLanded(true); nerr != nil {
+				return "", nerr
+			} else if neverLanded {
+				return "", ErrGatedNeverLanded
+			}
 		}
 		info, witness, err := p.Node.SpendWitnessInfoSince(txid, vout, fromBlock)
 		if err != nil {

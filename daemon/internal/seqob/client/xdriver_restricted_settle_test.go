@@ -334,6 +334,15 @@ func (f *settleFakeChain) start(t *testing.T) *xchain.Chain {
 				return
 			}
 			reply(nil, -5, "Invalid or non-wallet transaction id")
+		case "abandontransaction":
+			var txid string
+			_ = json.Unmarshal(req.Params[0], &txid)
+			if _, ok := f.walletTxs[txid]; ok {
+				delete(f.walletTxs, txid)
+				reply(nil, 0, "")
+				return
+			}
+			reply(nil, -5, "Invalid or non-wallet transaction id")
 		case "getblockcount":
 			reply(f.tipHeight, 0, "")
 		case "getbestblockhash":
@@ -400,8 +409,10 @@ func (f *settleFakeChain) start(t *testing.T) *xchain.Chain {
 				reply(nil, -1, err.Error())
 				return
 			}
-			for i := 1; i < len(tx.Inputs); i++ {
-				tx.Inputs[i].Witness = [][]byte{bytes.Repeat([]byte{0xaa}, 72), bytes.Repeat([]byte{0x02}, 33)}
+			for i := 0; i < len(tx.Inputs); i++ {
+				if len(tx.Inputs[i].Witness) == 0 {
+					tx.Inputs[i].Witness = [][]byte{bytes.Repeat([]byte{0xaa}, 72), bytes.Repeat([]byte{0x02}, 33)}
+				}
 			}
 			outHex, _ := tx.ToHex()
 			reply(map[string]interface{}{"hex": outHex, "complete": true}, 0, "")

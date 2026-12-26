@@ -1,12 +1,18 @@
 package xchain
 
 import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/txscript"
+	"github.com/btcsuite/btcd/wire"
 )
 
 // BitcoinChain is the maker's view of the REAL Bitcoin parent (bitcoind regtest
@@ -99,6 +105,391 @@ func (c *BitcoinChain) RawTxAndConfirmations(txid string) (string, int, error) {
 func (c *BitcoinChain) Broadcast(rawHex string) (string, error) {
 	var txid string
 	return txid, c.rpc.Call(&txid, "sendrawtransaction", rawHex)
+}
+
+// IsDefiniteBroadcastRejection reports whether err is a definite JSON-RPC
+// rejection from sendrawtransaction AND probing bitcoind confirms txid is
+// absent from the mempool, txindex/chain (-5), and wallet active chain.
+// Returns false on transport/timeout errors or if txid may already be present.
+func (c *BitcoinChain) IsDefiniteBroadcastRejection(txid string, err error) bool {
+	return c.IsDefiniteBroadcastRejectionWithInputs(txid, nil, err)
+}
+
+// IsDefiniteBroadcastRejectionWithInputs is IsDefiniteBroadcastRejection that,
+// when inputs are provided, also requires consensus evidence via gettxout on
+// the funding inputs so a txindex=0 node cannot misclassify a mined tx.
+func (c *BitcoinChain) IsDefiniteBroadcastRejectionWithInputs(txid string, inputs []Outpoint, err error) bool {
+	if txid == "" || err == nil {
+		return false
+	}
+	var re *rpcErr
+	if !errors.As(err, &re) || !isDefiniteRejectionCode(re.Code) {
+		return false
+	}
+	var mpEntry json.RawMessage
+	mpErr := c.rpc.Call(&mpEntry, "getmempoolentry", txid)
+	var mpRE *rpcErr
+	if !errors.As(mpErr, &mpRE) || mpRE.Code != -5 {
+		return false
+	}
+	var probe json.RawMessage
+	perr := c.rpc.Call(&probe, "getrawtransaction", txid, false)
+	var pre *rpcErr
+	if !errors.As(perr, &pre) || pre.Code != -5 {
+		return false
+	}
+	var wtx struct {
+		Confirmations int64 `json:"confirmations"`
+	}
+	werr := c.rpc.Call(&wtx, "gettransaction", txid, true)
+	if werr == nil {
+		if wtx.Confirmations >= 0 {
+			return false
+		}
+	} else {
+		var wre *rpcErr
+		if !errors.As(werr, &wre) || wre.Code != -5 {
+			return false
+		}
+	}
+	if len(inputs) > 0 {
+		anyUnspent := false
+		for _, in := range inputs {
+			if in.TxID == "" {
+				continue
+			}
+			var utxo *struct {
+				Confirmations int `json:"confirmations"`
+			}
+			if gerr := c.rpc.Call(&utxo, "gettxout", in.TxID, in.Vout, true); gerr != nil {
+				return false
+			}
+			if utxo != nil {
+				anyUnspent = true
+				break
+			}
+		}
+		if !anyUnspent {
+			anyOtherSpender := false
+			for _, in := range inputs {
+				if in.TxID == "" {
+					continue
+				}
+				spender, serr := c.findSpender(in.TxID, in.Vout)
+				if serr != nil || spender == "" {
+					continue
+				}
+				if strings.EqualFold(spender, txid) {
+					return false
+				}
+				anyOtherSpender = true
+				break
+			}
+			if !anyOtherSpender {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// AbandonTransaction marks an unconfirmed, non-mempool wallet transaction as
+// abandoned. Returns nil if the wallet does not hold txid.
+func (c *BitcoinChain) AbandonTransaction(txid string) error {
+	var nothing interface{}
+	if err := c.rpc.Call(&nothing, "abandontransaction", txid); err != nil {
+		if strings.Contains(err.Error(), "Invalid or non-wallet transaction id") {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// RespendBestInput selects the largest still-unspent wallet funding input from
+// inputs and sweeps it back to a fresh address of this wallet so any
+// unconfirmed/evicted transaction referencing it can never confirm once this
+// spend is buried. Broadcasts at most one transaction and reconciles ambiguous
+// transport errors against the mempool/UTXO set so retries never double-spend
+// multiple wallet inputs.
+func (c *BitcoinChain) RespendBestInput(inputs []Outpoint) (string, error) {
+	if len(inputs) == 0 {
+		return "", fmt.Errorf("respend input: no inputs recorded")
+	}
+	var best Outpoint
+	var bestVal uint64
+	for _, in := range inputs {
+		if in.TxID == "" {
+			continue
+		}
+		var utxo *struct {
+			Value json.Number `json:"value"`
+		}
+		if err := c.rpc.Call(&utxo, "gettxout", in.TxID, in.Vout, true); err != nil {
+			return "", fmt.Errorf("respend input %s:%d gettxout: %w", in.TxID, in.Vout, err)
+		}
+		if utxo == nil {
+			continue
+		}
+		valSats := coinsToAtoms(utxo.Value)
+		if valSats > bestVal {
+			bestVal = valSats
+			best = in
+		}
+	}
+	if bestVal == 0 {
+		return "", fmt.Errorf("respend input: no unspent positive-value input available")
+	}
+	return c.respendInputWithValue(best, bestVal)
+}
+
+// RespendInput spends a single unspent wallet funding input back to a fresh
+// address of this wallet.
+func (c *BitcoinChain) RespendInput(in Outpoint) (string, error) {
+	return c.RespendBestInput([]Outpoint{in})
+}
+
+func (c *BitcoinChain) respendInputWithValue(in Outpoint, valSats uint64) (string, error) {
+	var addr string
+	if err := c.rpc.Call(&addr, "getnewaddress"); err != nil {
+		return "", fmt.Errorf("respend input getnewaddress: %w", err)
+	}
+	rate, _ := c.GoingRate()
+	if rate <= 0 {
+		rate = 1
+	}
+	fee := uint64(math.Ceil(rate * 150))
+	if fee < 300 {
+		fee = 300
+	}
+	const dustSats = 546
+	var rawHex string
+	ins := []map[string]interface{}{{"txid": in.TxID, "vout": in.Vout}}
+	if valSats > fee+dustSats {
+		outSats := valSats - fee
+		outCoins := fmt.Sprintf("%d.%08d", outSats/coin, outSats%coin)
+		outs := []map[string]interface{}{{addr: outCoins}}
+		if err := c.rpc.Call(&rawHex, "createrawtransaction", ins, outs, uint32(0), true); err != nil {
+			return "", fmt.Errorf("respend createrawtransaction: %w", err)
+		}
+	} else {
+		outs := []map[string]interface{}{{addr: fmt.Sprintf("%d.%08d", valSats/coin, valSats%coin)}}
+		if err := c.rpc.Call(&rawHex, "createrawtransaction", ins, outs, uint32(0), true); err != nil {
+			return "", fmt.Errorf("respend createrawtransaction: %w", err)
+		}
+		var funded struct {
+			Hex string `json:"hex"`
+		}
+		if err := c.rpc.Call(&funded, "fundrawtransaction", rawHex, map[string]interface{}{
+			"fee_rate":    rate,
+			"replaceable": true,
+		}); err != nil {
+			return "", fmt.Errorf("respend fundrawtransaction: %w", err)
+		}
+		if funded.Hex == "" {
+			return "", fmt.Errorf("respend fundrawtransaction returned empty hex")
+		}
+		rawHex = funded.Hex
+	}
+	var signed struct {
+		Hex      string `json:"hex"`
+		Complete bool   `json:"complete"`
+		Errors   []struct {
+			Error string `json:"error"`
+		} `json:"errors"`
+	}
+	if err := c.rpc.Call(&signed, "signrawtransactionwithwallet", rawHex); err != nil {
+		return "", fmt.Errorf("respend signrawtransactionwithwallet: %w", err)
+	}
+	if !signed.Complete || signed.Hex == "" {
+		if len(signed.Errors) > 0 && signed.Errors[0].Error != "" {
+			return "", fmt.Errorf("respend sign incomplete: %s", signed.Errors[0].Error)
+		}
+		return "", fmt.Errorf("respend sign incomplete")
+	}
+	rawBytes, err := hex.DecodeString(signed.Hex)
+	if err != nil {
+		return "", fmt.Errorf("decode signed respend hex: %w", err)
+	}
+	var msg wire.MsgTx
+	if err := msg.Deserialize(bytes.NewReader(rawBytes)); err != nil {
+		return "", fmt.Errorf("parse signed respend tx: %w", err)
+	}
+	wantTxid := msg.TxHash().String()
+	txid, err := c.Broadcast(signed.Hex)
+	if err != nil {
+		var mp json.RawMessage
+		if merr := c.rpc.Call(&mp, "getmempoolentry", wantTxid); merr == nil {
+			return wantTxid, nil
+		}
+		return "", fmt.Errorf("respend sendrawtransaction: %w", err)
+	}
+	if txid == "" {
+		return wantTxid, nil
+	}
+	return txid, nil
+}
+
+// BTCTxAbsence classifies whether a persisted pre-broadcast Bitcoin lock
+// transaction is present on-chain/mempool or proven absent via its inputs.
+type BTCTxAbsence int
+
+const (
+	// BTCTxAbsenceUnknown means absence could not be proved (RPC error,
+	// missing funding inputs metadata, or inputs spent by an unknown tx).
+	BTCTxAbsenceUnknown BTCTxAbsence = iota
+	// BTCTxAbsencePresent means the transaction is in the mempool, confirmed
+	// on the active chain, has an unspent output, or spent one of its inputs.
+	BTCTxAbsencePresent
+	// BTCTxAbsenceConflictingSpend means the transaction is absent from
+	// mempool/chain/wallet AND at least one of its funding inputs was spent by
+	// a different transaction buried at least minConf confirmations deep.
+	BTCTxAbsenceConflictingSpend
+	// BTCTxAbsenceConflictingUnconfirmed means the transaction is absent from
+	// mempool/chain/wallet AND at least one of its funding inputs was spent by
+	// a different transaction in the mempool or with fewer than minConf confs.
+	BTCTxAbsenceConflictingUnconfirmed
+	// BTCTxAbsenceInputsUnspent means the transaction is absent from
+	// mempool/chain/wallet AND at least one of its funding inputs is still
+	// unspent in the UTXO set (mempool-aware).
+	BTCTxAbsenceInputsUnspent
+)
+
+// CheckTxAbsence checks whether txid (expected to create vout paying
+// redeemScript using inputs) exists on Bitcoin or is provably absent from the
+// active chain and mempool. When redeemScript is provided, any conflicting
+// spender of a funding input is checked via locateInTx so a malleated funding
+// transaction that confirmed under a different txid is never misclassified as
+// absent. Works even without -txindex by consulting gettxout on funding inputs.
+// Fails closed (BTCTxAbsenceUnknown + err) on any transient/transport error.
+func (c *BitcoinChain) CheckTxAbsence(txid string, vout uint32, redeemScript []byte, inputs []Outpoint, minConf int) (BTCTxAbsence, error) {
+	if txid == "" || len(inputs) == 0 {
+		return BTCTxAbsenceUnknown, nil
+	}
+	if minConf < 1 {
+		minConf = 1
+	}
+
+	// 1) Output unspent (mempool-aware)?
+	var utxo *struct {
+		Confirmations int `json:"confirmations"`
+	}
+	if err := c.rpc.Call(&utxo, "gettxout", txid, vout, true); err != nil {
+		return BTCTxAbsenceUnknown, fmt.Errorf("gettxout %s:%d: %w", txid, vout, err)
+	}
+	if utxo != nil {
+		return BTCTxAbsencePresent, nil
+	}
+
+	// 2) In mempool?
+	var mp json.RawMessage
+	if err := c.rpc.Call(&mp, "getmempoolentry", txid); err == nil {
+		return BTCTxAbsencePresent, nil
+	} else if !IsRPCErrorCode(err, -5) {
+		return BTCTxAbsenceUnknown, fmt.Errorf("getmempoolentry %s: %w", txid, err)
+	}
+
+	// 3) Confirmed or in mempool via getrawtransaction?
+	var raw struct {
+		BlockHash     string `json:"blockhash"`
+		Confirmations *int64 `json:"confirmations"`
+	}
+	if err := c.rpc.Call(&raw, "getrawtransaction", txid, true); err == nil {
+		if raw.BlockHash == "" || raw.Confirmations == nil || *raw.Confirmations > 0 {
+			return BTCTxAbsencePresent, nil
+		}
+	} else if !IsRPCErrorCode(err, -5) {
+		return BTCTxAbsenceUnknown, fmt.Errorf("getrawtransaction %s: %w", txid, err)
+	}
+
+	// 4) Known confirmed in wallet?
+	var wtx struct {
+		Confirmations int64 `json:"confirmations"`
+	}
+	if err := c.rpc.Call(&wtx, "gettransaction", txid, true); err == nil {
+		if wtx.Confirmations > 0 {
+			return BTCTxAbsencePresent, nil
+		}
+	} else if !IsRPCErrorCode(err, -5) {
+		return BTCTxAbsenceUnknown, fmt.Errorf("gettransaction %s: %w", txid, err)
+	}
+
+	// 5) Consensus proof via funding inputs (txindex-independent).
+	anyInputUnspent := false
+	anyConflictingBuried := false
+	anyConflictingUnconfirmed := false
+	var gettxoutErr error
+	var spendErr error
+	for _, in := range inputs {
+		if in.TxID == "" {
+			continue
+		}
+		var inUtxo *struct {
+			Confirmations int `json:"confirmations"`
+		}
+		if err := c.rpc.Call(&inUtxo, "gettxout", in.TxID, in.Vout, true); err != nil {
+			if gettxoutErr == nil {
+				gettxoutErr = fmt.Errorf("gettxout input %s:%d: %w", in.TxID, in.Vout, err)
+			}
+			continue
+		}
+		if inUtxo != nil {
+			anyInputUnspent = true
+			continue
+		}
+		// Input is spent: locate spender and propagate lookup failures.
+		spender, serr := c.findSpender(in.TxID, in.Vout)
+		if serr != nil {
+			if spendErr == nil {
+				spendErr = fmt.Errorf("find spender of input %s:%d: %w", in.TxID, in.Vout, serr)
+			}
+			continue
+		}
+		if spender == "" {
+			if spendErr == nil {
+				spendErr = fmt.Errorf("input %s:%d is spent by an unknown tx", in.TxID, in.Vout)
+			}
+			continue
+		}
+		if strings.EqualFold(spender, txid) {
+			return BTCTxAbsencePresent, nil
+		}
+		if len(redeemScript) > 0 {
+			loc, lerr := c.locateInTx(spender, redeemScript)
+			if lerr != nil {
+				if spendErr == nil {
+					spendErr = fmt.Errorf("inspect conflicting spender %s of input %s:%d: %w", spender, in.TxID, in.Vout, lerr)
+				}
+				continue
+			}
+			if loc != nil {
+				// Malleated funding tx confirmed under a different txid while
+				// still funding our HTLC P2SH: fail closed (never mark Ended).
+				return BTCTxAbsenceUnknown, fmt.Errorf("funding input %s:%d was spent by %s which still funds the HTLC P2SH at vout %d; inspect before ending", in.TxID, in.Vout, spender, loc.Vout)
+			}
+		}
+		if c.spenderConfirmations(spender) >= minConf {
+			anyConflictingBuried = true
+		} else {
+			anyConflictingUnconfirmed = true
+		}
+	}
+	if gettxoutErr != nil {
+		return BTCTxAbsenceUnknown, gettxoutErr
+	}
+	if anyConflictingBuried && spendErr == nil {
+		return BTCTxAbsenceConflictingSpend, nil
+	}
+	if anyConflictingUnconfirmed && spendErr == nil {
+		return BTCTxAbsenceConflictingUnconfirmed, nil
+	}
+	if spendErr != nil {
+		return BTCTxAbsenceUnknown, spendErr
+	}
+	if anyInputUnspent {
+		return BTCTxAbsenceInputsUnspent, nil
+	}
+	return BTCTxAbsenceUnknown, fmt.Errorf("cannot verify disposition of BTC lock %s", txid)
 }
 
 // NewDestScript returns a fresh wallet address' scriptPubKey for the maker to

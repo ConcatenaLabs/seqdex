@@ -101,6 +101,30 @@ func (o *LiveXcOps) ClassifyBTCLegSpend(leg *xchain.LegLock) (xchain.BTCHTLCSpen
 func (o *LiveXcOps) LockBTCLeg(claimPub, refundPub []byte, amountCoins string, locktime uint32) (*xchain.LegLock, int64, error) {
 	return o.Swap.LockBTCLeg(claimPub, refundPub, amountCoins, locktime)
 }
+func (o *LiveXcOps) LockBTCLegWithHook(claimPub, refundPub []byte, amountCoins string, locktime uint32, beforeBroadcast func(*xchain.LegLock) error) (*xchain.LegLock, int64, error) {
+	return o.Swap.LockBTCLegWithHook(claimPub, refundPub, amountCoins, locktime, beforeBroadcast)
+}
+func (o *LiveXcOps) IsDefiniteBTCBroadcastRejection(txid string, err error) bool {
+	return o.Swap.IsDefiniteBTCBroadcastRejection(txid, err)
+}
+func (o *LiveXcOps) CheckBTCTxAbsence(leg *xchain.LegLock, minConf int) (xchain.BTCTxAbsence, error) {
+	if o.BTC == nil || leg == nil || leg.Funded == nil {
+		return xchain.BTCTxAbsenceUnknown, nil
+	}
+	return o.BTC.CheckTxAbsence(leg.Funded.TxID, leg.Funded.Vout, leg.Script, leg.Inputs, minConf)
+}
+func (o *LiveXcOps) AbandonBTCTx(txid string) error {
+	if o.BTC == nil {
+		return nil
+	}
+	return o.BTC.AbandonTransaction(txid)
+}
+func (o *LiveXcOps) RespendBTCInputs(inputs []xchain.Outpoint) (string, error) {
+	if o.BTC == nil {
+		return "", fmt.Errorf("missing BTC chain")
+	}
+	return o.BTC.RespendBestInput(inputs)
+}
 func (o *LiveXcOps) VerifyBTCLeg(hashH, makerClaimPub, takerRefundPub, providedScript []byte, btcLocktime uint32,
 	txid string, vout uint32, amount uint64, minConf int) (*xchain.VerifiedBTCLeg, error) {
 	// assetID "" = real BTC on the parent chain.

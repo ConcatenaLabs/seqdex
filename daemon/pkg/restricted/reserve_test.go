@@ -389,6 +389,14 @@ func (e *fakeLockEnv) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeRes(nil, map[string]interface{}{"code": -5, "message": "Transaction not in mempool"})
 	case "gettransaction":
 		writeRes(nil, map[string]interface{}{"code": -5, "message": "Invalid or non-wallet transaction id"})
+	case "getrawtransaction":
+		var txid string
+		_ = json.Unmarshal(req.Params[0], &txid)
+		if e.mempoolTxids[txid] {
+			writeRes(map[string]interface{}{"txid": txid}, nil)
+			return
+		}
+		writeRes(nil, map[string]interface{}{"code": -5, "message": "No such mempool or blockchain transaction"})
 	case "getnewaddress":
 		e.nextAddr++
 		addr := fmt.Sprintf("addr-%d", e.nextAddr)

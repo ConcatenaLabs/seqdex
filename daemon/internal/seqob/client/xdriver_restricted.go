@@ -88,6 +88,10 @@ type RestrictedSwap struct {
 
 	// OnUpdate is called whenever the swap gains recoverable state: persist it.
 	OnUpdate func(*RestrictedResult)
+	// OnUpdateErr, when set, persists recoverable state and returns any write
+	// error. Pre-broadcast persistence calls fail closed when OnUpdateErr
+	// returns an error (refusing to broadcast). When nil, OnUpdate is used.
+	OnUpdateErr func(*RestrictedResult) error
 }
 
 // RestrictedResult is a restricted swap's state as its side persists it.
@@ -137,9 +141,19 @@ func (r *RestrictedSwap) logf(f string, a ...interface{}) {
 	}
 }
 
-func (r *RestrictedSwap) update(res *RestrictedResult) {
+func (r *RestrictedSwap) updateErr(res *RestrictedResult) error {
+	if r.OnUpdateErr != nil {
+		return r.OnUpdateErr(res)
+	}
 	if r.OnUpdate != nil {
 		r.OnUpdate(res)
+	}
+	return nil
+}
+
+func (r *RestrictedSwap) update(res *RestrictedResult) {
+	if err := r.updateErr(res); err != nil {
+		r.logf("state write failed: %v", err)
 	}
 }
 
@@ -248,23 +262,62 @@ func (r *RestrictedSwap) sellerLockReserved(res *RestrictedResult, terms restric
 		return nil, "", err
 	}
 	terms.TSeq = tSeq
-	res.FundingStarted = true
-	r.update(res)
+	prevTSeq, prevLocked, prevTerms := res.TSeq, res.Locked, res.Terms
+	prevHTLCAt, prevPotAt, prevStarted := res.HTLCAt, res.PotAt, res.FundingStarted
+	var builtLocked *restricted.Locked
+	beforeBroadcast := func(l *restricted.Locked) error {
+		termsCopy := l.Terms
+		res.TSeq = tSeq
+		res.Locked = l
+		res.Terms = &termsCopy
+		res.HTLCAt = &restricted.Outpoint{Txid: l.Txid, Vout: l.HTLCVout}
+		res.PotAt = &restricted.Outpoint{Txid: l.Txid, Vout: l.PotVout}
+		res.FundingStarted = true
+		if uerr := r.updateErr(res); uerr != nil {
+			res.TSeq, res.Locked, res.Terms = prevTSeq, prevLocked, prevTerms
+			res.HTLCAt, res.PotAt, res.FundingStarted = prevHTLCAt, prevPotAt, prevStarted
+			return fmt.Errorf("persist lock before broadcast: %w", uerr)
+		}
+		builtLocked = l
+		return nil
+	}
 	var locked *restricted.Locked
 	if resv != nil {
-		locked, err = r.Party.LockReserved(terms, resv)
+		locked, err = r.Party.LockReservedWithHook(terms, resv, beforeBroadcast)
 	} else {
-		locked, err = r.Party.Lock(terms, r.RfaPerVb)
+		locked, err = r.Party.LockWithHook(terms, r.RfaPerVb, beforeBroadcast)
 	}
 	if err != nil {
 		var rle *restricted.ReserveLockError
 		if locked != nil && errors.As(err, &rle) {
 			r.logf("warning: %v (lock %s is broadcast; continuing)", rle, locked.Txid)
 		} else {
+			var defRej *xchain.DefiniteBroadcastRejectionError
+			if builtLocked != nil && errors.As(err, &defRej) {
+				if resv != nil {
+					if rerr := resv.Release(); rerr != nil {
+						// Keep pre-broadcast state persisted if unlocking wallet coins failed.
+						return nil, "", fmt.Errorf("lock: %w (release lock reservation failed: %v)", err, rerr)
+					}
+				}
+				res.TSeq, res.Locked, res.Terms = prevTSeq, prevLocked, prevTerms
+				res.HTLCAt, res.PotAt, res.FundingStarted = prevHTLCAt, prevPotAt, prevStarted
+				if rerr := r.updateErr(res); rerr != nil {
+					termsCopy := builtLocked.Terms
+					res.TSeq, res.Locked, res.Terms = tSeq, builtLocked, &termsCopy
+					res.HTLCAt = &restricted.Outpoint{Txid: builtLocked.Txid, Vout: builtLocked.HTLCVout}
+					res.PotAt = &restricted.Outpoint{Txid: builtLocked.Txid, Vout: builtLocked.PotVout}
+					res.FundingStarted = true
+					return nil, "", fmt.Errorf("lock: %w (rollback state write failed: %v)", err, rerr)
+				}
+			}
 			return nil, "", fmt.Errorf("lock: %w", err)
 		}
 	}
-	res.TSeq, res.Locked, res.Terms = tSeq, locked, &locked.Terms
+	termsCopy := locked.Terms
+	res.TSeq, res.Locked, res.Terms = tSeq, locked, &termsCopy
+	res.HTLCAt = &restricted.Outpoint{Txid: locked.Txid, Vout: locked.HTLCVout}
+	res.PotAt = &restricted.Outpoint{Txid: locked.Txid, Vout: locked.PotVout}
 	r.update(res)
 	r.logf("locked %d of %s in the HTLC %s:%d, T_seq %d", r.Value, r.Party.Asset, locked.Txid, locked.HTLCVout, tSeq)
 	for {
@@ -317,9 +370,14 @@ func (r *RestrictedSwap) signPersistAndBroadcastClaim(res *RestrictedResult, ter
 	if err != nil {
 		return fmt.Errorf("claim: %w (the BTC refunds at T_btc %d)", err, tBtc)
 	}
+	prevTxid, prevRaw := res.SeqClaimTxid, res.SeqClaimRaw
 	res.SeqClaimTxid = txid
 	res.SeqClaimRaw = rawHex
-	r.update(res)
+	if uerr := r.updateErr(res); uerr != nil {
+		res.SeqClaimTxid = prevTxid
+		res.SeqClaimRaw = prevRaw
+		return fmt.Errorf("persist claim before broadcast: %w (the BTC refunds at T_btc %d)", uerr, tBtc)
+	}
 	btxid, err := r.Party.Node.Chain.Broadcast(rawHex)
 	if err != nil {
 		// Only clear the persisted signed claim when the node returned a
@@ -464,6 +522,89 @@ func (r *RestrictedSwap) waitBuyerClaimBuried(res *RestrictedResult, terms restr
 // broadcast txids, and confirmed counterparty refunds are all detected cleanly.
 type btcLegClassifier interface {
 	ClassifyBTCLegSpend(leg *xchain.LegLock) (status xchain.BTCHTLCSpendStatus, confs int, err error)
+}
+
+// btcLegHookLocker is an optional capability on XcOps (implemented by
+// LiveXcOps) that persists the built BTC lock transaction before broadcasting.
+type btcLegHookLocker interface {
+	LockBTCLegWithHook(claimPub, refundPub []byte, amountCoins string, locktime uint32, beforeBroadcast func(*xchain.LegLock) error) (*xchain.LegLock, int64, error)
+	IsDefiniteBTCBroadcastRejection(txid string, err error) bool
+}
+
+// btcTxAbsenceChecker is an optional capability on XcOps (implemented by
+// LiveXcOps) that checks whether a persisted pre-broadcast BTC lock never landed.
+type btcTxAbsenceChecker interface {
+	CheckBTCTxAbsence(leg *xchain.LegLock, minConf int) (xchain.BTCTxAbsence, error)
+}
+
+// btcTxAbandoner is an optional capability on XcOps (implemented by LiveXcOps)
+// that abandons an unmined wallet transaction when proven absent.
+type btcTxAbandoner interface {
+	AbandonBTCTx(txid string) error
+}
+
+// btcInputRespender is an optional capability on XcOps (implemented by
+// LiveXcOps) that sweeps the largest unspent wallet funding input back to the
+// wallet to permanently invalidate an unconfirmed/evicted BTC lock transaction.
+type btcInputRespender interface {
+	RespendBTCInputs(inputs []xchain.Outpoint) (string, error)
+}
+
+// buyerLockBTC builds, persists (fail-closed before broadcast), and broadcasts
+// the buyer's BTC HTLC leg. On definite Bitcoin RPC broadcast rejection it
+// rolls back res.BtcLeg and res.FundingStarted; on ambiguous transport errors
+// it retains res.BtcLeg so -resume reconciles against the chain.
+func (r *RestrictedSwap) buyerLockBTC(res *RestrictedResult, claimPub, refundPub []byte, amountCoins string, locktime uint32) (*xchain.LegLock, int64, error) {
+	if hl, ok := r.Ops.(btcLegHookLocker); ok {
+		prevLeg, prevStarted := res.BtcLeg, res.FundingStarted
+		var builtLeg *xchain.LegLock
+		beforeBroadcast := func(leg *xchain.LegLock) error {
+			res.BtcLeg = leg
+			res.FundingStarted = true
+			if uerr := r.updateErr(res); uerr != nil {
+				res.BtcLeg = prevLeg
+				res.FundingStarted = prevStarted
+				return fmt.Errorf("persist BTC lock before broadcast: %w", uerr)
+			}
+			builtLeg = leg
+			return nil
+		}
+		leg, hp, err := hl.LockBTCLegWithHook(claimPub, refundPub, amountCoins, locktime, beforeBroadcast)
+		if err != nil {
+			var defRej *xchain.DefiniteBroadcastRejectionError
+			if builtLeg != nil && errors.As(err, &defRej) {
+				res.BtcLeg = prevLeg
+				res.FundingStarted = prevStarted
+				if rerr := r.updateErr(res); rerr != nil {
+					res.BtcLeg = builtLeg
+					res.FundingStarted = true
+					return nil, 0, fmt.Errorf("%w (rollback state write failed: %v)", err, rerr)
+				}
+			}
+			return nil, 0, err
+		}
+		if leg != res.BtcLeg {
+			res.BtcLeg = leg
+			r.update(res)
+		}
+		return leg, hp, nil
+	}
+	// Legacy/mock XcOps fallback (all live backends use LiveXcOps which
+	// implements btcLegHookLocker): persist FundingStarted before LockBTCLeg
+	// so any crash before res.BtcLeg is written remains pending on resume.
+	prevStarted := res.FundingStarted
+	res.FundingStarted = true
+	if uerr := r.updateErr(res); uerr != nil {
+		res.FundingStarted = prevStarted
+		return nil, 0, fmt.Errorf("persist before BTC lock: %w", uerr)
+	}
+	leg, hp, err := r.Ops.LockBTCLeg(claimPub, refundPub, amountCoins, locktime)
+	if err != nil {
+		return nil, 0, err
+	}
+	res.BtcLeg = leg
+	r.update(res)
+	return leg, hp, nil
 }
 
 var errBTCLegRefunded = errors.New("the BTC leg has already been refunded")
@@ -892,15 +1033,11 @@ func RunTakerRestrictedBuy(r *RestrictedSwap, makerAID string, secret []byte, bt
 		return res, err
 	}
 	res.TBtc = terms.BtcLocktime
-	res.FundingStarted = true
-	r.update(res)
-	leg, hp, err := r.Ops.LockBTCLeg(makerClaim, btcRefund.PubKey(), atomsToCoins(r.BtcAmount), terms.BtcLocktime)
+	leg, hp, err := r.buyerLockBTC(res, makerClaim, btcRefund.PubKey(), atomsToCoins(r.BtcAmount), terms.BtcLocktime)
 	if err != nil {
 		sendXcFail(r.Crypter, send, "btc_lock_failed", err.Error())
 		return res, err
 	}
-	res.BtcLeg = leg
-	r.update(res)
 	{ // buried MinBTCConf deep before the seller is told: it locks against nothing shallower
 		if hp, err = btcLegHeight(r, leg.Funded.TxID); err != nil {
 			sendXcFail(r.Crypter, send, "btc_conf_timeout", err.Error())
@@ -1203,15 +1340,11 @@ func RunMakerRestrictedBuy(r *RestrictedSwap, newOps func(hashH []byte) (XcOps, 
 		return res, err
 	}
 	r.Ops = ops
-	res.FundingStarted = true
-	r.update(res)
-	leg, hp, err := ops.LockBTCLeg(takerClaim, refundKey.PubKey(), atomsToCoins(r.BtcAmount), res.TBtc)
+	leg, hp, err := r.buyerLockBTC(res, takerClaim, refundKey.PubKey(), atomsToCoins(r.BtcAmount), res.TBtc)
 	if err != nil {
 		sendXcFail(r.Crypter, send, "btc_lock_failed", err.Error())
 		return res, err
 	}
-	res.BtcLeg = leg
-	r.update(res)
 	{ // buried MinBTCConf deep before the seller is told: it locks against nothing shallower
 		if hp, err = btcLegHeight(r, leg.Funded.TxID); err != nil {
 			sendXcFail(r.Crypter, send, "btc_conf_timeout", err.Error())
