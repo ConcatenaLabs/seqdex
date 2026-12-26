@@ -15,6 +15,7 @@ import (
 //	fill  : <PolicyX> OP_CHECKSIGVERIFY <BuildFillLeaf(...)>
 //	refund: <Expiry> OP_CHECKLOCKTIMEVERIFY OP_DROP
 //	        OP_PUSHCURRENTINPUTINDEX OP_0 OP_EQUALVERIFY
+//	        OP_PUSHCURRENTINPUTINDEX OP_INSPECTINPUTISSUANCE OP_0 OP_EQUALVERIFY
 //	        OP_0 OP_INSPECTOUTPUTSCRIPTPUBKEY OP_1 OP_EQUALVERIFY <MakerEnclave> OP_EQUALVERIFY
 //	        OP_0 OP_INSPECTOUTPUTASSET OP_1 OP_EQUALVERIFY <AssetA> OP_EQUALVERIFY
 //	        OP_0 OP_INSPECTOUTPUTVALUE OP_1 OP_EQUALVERIFY
@@ -64,9 +65,77 @@ func (g GatedOrder) Tree() (*GatedTree, error) {
 	return GatedTreeFromFill(g.PolicyX, fill, g.IssuerX, g.Expiry, g.MakerEnclave, g.AssetA)
 }
 
+// LegacyRefundTree builds the pre-upgrade order without the refund leaf's
+// input-issuance guard, using the current fill covenant. Named separately from
+// LegacyTree (legacy fill leaf) to avoid ambiguity; prefer RecoveryTrees()
+// when recovering pre-upgrade orders. Never use for new placements.
+func (g GatedOrder) LegacyRefundTree() (*GatedTree, error) {
+	fill, err := BuildFillLeaf(g.AssetA, g.AssetB, g.RateNum, g.RateDen, g.MinLot, g.MakerProg, 1)
+	if err != nil {
+		return nil, err
+	}
+	return GatedTreeFromFillLegacy(g.PolicyX, fill, g.IssuerX, g.Expiry, g.MakerEnclave, g.AssetA)
+}
+
+// RecoveryTrees returns every historical (fill, refund) covenant generation
+// for g, ordered newest-first (`Tree()` first) and deduplicated by SPK.
+// It covers orders placed before or after both the fill-leaf and refund-leaf
+// input-issuance guards so RefundGatedAt can recover any in-flight pre-upgrade
+// order. Never use for new placements.
+func (g GatedOrder) RecoveryTrees() ([]*GatedTree, error) {
+	fill, err := BuildFillLeaf(g.AssetA, g.AssetB, g.RateNum, g.RateDen, g.MinLot, g.MakerProg, 1)
+	if err != nil {
+		return nil, err
+	}
+	guard := []byte{opPushCurrentInputIndex, opRefundInspectInputIssuance, op0, opEqualVerify}
+	var altFill []byte
+	if bytes.HasPrefix(fill, guard) {
+		altFill = append([]byte(nil), fill[len(guard):]...)
+	} else {
+		altFill = append(append([]byte(nil), guard...), fill...)
+	}
+	specs := []struct {
+		fill          []byte
+		guardIssuance bool
+	}{
+		{fill, true},
+		{fill, false},
+		{altFill, false},
+		{altFill, true},
+	}
+	var out []*GatedTree
+	seen := make(map[string]bool, len(specs))
+	for _, sp := range specs {
+		if len(sp.fill) == 0 || len(sp.fill) > 1000 {
+			continue
+		}
+		tree, err := gatedTreeFromFill(g.PolicyX, sp.fill, g.IssuerX, g.Expiry, g.MakerEnclave, g.AssetA, sp.guardIssuance)
+		if err != nil {
+			return nil, err
+		}
+		k := string(tree.ScriptPubKey)
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, tree)
+		}
+	}
+	return out, nil
+}
+
 // GatedTreeFromFill builds a gated order around any fill covenant: what
 // openampd builds from a placement's terms.
 func GatedTreeFromFill(policyX [32]byte, fill []byte, issuerX *[32]byte, expiry uint32, enclave, asset [32]byte) (*GatedTree, error) {
+	return gatedTreeFromFill(policyX, fill, issuerX, expiry, enclave, asset, true)
+}
+
+// GatedTreeFromFillLegacy builds a pre-upgrade gated order around any fill
+// covenant without the refund leaf's input-issuance guard. For recovery of
+// pre-upgrade coins only; never use for new placements.
+func GatedTreeFromFillLegacy(policyX [32]byte, fill []byte, issuerX *[32]byte, expiry uint32, enclave, asset [32]byte) (*GatedTree, error) {
+	return gatedTreeFromFill(policyX, fill, issuerX, expiry, enclave, asset, false)
+}
+
+func gatedTreeFromFill(policyX [32]byte, fill []byte, issuerX *[32]byte, expiry uint32, enclave, asset [32]byte, guardIssuance bool) (*GatedTree, error) {
 	if expiry < gatedTimeLock {
 		return nil, fmt.Errorf("expiry %d is a height: a gated order's expiry is a time (>= %d)", expiry, gatedTimeLock)
 	}
@@ -78,6 +147,9 @@ func GatedTreeFromFill(policyX [32]byte, fill []byte, issuerX *[32]byte, expiry 
 	s.pushNum(int64(expiry))
 	s.ops(opCheckLockTimeVerify, opDrop)
 	s.ops(opPushCurrentInputIndex, op0, opEqualVerify)
+	if guardIssuance {
+		s.ops(opPushCurrentInputIndex, opRefundInspectInputIssuance, op0, opEqualVerify)
+	}
 	s.ops(op0, opInspectOutputScriptPubkey, op1, opEqualVerify)
 	s.push(enclave[:])
 	s.ops(opEqualVerify, op0, opInspectOutputAsset, op1, opEqualVerify)

@@ -33,17 +33,90 @@ type Swap struct {
 	SellerPayout  [32]byte // the seller's own v1 program: the pot's home
 }
 
+func (s Swap) htlcSpec() covenant.SwapHTLC {
+	return covenant.SwapHTLC{
+		Hash: s.Hash, BuyerX: s.BuyerX, PolicyX: s.PolicyX, IssuerX: s.IssuerX,
+		TSeq: s.TSeq, SellerProgram: s.SellerEnclave, Asset: s.Asset, Value: s.Value,
+	}
+}
+
+func (s Swap) potSpec() covenant.FeePot {
+	return covenant.FeePot{
+		Hash: s.Hash, BuyerX: s.BuyerX, TSeq: s.TSeq, SellerProgram: s.SellerPayout,
+		FeeAsset: s.PotAsset, Value: s.PotValue,
+	}
+}
+
 // Trees builds the HTLC and the pot.
 func (s Swap) Trees() (htlc, pot *covenant.TapTree, err error) {
-	if htlc, err = (covenant.SwapHTLC{Hash: s.Hash, BuyerX: s.BuyerX, PolicyX: s.PolicyX, IssuerX: s.IssuerX,
-		TSeq: s.TSeq, SellerProgram: s.SellerEnclave, Asset: s.Asset, Value: s.Value}).Tree(); err != nil {
+	if htlc, err = s.htlcSpec().Tree(); err != nil {
 		return nil, nil, err
 	}
-	if pot, err = (covenant.FeePot{Hash: s.Hash, BuyerX: s.BuyerX, TSeq: s.TSeq, SellerProgram: s.SellerPayout,
-		FeeAsset: s.PotAsset, Value: s.PotValue}).Tree(); err != nil {
+	if pot, err = s.potSpec().Tree(); err != nil {
 		return nil, nil, err
 	}
 	return htlc, pot, nil
+}
+
+// LegacyTrees builds the pre-upgrade HTLC and fee pot (without the refund
+// leaf's input-issuance guard), for claiming or refunding pre-upgrade coins.
+// Never use for new locks.
+func (s Swap) LegacyTrees() (htlc, pot *covenant.TapTree, err error) {
+	if htlc, err = s.htlcSpec().LegacyTree(); err != nil {
+		return nil, nil, err
+	}
+	if pot, err = s.potSpec().LegacyTree(); err != nil {
+		return nil, nil, err
+	}
+	return htlc, pot, nil
+}
+
+// TreeForHTLC returns the HTLC tree (current guarded or pre-upgrade legacy)
+// whose scriptPubKey matches spk.
+func (s Swap) TreeForHTLC(spk []byte) (*covenant.TapTree, error) {
+	if len(spk) == 0 {
+		return nil, fmt.Errorf("HTLC scriptPubKey is empty")
+	}
+	spec := s.htlcSpec()
+	cur, err := spec.Tree()
+	if err != nil {
+		return nil, err
+	}
+	if bytes.Equal(spk, cur.ScriptPubKey) {
+		return cur, nil
+	}
+	leg, err := spec.LegacyTree()
+	if err != nil {
+		return nil, err
+	}
+	if bytes.Equal(spk, leg.ScriptPubKey) {
+		return leg, nil
+	}
+	return nil, fmt.Errorf("script %x is not the HTLC the terms build", spk)
+}
+
+// TreeForPot returns the fee pot tree (current guarded or pre-upgrade legacy)
+// whose scriptPubKey matches spk.
+func (s Swap) TreeForPot(spk []byte) (*covenant.TapTree, error) {
+	if len(spk) == 0 {
+		return nil, fmt.Errorf("pot scriptPubKey is empty")
+	}
+	spec := s.potSpec()
+	cur, err := spec.Tree()
+	if err != nil {
+		return nil, err
+	}
+	if bytes.Equal(spk, cur.ScriptPubKey) {
+		return cur, nil
+	}
+	leg, err := spec.LegacyTree()
+	if err != nil {
+		return nil, err
+	}
+	if bytes.Equal(spk, leg.ScriptPubKey) {
+		return leg, nil
+	}
+	return nil, fmt.Errorf("script %x is not the pot the terms build", spk)
 }
 
 // Coin is an explicit coin an input spends.
@@ -326,7 +399,14 @@ func FinishClaim(u *Unsigned, s Swap, secret []byte, policySig []byte, buyer *bt
 	if XOnly(buyer) != s.BuyerX {
 		return fmt.Errorf("the key is not the buyer's")
 	}
-	htlc, pot, err := s.Trees()
+	if len(u.Coins) < 2 {
+		return fmt.Errorf("a claim requires at least 2 coins (HTLC and pot), got %d", len(u.Coins))
+	}
+	htlc, err := s.TreeForHTLC(u.Coins[0].Script)
+	if err != nil {
+		return err
+	}
+	pot, err := s.TreeForPot(u.Coins[1].Script)
 	if err != nil {
 		return err
 	}

@@ -1164,3 +1164,85 @@ func TestRefundGatedInvalidInputs(t *testing.T) {
 		t.Fatalf("expected wrong-asset order error, got: %v", err)
 	}
 }
+
+func TestRefundGatedRecoversAllHistoricalGenerations(t *testing.T) {
+	for gi := 0; gi < 4; gi++ {
+		// 1) Unspent historical gated order at the original outpoint.
+		fx := newGatedRefundFixture(t)
+		fx.node.labels["fee"] = fx.feeAssetHex
+		fx.node.rates["fee"] = 100_000_000
+		trees, err := fx.placed.Order.RecoveryTrees()
+		if err != nil {
+			fx.cleanup()
+			t.Fatal(err)
+		}
+		if len(trees) != 4 {
+			fx.cleanup()
+			t.Fatalf("expected 4 historical generations, got %d", len(trees))
+		}
+		cand := trees[gi]
+		key := outpointKey(fx.placed.Txid, fx.placed.Vout)
+		fx.node.chainUTXOs[key].ScriptPubKey = hex.EncodeToString(cand.ScriptPubKey)
+		txid, err := fx.party.RefundGated(fx.placed)
+		if err != nil {
+			fx.cleanup()
+			t.Fatalf("gen %d unspent RefundGated failed: %v", gi, err)
+		}
+		if txid == "" || len(fx.node.broadcastTxs) != 1 {
+			fx.cleanup()
+			t.Fatalf("gen %d expected 1 broadcast tx, got txid=%q broadcasts=%d", gi, txid, len(fx.node.broadcastTxs))
+		}
+		wit := fx.node.broadcastTxs[0].Inputs[0].Witness
+		if len(wit) != 2 || !bytes.Equal(wit[0], cand.RefundLeaf) || !bytes.Equal(wit[1], cand.RefundControl) {
+			fx.cleanup()
+			t.Fatalf("gen %d unspent refund witness did not match candidate tree", gi)
+		}
+		fx.cleanup()
+
+		// 2) Partially filled historical gated order: original outpoint spent,
+		// remainder at 2k+1 carries the same historical SPK.
+		fx2 := newGatedRefundFixture(t)
+		fx2.node.labels["fee"] = fx2.feeAssetHex
+		fx2.node.rates["fee"] = 100_000_000
+		trees2, err := fx2.placed.Order.RecoveryTrees()
+		if err != nil {
+			fx2.cleanup()
+			t.Fatal(err)
+		}
+		cand2 := trees2[gi]
+		fillTxid := strings.Repeat("cd", 32)
+		delete(fx2.node.chainUTXOs, outpointKey(fx2.placed.Txid, fx2.placed.Vout))
+		fx2.node.mempool = []string{fillTxid}
+		fx2.node.rawTxs[fillTxid] = map[string]interface{}{
+			"vin": []map[string]interface{}{
+				{"txid": fx2.placed.Txid, "vout": fx2.placed.Vout, "txinwitness": fillWitnessHex(cand2)},
+			},
+			"vout": []map[string]interface{}{
+				{"n": 0, "asset": fx2.feeAssetHex, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(p2trSPK(0x99))}},
+				{"n": 1, "asset": fx2.assetHex, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(cand2.ScriptPubKey)}},
+			},
+		}
+		fx2.node.addChainUTXO(Coin{
+			Txid:   fillTxid,
+			Vout:   1,
+			Asset:  fx2.placed.Order.AssetA,
+			Value:  400,
+			Script: cand2.ScriptPubKey,
+		})
+		txid2, err := fx2.party.RefundGated(fx2.placed)
+		if err != nil {
+			fx2.cleanup()
+			t.Fatalf("gen %d partial-fill RefundGated failed: %v", gi, err)
+		}
+		if txid2 == "" || len(fx2.node.broadcastTxs) != 1 {
+			fx2.cleanup()
+			t.Fatalf("gen %d partial-fill expected 1 broadcast tx, got txid=%q broadcasts=%d", gi, txid2, len(fx2.node.broadcastTxs))
+		}
+		wit2 := fx2.node.broadcastTxs[0].Inputs[0].Witness
+		if len(wit2) != 2 || !bytes.Equal(wit2[0], cand2.RefundLeaf) || !bytes.Equal(wit2[1], cand2.RefundControl) {
+			fx2.cleanup()
+			t.Fatalf("gen %d partial-fill refund witness did not match candidate tree", gi)
+		}
+		fx2.cleanup()
+	}
+}

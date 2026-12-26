@@ -721,17 +721,24 @@ func (p *Party) Refund(l *Locked, rfaPerVb uint64) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	htlcLegacy, potLegacy, err := s.LegacyTrees()
+	if err != nil {
+		return nil, err
+	}
 	if now := p.Node.Now(); now.Unix() < int64(s.TSeq) {
 		return nil, fmt.Errorf("the refund opens at T_seq %d (now %d)", s.TSeq, now.Unix())
 	}
 	type leg struct {
-		vout uint32
-		leaf covenant.TapLeaf
-		home []byte
+		vout   uint32
+		cur    *covenant.TapTree
+		legacy *covenant.TapTree
+		asset  [32]byte
+		value  uint64
+		home   []byte
 	}
 	legs := []leg{
-		{l.HTLCVout, htlc.Leaves["refund"], append([]byte{0x51, 0x20}, s.SellerEnclave[:]...)},
-		{l.PotVout, pot.Leaves["refund"], append([]byte{0x51, 0x20}, s.SellerPayout[:]...)},
+		{l.HTLCVout, htlc, htlcLegacy, s.Asset, s.Value, append([]byte{0x51, 0x20}, s.SellerEnclave[:]...)},
+		{l.PotVout, pot, potLegacy, s.PotAsset, s.PotValue, append([]byte{0x51, 0x20}, s.SellerPayout[:]...)},
 	}
 	excludeAssets := map[string]bool{strings.ToLower(p.Asset): true}
 	skipOutpoints := map[string]bool{
@@ -741,10 +748,12 @@ func (p *Party) Refund(l *Locked, rfaPerVb uint64) ([]string, error) {
 	var rates map[string]uint64
 	var txids []string
 	var prevChange *Coin
+	var legErrs []error
 	for i, lg := range legs {
 		c, err := p.Node.CoinAt(l.Txid, lg.vout)
 		if err != nil {
-			return txids, err
+			legErrs = append(legErrs, err)
+			continue
 		}
 		if c == nil {
 			// Do not unlock l.Reserve[i] here: CoinAt is mempool-aware, so a
@@ -753,10 +762,29 @@ func (p *Party) Refund(l *Locked, rfaPerVb uint64) ([]string, error) {
 			// reserve coins are unlocked once the swap is settled or buried.
 			continue
 		}
+		if len(c.Script) == 0 {
+			legErrs = append(legErrs, fmt.Errorf("%s:%d has empty scriptPubKey", l.Txid, lg.vout))
+			continue
+		}
+		var leaf covenant.TapLeaf
+		switch {
+		case bytes.Equal(c.Script, lg.cur.ScriptPubKey):
+			leaf = lg.cur.Leaves["refund"]
+		case bytes.Equal(c.Script, lg.legacy.ScriptPubKey):
+			leaf = lg.legacy.Leaves["refund"]
+		default:
+			legErrs = append(legErrs, fmt.Errorf("%s:%d does not match the swap's scriptPubKey", l.Txid, lg.vout))
+			continue
+		}
+		if c.Asset != lg.asset || c.Value != lg.value {
+			legErrs = append(legErrs, fmt.Errorf("%s:%d asset/value does not match the swap's terms", l.Txid, lg.vout))
+			continue
+		}
 		if rates == nil {
 			rates, err = p.Node.FeeRates()
 			if err != nil {
-				return txids, err
+				legErrs = append(legErrs, err)
+				continue
 			}
 		}
 		var reserve *Coin
@@ -764,14 +792,15 @@ func (p *Party) Refund(l *Locked, rfaPerVb uint64) ([]string, error) {
 			rc := l.Reserve[i]
 			reserve = &rc
 		}
-		txid, chg, err := p.refundLeg(*c, lg.home, lg.leaf, s.TSeq, reserve, prevChange, rates, excludeAssets, skipOutpoints, rfaPerVb)
+		txid, chg, err := p.refundLeg(*c, lg.home, leaf, s.TSeq, reserve, prevChange, rates, excludeAssets, skipOutpoints, rfaPerVb)
 		if err != nil {
-			return txids, err
+			legErrs = append(legErrs, err)
+			continue
 		}
 		prevChange = chg
 		txids = append(txids, txid)
 	}
-	return txids, nil
+	return txids, errors.Join(legErrs...)
 }
 
 func (p *Party) refundLeg(coin Coin, home []byte, leaf covenant.TapLeaf, tSeq uint32, reserve, prevChange *Coin, rates map[string]uint64, excludeAssets, skipOutpoints map[string]bool, rfaPerVb uint64) (txid string, changeCoin *Coin, err error) {
@@ -1086,10 +1115,6 @@ func (p *Party) BuildSignedClaim(t SwapTerms, htlcAt, potAt Outpoint, secret []b
 	if err != nil {
 		return "", "", err
 	}
-	htlc, pot, err := s.Trees()
-	if err != nil {
-		return "", "", err
-	}
 	hc, err := p.Node.CoinAt(htlcAt.Txid, htlcAt.Vout)
 	if err != nil || hc == nil {
 		return "", "", fmt.Errorf("the HTLC %s:%d is not unspent: %v", htlcAt.Txid, htlcAt.Vout, err)
@@ -1098,10 +1123,17 @@ func (p *Party) BuildSignedClaim(t SwapTerms, htlcAt, potAt Outpoint, secret []b
 	if err != nil || pc == nil {
 		return "", "", fmt.Errorf("the pot %s:%d is not unspent: %v", potAt.Txid, potAt.Vout, err)
 	}
-	if !bytes.Equal(hc.Script, htlc.ScriptPubKey) || hc.Asset != s.Asset || hc.Value != s.Value {
+	htlc, err := s.TreeForHTLC(hc.Script)
+	if err != nil {
+		return "", "", fmt.Errorf("%s:%d is not the HTLC the terms build: %w", htlcAt.Txid, htlcAt.Vout, err)
+	}
+	if hc.Asset != s.Asset || hc.Value != s.Value {
 		return "", "", fmt.Errorf("%s:%d is not the HTLC the terms build", htlcAt.Txid, htlcAt.Vout)
 	}
-	if !bytes.Equal(pc.Script, pot.ScriptPubKey) || pc.Asset != s.PotAsset || pc.Value != s.PotValue {
+	if _, err := s.TreeForPot(pc.Script); err != nil {
+		return "", "", fmt.Errorf("%s:%d is not the pot the terms build: %w", potAt.Txid, potAt.Vout, err)
+	}
+	if pc.Asset != s.PotAsset || pc.Value != s.PotValue {
 		return "", "", fmt.Errorf("%s:%d is not the pot the terms build", potAt.Txid, potAt.Vout)
 	}
 	enclaveSPK, _, _, err := p.Enclave()

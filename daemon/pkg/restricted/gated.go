@@ -368,9 +368,25 @@ func (p *Party) RefundGatedAt(pl *Placed, rfaPerVb uint64) (string, error) {
 		}
 		return "", fmt.Errorf("the refund opens at the expiry %d (median time %d)", pl.Order.Expiry, mtp)
 	}
-	tree, err := pl.Order.Tree()
+	candidates, err := pl.Order.RecoveryTrees()
 	if err != nil {
 		return "", err
+	}
+	var matchedTree *covenant.GatedTree
+	matchTree := func(spk []byte) *covenant.GatedTree {
+		if matchedTree != nil {
+			if bytes.Equal(spk, matchedTree.ScriptPubKey) {
+				return matchedTree
+			}
+			return nil
+		}
+		for _, cand := range candidates {
+			if bytes.Equal(spk, cand.ScriptPubKey) {
+				matchedTree = cand
+				return cand
+			}
+		}
+		return nil
 	}
 	// A partial fill leaves the remainder at the same script at 2k+1 of the
 	// fill (where k is the order's input index): follow the order's coin down
@@ -383,7 +399,8 @@ func (p *Party) RefundGatedAt(pl *Placed, rfaPerVb uint64) (string, error) {
 			return "", err
 		}
 		if c != nil {
-			if !bytes.Equal(c.Script, tree.ScriptPubKey) || c.Asset != pl.Order.AssetA {
+			tree := matchTree(c.Script)
+			if tree == nil || c.Asset != pl.Order.AssetA {
 				return "", fmt.Errorf("%s:%d is not the order", txid, vout)
 			}
 			rates, err := p.Node.FeeRates()
@@ -449,7 +466,38 @@ func (p *Party) RefundGatedAt(pl *Placed, rfaPerVb uint64) (string, error) {
 			}
 			return "", nil
 		}
-		next, ok, err := p.remainderOf(spender, info.BlockHash, txid, vout, tree.ScriptPubKey, pl.Order.AssetA)
+		// Identify the exact candidate generation from the fill witness's leaf
+		// and control block (or fall back to matching FillLeaf alone if an annex
+		// sits at the top of the stack), avoiding repeated getrawtransaction RPCs
+		// and refusing fills belonging to an unrelated order of the same asset.
+		var hopTree *covenant.GatedTree
+		if matchedTree != nil {
+			hopTree = matchedTree
+		} else {
+			witLeaf := witness[len(witness)-2]
+			witCtrl := witness[len(witness)-1]
+			for _, cand := range candidates {
+				if bytes.Equal(witLeaf, cand.FillLeaf) && bytes.Equal(witCtrl, cand.FillControl) {
+					hopTree = cand
+					break
+				}
+			}
+			if hopTree == nil && len(witness) >= 4 && len(witness[len(witness)-1]) > 0 && witness[len(witness)-1][0] == 0x50 {
+				witLeaf = witness[len(witness)-3]
+				witCtrl = witness[len(witness)-2]
+				for _, cand := range candidates {
+					if bytes.Equal(witLeaf, cand.FillLeaf) && bytes.Equal(witCtrl, cand.FillControl) {
+						hopTree = cand
+						break
+					}
+				}
+			}
+			if hopTree == nil {
+				return "", fmt.Errorf("spend %s of %s:%d ran an unknown gated fill leaf", spender, txid, vout)
+			}
+			matchedTree = hopTree
+		}
+		next, ok, err := p.remainderOf(spender, info.BlockHash, txid, vout, hopTree.ScriptPubKey, pl.Order.AssetA)
 		if err != nil {
 			return "", err
 		}
