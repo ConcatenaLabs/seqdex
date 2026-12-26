@@ -22,8 +22,9 @@ type spendCache struct {
 	raws map[string]string // "txid:vout:kind" -> raw hex
 }
 
-// once builds the spend at most once and broadcasts whatever was built.
-func (c *spendCache) once(b broadcaster, txid string, vout uint32, kind string, build func() (string, error)) (string, error) {
+// getOrBuild returns the cached raw spend for (outpoint, kind), building and
+// caching it at most once.
+func (c *spendCache) getOrBuild(txid string, vout uint32, kind string, build func() (string, error)) (string, error) {
 	key := fmt.Sprintf("%s:%d:%s", txid, vout, kind)
 	c.mu.Lock()
 	if c.raws == nil {
@@ -43,6 +44,15 @@ func (c *spendCache) once(b broadcaster, txid string, vout uint32, kind string, 
 			c.raws[key] = raw
 		}
 		c.mu.Unlock()
+	}
+	return raw, nil
+}
+
+// once builds the spend at most once and broadcasts whatever was built.
+func (c *spendCache) once(b broadcaster, txid string, vout uint32, kind string, build func() (string, error)) (string, error) {
+	raw, err := c.getOrBuild(txid, vout, kind, build)
+	if err != nil {
+		return "", err
 	}
 	return b.Broadcast(raw)
 }

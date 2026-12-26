@@ -32,6 +32,7 @@ type xsubasSellBtcHtlc struct {
 	Vout              uint32 `json:"vout"`
 	Amount            uint64 `json:"amount"`
 	RedeemScript      string `json:"redeem_script"`
+	RawHex            string `json:"raw_hex,omitempty"`
 	TBtc              uint32 `json:"t_btc"`
 	TakerClaimPubkey  string `json:"taker_claim_pubkey"`
 	MakerRefundPubkey string `json:"maker_refund_pubkey"`
@@ -50,6 +51,7 @@ type xsubasSellState struct {
 	Asset         string             `json:"asset,omitempty"`
 	HashH         string             `json:"hash_h"`
 	Preimage      string             `json:"preimage,omitempty"` // set once Phase == "paid"
+	BtcClaimTxid  string             `json:"btc_claim_txid,omitempty"`
 	MakerLNNodeID string             `json:"maker_ln_node_id,omitempty"`
 	BtcHtlc       *xsubasSellBtcHtlc `json:"btc_htlc"`
 }
@@ -259,6 +261,7 @@ func cmdXSubAsSell(args []string) {
 	recv := startCourierReader(conn)
 
 	createdAt := time.Now().UTC().Format(time.RFC3339)
+	var lastSavedState *xsubasSellState
 	res, err := client.RunTakerSubAssetSell(client.TakerSubAssetSellParams{
 		// Bind the BTC-leg swap to the maker's H once Terms arrive (VerifyBTCLeg/
 		// ClaimBTCLeg recompute against it); a fresh asset LN leg pays the invoice.
@@ -296,12 +299,14 @@ func cmdXSubAsSell(args []string) {
 				Phase:         s.Phase,
 				Asset:         *asset,
 				HashH:         hex.EncodeToString(s.HashH),
+				BtcClaimTxid:  s.BtcClaimTxid,
 				MakerLNNodeID: s.MakerLNNodeID,
 				BtcHtlc: &xsubasSellBtcHtlc{
 					Txid:              s.BtcTxid,
 					Vout:              s.BtcVout,
 					Amount:            s.BtcAmount,
 					RedeemScript:      s.BtcRedeemHex,
+					RawHex:            s.BtcRawHex,
 					TBtc:              s.BtcLocktime,
 					TakerClaimPubkey:  hex.EncodeToString(s.TakerClaimPub),
 					MakerRefundPubkey: hex.EncodeToString(s.MakerRefundPub),
@@ -310,8 +315,19 @@ func cmdXSubAsSell(args []string) {
 			if len(s.Preimage) > 0 {
 				st.Preimage = hex.EncodeToString(s.Preimage)
 			}
+			lastSavedState = st
 			if err := st.save(*stateFile); err != nil {
 				fmt.Fprintf(os.Stderr, "warning: could not persist sub-asset-SELL state to %s: %v\n", *stateFile, err)
+			}
+		},
+		OnClaimed: func(claimTxid string) {
+			if *stateFile == "" || lastSavedState == nil {
+				return
+			}
+			lastSavedState.BtcClaimTxid = claimTxid
+			lastSavedState.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			if err := lastSavedState.save(*stateFile); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: could not persist sub-asset-SELL claim txid to %s: %v\n", *stateFile, err)
 			}
 		},
 		Timing: client.XcTiming{TermsWait: *termsWait, BtcFundWait: *termsWait, SeqLockWait: *payWait},

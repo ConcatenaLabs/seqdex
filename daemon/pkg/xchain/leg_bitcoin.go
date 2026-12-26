@@ -281,6 +281,9 @@ func (l *BitcoinLeg) VerifyFundedHTLCScript(
 	if err := msg.Deserialize(bytes.NewReader(raw)); err != nil {
 		return nil, fmt.Errorf("%w: parse bitcoin tx: %v", ErrBTCLegInvalid, err)
 	}
+	if err := validateBTCLockTxPolicy(&msg); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrBTCLegInvalid, err)
+	}
 	txid := msg.TxHash().String()
 
 	var (
@@ -338,6 +341,76 @@ func findOutputBySPK(rawTxHex string, wantSPK []byte) (uint32, uint64, error) {
 	return 0, 0, fmt.Errorf("no output matches the target scriptPubKey")
 }
 
+// TxInputsFromRawHex parses a raw Bitcoin transaction hex and returns its input
+// outpoints.
+func TxInputsFromRawHex(rawTxHex string) ([]Outpoint, error) {
+	raw, err := hex.DecodeString(rawTxHex)
+	if err != nil {
+		return nil, fmt.Errorf("bad raw tx hex: %w", err)
+	}
+	var msg wire.MsgTx
+	if err := msg.Deserialize(bytes.NewReader(raw)); err != nil {
+		return nil, fmt.Errorf("parse bitcoin tx: %w", err)
+	}
+	inputs := make([]Outpoint, 0, len(msg.TxIn))
+	for _, in := range msg.TxIn {
+		inputs = append(inputs, Outpoint{
+			TxID: in.PreviousOutPoint.Hash.String(),
+			Vout: in.PreviousOutPoint.Index,
+		})
+	}
+	return inputs, nil
+}
+
+// txIDFromRawHex parses a raw Bitcoin transaction hex and returns its txid.
+func txIDFromRawHex(rawTxHex string) (string, error) {
+	raw, err := hex.DecodeString(rawTxHex)
+	if err != nil {
+		return "", fmt.Errorf("bad raw tx hex: %w", err)
+	}
+	var msg wire.MsgTx
+	if err := msg.Deserialize(bytes.NewReader(raw)); err != nil {
+		return "", fmt.Errorf("parse bitcoin tx: %w", err)
+	}
+	return msg.TxHash().String(), nil
+}
+
+// txVSizeFromRawHex returns the BIP141 virtual size (vbytes) of a raw Bitcoin
+// transaction hex: ceil((baseSize*3 + totalSize) / 4).
+func txVSizeFromRawHex(rawTxHex string) (int, error) {
+	raw, err := hex.DecodeString(rawTxHex)
+	if err != nil {
+		return 0, fmt.Errorf("bad raw tx hex: %w", err)
+	}
+	var msg wire.MsgTx
+	if err := msg.Deserialize(bytes.NewReader(raw)); err != nil {
+		return 0, fmt.Errorf("parse bitcoin tx: %w", err)
+	}
+	weight := msg.SerializeSizeStripped()*3 + msg.SerializeSize()
+	return (weight + 3) / 4, nil
+}
+
+// txOutputSumFromRawHex returns the sum of all output values (in satoshis) of a
+// raw Bitcoin transaction hex.
+func txOutputSumFromRawHex(rawTxHex string) (uint64, error) {
+	raw, err := hex.DecodeString(rawTxHex)
+	if err != nil {
+		return 0, fmt.Errorf("bad raw tx hex: %w", err)
+	}
+	var msg wire.MsgTx
+	if err := msg.Deserialize(bytes.NewReader(raw)); err != nil {
+		return 0, fmt.Errorf("parse bitcoin tx: %w", err)
+	}
+	var sum uint64
+	for _, out := range msg.TxOut {
+		if out.Value < 0 {
+			return 0, fmt.Errorf("negative output value %d", out.Value)
+		}
+		sum += uint64(out.Value)
+	}
+	return sum, nil
+}
+
 // LocateHTLCOutputByScript parses a raw Bitcoin funding tx (Bitcoin-serialized
 // hex, e.g. from getrawtransaction) and returns the (vout, value sats) of the
 // output paying the P2SH of redeemScript under params. It is the
@@ -348,6 +421,65 @@ func findOutputBySPK(rawTxHex string, wantSPK []byte) (uint32, uint64, error) {
 // verify-not-trust a refund's outpoint + amount before spending the CLTV/ELSE
 // (refund) branch back to the funder.
 func LocateHTLCOutputByScript(params *chaincfg.Params, rawTxHex string, redeemScript []byte) (uint32, uint64, error) {
+	return LocateHTLCOutputByScriptMinAmount(params, rawTxHex, redeemScript, 0)
+}
+
+// validateBTCLockTxPolicy rejects Bitcoin lock transactions that would break
+// post-reorg package submission or RBF under Bitcoin Core 28 policy:
+//   - nVersion outside {1, 2} (specifically BIP 431 TRUC nVersion=3 locks, which
+//     forbid spending by a v2 claim while unconfirmed with TRUC-violation);
+//   - positive-value unspendable outputs (e.g. funded OP_RETURN outputs that
+//     trip Core 28's default maxburnamount=0.00 rejection on submitpackage /
+//     sendrawtransaction).
+func validateBTCLockTxPolicy(msg *wire.MsgTx) error {
+	if msg.Version != 1 && msg.Version != 2 {
+		return fmt.Errorf("unsupported Bitcoin lock nVersion %d (must be 1 or 2)", msg.Version)
+	}
+	for i, out := range msg.TxOut {
+		if txscript.IsUnspendable(out.PkScript) && out.Value > 0 {
+			return fmt.Errorf("lock output %d is unspendable with positive burn value %d sats", i, out.Value)
+		}
+	}
+	return nil
+}
+
+// txBurnAmountSatsFromRawHex sums the satoshi values of all unspendable outputs
+// (for example OP_RETURN) in rawTxHex so BroadcastMaxFee and SubmitPackage can
+// pass an explicit maxburnamount when recovering legacy counterparty locks.
+func txBurnAmountSatsFromRawHex(rawTxHex string) uint64 {
+	raw, err := hex.DecodeString(rawTxHex)
+	if err != nil {
+		return 0
+	}
+	var msg wire.MsgTx
+	if err := msg.Deserialize(bytes.NewReader(raw)); err != nil {
+		return 0
+	}
+	var sum uint64
+	for _, out := range msg.TxOut {
+		if txscript.IsUnspendable(out.PkScript) && out.Value > 0 {
+			sum += uint64(out.Value)
+		}
+	}
+	return sum
+}
+
+// LocateHTLCOutputByScriptMinAmount is LocateHTLCOutputByScript that scans all
+// outputs matching redeemScript's P2SH and returns the first whose value is at
+// least minAmount sats, so an earlier dust output cannot mask a valid full-amount
+// HTLC output in the same transaction.
+func LocateHTLCOutputByScriptMinAmount(params *chaincfg.Params, rawTxHex string, redeemScript []byte, minAmount uint64) (uint32, uint64, error) {
+	return locateHTLCOutputByScript(params, rawTxHex, redeemScript, minAmount, false)
+}
+
+// LocateSafeReplacementHTLC is LocateHTLCOutputByScriptMinAmount that also
+// enforces validateBTCLockTxPolicy so a confirmed replacement transaction using
+// TRUC (nVersion=3) or positive-value OP_RETURN burn outputs is never adopted.
+func LocateSafeReplacementHTLC(params *chaincfg.Params, rawTxHex string, redeemScript []byte, minAmount uint64) (uint32, uint64, error) {
+	return locateHTLCOutputByScript(params, rawTxHex, redeemScript, minAmount, true)
+}
+
+func locateHTLCOutputByScript(params *chaincfg.Params, rawTxHex string, redeemScript []byte, minAmount uint64, enforcePolicy bool) (uint32, uint64, error) {
 	addr, err := btcutil.NewAddressScriptHash(redeemScript, params)
 	if err != nil {
 		return 0, 0, fmt.Errorf("derive HTLC P2SH: %w", err)
@@ -356,7 +488,25 @@ func LocateHTLCOutputByScript(params *chaincfg.Params, rawTxHex string, redeemSc
 	if err != nil {
 		return 0, 0, fmt.Errorf("HTLC scriptPubKey: %w", err)
 	}
-	return findOutputBySPK(rawTxHex, spk)
+	raw, err := hex.DecodeString(rawTxHex)
+	if err != nil {
+		return 0, 0, fmt.Errorf("bad raw tx hex: %w", err)
+	}
+	var msg wire.MsgTx
+	if err := msg.Deserialize(bytes.NewReader(raw)); err != nil {
+		return 0, 0, fmt.Errorf("parse bitcoin tx: %w", err)
+	}
+	if enforcePolicy {
+		if err := validateBTCLockTxPolicy(&msg); err != nil {
+			return 0, 0, err
+		}
+	}
+	for i, out := range msg.TxOut {
+		if bytes.Equal(out.PkScript, spk) && out.Value >= 0 && uint64(out.Value) >= minAmount {
+			return uint32(i), uint64(out.Value), nil
+		}
+	}
+	return 0, 0, fmt.Errorf("no output matches the target scriptPubKey with amount >= %d", minAmount)
 }
 
 // scriptEmbedsHash reports whether redeemScript contains an exact 32-byte push

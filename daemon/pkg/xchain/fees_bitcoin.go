@@ -40,10 +40,19 @@ func DefaultFeePolicy(params *chaincfg.Params) FeePolicy {
 }
 
 // SetFeePolicy replaces the chain's fee policy.
-func (c *BitcoinChain) SetFeePolicy(p FeePolicy) { c.fees = p }
+func (c *BitcoinChain) SetFeePolicy(p FeePolicy) {
+	c.mu.Lock()
+	c.fees = p
+	c.mu.Unlock()
+}
 
 // FeePolicy returns the chain's fee policy.
-func (c *BitcoinChain) FeePolicy() FeePolicy { return c.fees }
+func (c *BitcoinChain) FeePolicy() FeePolicy {
+	c.mu.RLock()
+	p := c.fees
+	c.mu.RUnlock()
+	return p
+}
 
 // GoingRate is the sat/vB a payment pays now: the most of the policy floor, an
 // explicit SetFeeRate, the node's estimatesmartfee for the next two blocks, the
@@ -51,16 +60,20 @@ func (c *BitcoinChain) FeePolicy() FeePolicy { return c.fees }
 // mempool's rate (when the policy names one); capped. why says where it came
 // from, for logs.
 func (c *BitcoinChain) GoingRate() (rate float64, why string) {
+	c.mu.RLock()
+	fees := c.fees
+	feeRate := c.feeRateSatVb
+	c.mu.RUnlock()
 	est := c.estimateRate()
 	nb := c.nextBlockRate()
-	pub := c.publicRate()
-	r := math.Max(math.Max(c.fees.Floor, c.feeRateSatVb), math.Max(est, math.Max(nb, pub)))
+	pub := c.publicRate(fees.API)
+	r := math.Max(math.Max(fees.Floor, feeRate), math.Max(est, math.Max(nb, pub)))
 	capped := ""
-	if c.fees.Cap > 0 && r > c.fees.Cap {
-		r, capped = c.fees.Cap, fmt.Sprintf("; capped at %g", c.fees.Cap)
+	if fees.Cap > 0 && r > fees.Cap {
+		r, capped = fees.Cap, fmt.Sprintf("; capped at %g", fees.Cap)
 	}
 	return math.Ceil(r*10) / 10, fmt.Sprintf("floor %g, set %g, node estimate %.1f, node mempool next block %.1f, public mempool %.1f%s",
-		c.fees.Floor, c.feeRateSatVb, est, nb, pub, capped)
+		fees.Floor, feeRate, est, nb, pub, capped)
 }
 
 func (c *BitcoinChain) estimateRate() float64 {
@@ -116,12 +129,12 @@ func (c *BitcoinChain) nextBlockRate() float64 {
 
 var feeHTTP = &http.Client{Timeout: 10 * time.Second}
 
-func (c *BitcoinChain) publicRate() float64 {
-	if c.fees.API == "" {
+func (c *BitcoinChain) publicRate(api string) float64 {
+	if api == "" {
 		return 0
 	}
 	get := func(path string, out interface{}) error {
-		resp, err := feeHTTP.Get(c.fees.API + path)
+		resp, err := feeHTTP.Get(api + path)
 		if err != nil {
 			return err
 		}
@@ -155,12 +168,17 @@ func (c *BitcoinChain) publicRate() float64 {
 // the going rate, and never more than half the output it spends (the drivers'
 // own bound, xcSafeFee).
 func spendFee(asked uint64, rate float64, vsize int, amount uint64) uint64 {
+	const btcDustLimit = 546
 	fee := asked
 	if f := uint64(math.Ceil(rate * float64(vsize))); f > fee {
 		fee = f
 	}
-	if max := amount / 2; fee > max {
-		fee = max
+	maxFee := amount / 2
+	if amount > btcDustLimit && amount-maxFee < btcDustLimit {
+		maxFee = amount - btcDustLimit
+	}
+	if fee > maxFee {
+		fee = maxFee
 	}
 	return fee
 }

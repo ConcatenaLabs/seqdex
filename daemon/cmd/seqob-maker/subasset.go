@@ -391,15 +391,30 @@ func serveSubAsset(ws *crossWS, wsURL string, o *seqobv1.Offer, cfg subAssetMake
 					SpendFeeSats:     cfg.spendFee,
 					HoldTimeout:      cfg.holdTimeout,
 					Log:              logf,
-					// P is the only key to the taker's on-chain leg; write it down before the
-					// claim so a crash in between is a retry, not a loss.
-					OnPaid: func(preimage []byte, leg *xchain.LegLock, tBtc uint32) {
-						persistXSessionSubAsset(cfg.stateDir, sid, o.GetOfferId(), preimage, leg, tBtc, cfg.quoteAsset, false, "")
-					},
+				}
+				var paidPreimage []byte
+				var paidLeg *xchain.LegLock
+				var paidTBtc uint32
+				p.OnPaid = func(preimage []byte, leg *xchain.LegLock, t uint32) {
+					paidPreimage, paidLeg, paidTBtc = preimage, leg, t
+					persistXSessionSubAsset(cfg.stateDir, sid, o.GetOfferId(), preimage, leg, t, cfg.quoteAsset, cfg.minBTCConf, false, "")
+				}
+				p.OnClaimed = func(claimTxid string) {
+					if len(paidPreimage) > 0 && paidLeg != nil {
+						persistXSessionSubAsset(cfg.stateDir, sid, o.GetOfferId(), paidPreimage, paidLeg, paidTBtc, cfg.quoteAsset, cfg.minBTCConf, false, claimTxid)
+					}
+				}
+				p.OnLegAdopted = func(adopted *xchain.LegLock) {
+					if adopted != nil {
+						paidLeg = adopted
+						if len(paidPreimage) > 0 {
+							persistXSessionSubAsset(cfg.stateDir, sid, o.GetOfferId(), paidPreimage, paidLeg, paidTBtc, cfg.quoteAsset, cfg.minBTCConf, false, "")
+						}
+					}
 				}
 				res, err := client.RunMakerSubAsset(p, in, send)
 				if res != nil && len(res.Preimage) > 0 && res.BtcLeg != nil {
-					persistXSessionSubAsset(cfg.stateDir, sid, o.GetOfferId(), res.Preimage, res.BtcLeg, res.BtcLocktime, cfg.quoteAsset, res.Settled, res.BtcClaimTxid)
+					persistXSessionSubAsset(cfg.stateDir, sid, o.GetOfferId(), res.Preimage, res.BtcLeg, res.BtcLocktime, cfg.quoteAsset, cfg.minBTCConf, res.Settled, res.BtcClaimTxid)
 				}
 				if err != nil {
 					fmt.Printf("session %s: sub-asset swap ended: %v\n", sid, err)

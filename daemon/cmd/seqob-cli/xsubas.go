@@ -54,6 +54,7 @@ type xsubasState struct {
 	BtcLegVout       uint32 `json:"btc_leg_vout"`
 	BtcLegAmount     uint64 `json:"btc_leg_amount,omitempty"`
 	BtcLegScriptHex  string `json:"btc_leg_script_hex,omitempty"`
+	BtcLegRawHex     string `json:"btc_leg_raw_hex,omitempty"`
 	BtcLocktime      uint32 `json:"btc_locktime,omitempty"`
 	SeqPreimageHex   string `json:"seq_preimage_hex,omitempty"`
 	Status           string `json:"status"`
@@ -394,6 +395,7 @@ func cmdXSubAs(args []string) {
 				st.BtcLegVout = r.BtcLeg.Funded.Vout
 				st.BtcLegAmount = r.BtcLeg.Funded.Amount
 				st.BtcLegScriptHex = hex.EncodeToString(r.BtcLeg.Script)
+				st.BtcLegRawHex = r.BtcLeg.RawHex
 				st.BtcLocktime = r.BtcLocktime
 				st.Status = "btc_funded"
 				st.save(*stateFile)
@@ -417,9 +419,23 @@ func cmdXSubAs(args []string) {
 				if rerr != nil {
 					fatal("refund: %v", rerr)
 				}
-				st.Status = "refunded: " + txid
+				st.Status = "refund_pending: " + txid
 				st.save(*stateFile)
-				fmt.Printf("BTC HTLC refunded: %s\n", txid)
+				fmt.Printf("HTLC refund broadcast: %s; waiting for burial...\n", txid)
+				var buried bool
+				finalTxid := txid
+				if *quoteAsset != "" {
+					buried = waitSeqRefundBuried(seqChain, txid)
+				} else {
+					finalTxid, buried = waitBTCRefundBuried(btcChain, res.BtcLeg, txid)
+				}
+				if !buried {
+					fmt.Printf("HTLC refund %s is not yet buried; state kept as %q\n", finalTxid, st.Status)
+					return
+				}
+				st.Status = "refunded: " + finalTxid
+				st.save(*stateFile)
+				fmt.Printf("HTLC refunded (buried): %s\n", finalTxid)
 			} else {
 				fmt.Printf("recover the BTC HTLC after parent height %d with:\n  seqob-cli xsubas-refund -state-file %s -btc-rpc <url> -btc-wallet %s -btc-chain %s -wait\n",
 					res.BtcLocktime, *stateFile, *btcWallet, *btcChainName)
@@ -489,8 +505,16 @@ func cmdXSubAsRefund(args []string) {
 		Script:   script,
 		Funded:   &xchain.FundedHTLC{TxID: st.BtcLegTxid, Vout: st.BtcLegVout, Amount: st.BtcLegAmount},
 		Locktime: st.BtcLocktime,
+		RawHex:   st.BtcLegRawHex,
+	}
+	if st.BtcLegRawHex != "" {
+		if ins, ierr := xchain.TxInputsFromRawHex(st.BtcLegRawHex); ierr == nil {
+			leg.Inputs = ins
+		}
 	}
 	var txid string
+	var seqChain *xchain.Chain
+	var btcChain *xchain.BitcoinChain
 	if st.QuoteAsset != "" {
 		// Mixed same-chain: the funded leg is a Sequentia HTLC on the quote asset.
 		if *xseqRPCURL == "" {
@@ -500,7 +524,7 @@ func cmdXSubAsRefund(args []string) {
 		if rerr != nil {
 			fatal("-xseq-rpc: %v", rerr)
 		}
-		seqChain := xchain.NewChain(seqRPC, *xseqWallet)
+		seqChain = xchain.NewChain(seqRPC, *xseqWallet)
 		ops := client.NewLiveSubAssetTakerOpsSeq(seqChain, st.QuoteAsset, nil, xchain.NewHashLockFromHash(hashH), false)
 		txid, err = client.RefundTakerOnchainLeg(ops, leg, xchain.KeyFromBytes(keyBytes), st.BtcLocktime, *spendFee, *wait, 15*time.Second)
 	} else {
@@ -515,7 +539,7 @@ func cmdXSubAsRefund(args []string) {
 		if perr != nil {
 			fatal("-btc-chain: %v", perr)
 		}
-		btcChain := xchain.NewBitcoinChain(btcRPC, *btcWallet, params)
+		btcChain = xchain.NewBitcoinChain(btcRPC, *btcWallet, params)
 		txid, err = refundSubAsBTC(btcChain, leg, xchain.KeyFromBytes(keyBytes), hashH, st.BtcLocktime, *spendFee, *wait)
 	}
 	if err != nil {
@@ -524,9 +548,23 @@ func cmdXSubAsRefund(args []string) {
 		}
 		fatal("refund: %v", err)
 	}
-	st.Status = "refunded: " + txid
+	st.Status = "refund_pending: " + txid
 	st.save(*stateFile)
-	fmt.Printf("BTC HTLC refunded: %s\n", txid)
+	fmt.Printf("HTLC refund broadcast: %s; waiting for burial...\n", txid)
+	var buried bool
+	finalTxid := txid
+	if st.QuoteAsset != "" {
+		buried = waitSeqRefundBuried(seqChain, txid)
+	} else {
+		finalTxid, buried = waitBTCRefundBuried(btcChain, leg, txid)
+	}
+	if !buried {
+		fmt.Printf("HTLC refund %s is not yet buried; state kept as %q\n", finalTxid, st.Status)
+		return
+	}
+	st.Status = "refunded: " + finalTxid
+	st.save(*stateFile)
+	fmt.Printf("HTLC refunded (buried): %s\n", finalTxid)
 }
 
 // refundSubAsBTC reclaims the funded BTC HTLC via the CLTV refund branch, reusing

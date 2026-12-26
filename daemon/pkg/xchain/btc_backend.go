@@ -66,6 +66,15 @@ type btcHookBackend interface {
 	IsDefiniteBroadcastRejection(txid string, err error) bool
 }
 
+// btcKeeperBackend is implemented by the real-bitcoind backend to expose
+// keeper registration and immediate pass driving to settle/resume loops.
+type btcKeeperBackend interface {
+	WatchBTCClaim(leg *LegLock, claimKey *Key, fee uint64, existingTxid string, burialDepth int) error
+	WatchBTCRefund(leg *LegLock, refundKey *Key, nLockTime uint32, fee uint64, existingTxid string, burialDepth int) error
+	DriveBTCKeeper()
+	CurrentBTCSpendTxID(fundTxid string, vout uint32, kind string) string
+}
+
 // --- Elements BTC backend (original behaviour) ------------------------------
 
 // elementsBTCBackend runs the BTC leg against an Elements-mode parent, reusing
@@ -417,6 +426,7 @@ func (b *bitcoinBTCBackend) LockBTCLegWithHook(script []byte, amountCoins string
 		Funded:   &FundedHTLC{TxID: txid, Vout: vout, Amount: amount, AssetID: ""},
 		Locktime: locktime,
 		Inputs:   inputs,
+		RawHex:   signed.Hex,
 	}
 	if beforeBroadcast != nil {
 		if err := beforeBroadcast(leg); err != nil {
@@ -470,6 +480,9 @@ func (b *bitcoinBTCBackend) LockBTCLegWithHook(script []byte, amountCoins string
 		if hp, err = b.chain.BlockCount(); err != nil {
 			return leg, 0, err
 		}
+		leg.LockHeight = hp
+	} else if curH, herr := b.chain.BlockCount(); herr == nil && curH > 0 {
+		leg.LockHeight = curH
 	}
 	return leg, hp, nil
 }
@@ -518,11 +531,15 @@ func (b *bitcoinBTCBackend) VerifyBTCLeg(
 		return nil, err
 	}
 	legHeight := height - int64(confs) + 1
+	inputs, _ := TxInputsFromRawHex(rawHex)
 	return &VerifiedBTCLeg{
 		Leg: &LegLock{
-			Script:   want,
-			Funded:   &FundedHTLC{TxID: funded.TxID, Vout: funded.Vout, Amount: funded.Amount, AssetID: ""},
-			Locktime: btcLocktime,
+			Script:     want,
+			Funded:     &FundedHTLC{TxID: funded.TxID, Vout: funded.Vout, Amount: funded.Amount, AssetID: ""},
+			Locktime:   btcLocktime,
+			Inputs:     inputs,
+			RawHex:     rawHex,
+			LockHeight: legHeight,
 		},
 		Height:         legHeight,
 		Confirmations:  confs,
@@ -535,11 +552,15 @@ func (b *bitcoinBTCBackend) ClaimBTCLeg(leg *LegLock, claimKey *Key, fee uint64)
 	if err != nil {
 		return "", err
 	}
+	// Snapshot outpoint and script by value so concurrent keeper rebuilds
+	// cannot race with callers that later replace or mutate leg.
+	scriptCopy := append([]byte(nil), leg.Script...)
+	fundTxid, fundVout, fundAmount := leg.Funded.TxID, leg.Funded.Vout, leg.Funded.Amount
 	build := func(f uint64) (string, error) {
-		return b.leg.BuildClaimTx(leg.Script, BitcoinSpendInput{
-			TxID:   leg.Funded.TxID,
-			Vout:   leg.Funded.Vout,
-			Amount: leg.Funded.Amount,
+		return b.leg.BuildClaimTx(scriptCopy, BitcoinSpendInput{
+			TxID:   fundTxid,
+			Vout:   fundVout,
+			Amount: fundAmount,
 			DestPK: dest,
 			Fee:    f,
 		}, claimKey)
@@ -552,11 +573,13 @@ func (b *bitcoinBTCBackend) RefundBTCLeg(leg *LegLock, refundKey *Key, nLockTime
 	if err != nil {
 		return "", err
 	}
+	scriptCopy := append([]byte(nil), leg.Script...)
+	fundTxid, fundVout, fundAmount := leg.Funded.TxID, leg.Funded.Vout, leg.Funded.Amount
 	build := func(f uint64) (string, error) {
-		return b.leg.BuildRefundTx(leg.Script, BitcoinSpendInput{
-			TxID:   leg.Funded.TxID,
-			Vout:   leg.Funded.Vout,
-			Amount: leg.Funded.Amount,
+		return b.leg.BuildRefundTx(scriptCopy, BitcoinSpendInput{
+			TxID:   fundTxid,
+			Vout:   fundVout,
+			Amount: fundAmount,
 			DestPK: dest,
 			Fee:    f,
 		}, nLockTime, refundKey)
@@ -566,14 +589,24 @@ func (b *bitcoinBTCBackend) RefundBTCLeg(leg *LegLock, refundKey *Key, nLockTime
 
 // spend builds an HTLC claim or refund at the going rate (the caller's fee
 // when that is more; never over half the output), broadcasts it once per
-// outpoint (spendCache), and hands it to the keeper, which bumps it (RBF:
-// both spends signal it) while it waits and the going rate rises past it, so
-// a claim confirms before the other side's timelock and a refund before the
-// other side could still claim.
+// outpoint (spendCache), and hands it to the keeper, which watches both the
+// lock's output and its funding inputs until burial, bumps the spend (RBF)
+// while it waits, and re-submits [lock, spend] via submitpackage after a reorg.
 func (b *bitcoinBTCBackend) spend(leg *LegLock, kind string, asked uint64, build func(uint64) (string, error)) (string, error) {
-	var fee uint64
-	var vsize int
-	txid, err := b.spends.once(b.chain, leg.Funded.TxID, leg.Funded.Vout, kind, func() (string, error) {
+	lockRaw := leg.RawHex
+	if lockRaw == "" && leg.Funded != nil && leg.Funded.TxID != "" {
+		if fetched, err := b.chain.rawTxWalletAware(leg.Funded.TxID); err == nil && fetched != "" {
+			lockRaw = fetched
+		}
+	}
+	lockInputs := leg.Inputs
+	if len(lockInputs) == 0 && lockRaw != "" {
+		if parsed, err := TxInputsFromRawHex(lockRaw); err == nil {
+			lockInputs = parsed
+		}
+	}
+
+	raw, err := b.spends.getOrBuild(leg.Funded.TxID, leg.Funded.Vout, kind, func() (string, error) {
 		probe, err := build(asked)
 		if err != nil {
 			return "", err
@@ -581,9 +614,9 @@ func (b *bitcoinBTCBackend) spend(leg *LegLock, kind string, asked uint64, build
 		// A legacy P2SH spend: no witness, so its vsize is its size. Its size does
 		// not depend on the fee (one input, one output), but a DER signature's
 		// length varies by up to two bytes from one signing to the next.
-		vsize = len(probe)/2 + 2
+		vsize := len(probe)/2 + 2
 		rate, _ := b.chain.GoingRate()
-		fee = spendFee(asked, rate, vsize, leg.Funded.Amount)
+		fee := spendFee(asked, rate, vsize, leg.Funded.Amount)
 		if fee == asked {
 			return probe, nil
 		}
@@ -592,11 +625,237 @@ func (b *bitcoinBTCBackend) spend(leg *LegLock, kind string, asked uint64, build
 	if err != nil {
 		return "", err
 	}
-	if fee > 0 { // built now, not a retry of a spend already built
-		b.keeper().watchSpend(&pendingSpend{kind: kind, fundTxid: leg.Funded.TxID, vout: leg.Funded.Vout, amount: leg.Funded.Amount,
-			txid: txid, fee: fee, vsize: vsize, rebuild: build, cache: &b.spends})
+
+	ensureWatching := func(txid string) {
+		vsize := len(raw)/2 + 2
+		fee := asked
+		if outSum, oerr := txOutputSumFromRawHex(raw); oerr == nil && leg.Funded.Amount > outSum {
+			fee = leg.Funded.Amount - outSum
+		}
+		lockVSize := 0
+		if lockRaw != "" {
+			if lv, lerr := txVSizeFromRawHex(lockRaw); lerr == nil {
+				lockVSize = lv
+			}
+		}
+		b.keeper().watchOrUpdateSpend(&pendingSpend{
+			kind:         kind,
+			fundTxid:     leg.Funded.TxID,
+			vout:         leg.Funded.Vout,
+			amount:       leg.Funded.Amount,
+			redeemScript: append([]byte(nil), leg.Script...),
+			lockRaw:      lockRaw,
+			lockInputs:   append([]Outpoint(nil), lockInputs...),
+			lockHeight:   leg.LockHeight,
+			lockVSize:    lockVSize,
+			txid:         txid,
+			raw:          raw,
+			fee:          fee,
+			vsize:        vsize,
+			rebuild:      build,
+			cache:        &b.spends,
+		})
 	}
+
+	txid, berr := b.chain.BroadcastMaxFee(raw, 0)
+	if berr != nil && lockRaw != "" {
+		// If the lock itself was reorged back to the mempool or evicted,
+		// submitting [lock, spend] as a package accepts both together.
+		if _, perr := b.chain.SubmitPackage([]string{lockRaw, raw}, 0); perr == nil {
+			if derived, derr := txIDFromRawHex(raw); derr == nil {
+				txid, berr = derived, nil
+			}
+		}
+	}
+	if berr != nil {
+		// Even if the initial broadcast/package failed (for example, the payer
+		// already broadcast a higher-fee mempool replacement before our first
+		// claim), register with the keeper and run one immediate pass so a
+		// competitive package RBF counter-bid is computed and attempted right
+		// away rather than looping forever on the initial low-fee cached tx.
+		if lockRaw != "" || len(lockInputs) > 0 {
+			derived, _ := txIDFromRawHex(raw)
+			ensureWatching(derived)
+			b.keeper().pass()
+			cur := b.keeper().currentSpendTxID(leg.Funded.TxID, leg.Funded.Vout, kind)
+			if st, ierr := b.chain.InspectBTCSpend(leg, cur); ierr == nil {
+				if st.SpendInMempool || st.SpendConfs > 0 {
+					return cur, nil
+				}
+				if kind == "claim" && st.OutputSpenderTxID != "" && st.OutputSpenderStatus == BTCHTLCSpendClaim {
+					return st.OutputSpenderTxID, nil
+				}
+			}
+		}
+		return "", berr
+	}
+	if txid == "" {
+		if derived, derr := txIDFromRawHex(raw); derr == nil {
+			txid = derived
+		}
+	}
+	ensureWatching(txid)
 	return txid, nil
+}
+
+// WatchBTCClaim registers a BTC claim (already broadcast or pre-broadcast) with
+// the keeper without broadcasting a duplicate spend now, and ensures the
+// keeper watches to at least burialDepth confirmations.
+func (b *bitcoinBTCBackend) WatchBTCClaim(leg *LegLock, claimKey *Key, asked uint64, existingTxid string, burialDepth int) error {
+	if leg == nil || leg.Funded == nil || leg.Funded.TxID == "" {
+		return nil
+	}
+	if existingTxid == "" && b.keeper().upgradeBurialDepth(leg.Funded.TxID, leg.Funded.Vout, "claim", burialDepth) {
+		return nil
+	}
+	dest, err := b.chain.NewDestScript()
+	if err != nil {
+		return err
+	}
+	scriptCopy := append([]byte(nil), leg.Script...)
+	fundTxid, fundVout, fundAmount := leg.Funded.TxID, leg.Funded.Vout, leg.Funded.Amount
+	build := func(f uint64) (string, error) {
+		return b.leg.BuildClaimTx(scriptCopy, BitcoinSpendInput{
+			TxID:   fundTxid,
+			Vout:   fundVout,
+			Amount: fundAmount,
+			DestPK: dest,
+			Fee:    f,
+		}, claimKey)
+	}
+	lockRaw := leg.RawHex
+	if lockRaw == "" {
+		if fetched, ferr := b.chain.rawTxWalletAware(leg.Funded.TxID); ferr == nil && fetched != "" {
+			lockRaw = fetched
+		}
+	}
+	lockInputs := leg.Inputs
+	if len(lockInputs) == 0 && lockRaw != "" {
+		if parsed, perr := TxInputsFromRawHex(lockRaw); perr == nil {
+			lockInputs = parsed
+		}
+	}
+	lockVSize := 0
+	if lockRaw != "" {
+		if lv, lerr := txVSizeFromRawHex(lockRaw); lerr == nil {
+			lockVSize = lv
+		}
+	}
+	var existingRaw string
+	if existingTxid != "" {
+		existingRaw, _ = b.chain.rawTxWalletAware(existingTxid)
+	}
+	vsize := 310
+	fee := asked
+	if existingRaw != "" {
+		vsize = len(existingRaw)/2 + 2
+		if outSum, oerr := txOutputSumFromRawHex(existingRaw); oerr == nil && leg.Funded.Amount > outSum {
+			fee = leg.Funded.Amount - outSum
+		}
+	}
+	b.keeper().watchOrUpdateSpend(&pendingSpend{
+		kind:         "claim",
+		fundTxid:     leg.Funded.TxID,
+		vout:         leg.Funded.Vout,
+		amount:       leg.Funded.Amount,
+		redeemScript: append([]byte(nil), leg.Script...),
+		lockRaw:      lockRaw,
+		lockInputs:   append([]Outpoint(nil), lockInputs...),
+		lockHeight:   leg.LockHeight,
+		lockVSize:    lockVSize,
+		txid:         existingTxid,
+		raw:          existingRaw,
+		fee:          fee,
+		vsize:        vsize,
+		burialDepth:  burialDepth,
+		rebuild:      build,
+		cache:        &b.spends,
+	})
+	return nil
+}
+
+// WatchBTCRefund registers an already-broadcast or pre-broadcast BTC HTLC
+// refund with the keeper so RBF bumping and package recovery run across
+// restarts until the refund reaches at least burialDepth confirmations.
+func (b *bitcoinBTCBackend) WatchBTCRefund(leg *LegLock, refundKey *Key, nLockTime uint32, asked uint64, existingTxid string, burialDepth int) error {
+	if leg == nil || leg.Funded == nil || leg.Funded.TxID == "" {
+		return nil
+	}
+	if existingTxid == "" && b.keeper().upgradeBurialDepth(leg.Funded.TxID, leg.Funded.Vout, "refund", burialDepth) {
+		return nil
+	}
+	dest, err := b.chain.NewDestScript()
+	if err != nil {
+		return err
+	}
+	scriptCopy := append([]byte(nil), leg.Script...)
+	fundTxid, fundVout, fundAmount := leg.Funded.TxID, leg.Funded.Vout, leg.Funded.Amount
+	build := func(f uint64) (string, error) {
+		return b.leg.BuildRefundTx(scriptCopy, BitcoinSpendInput{
+			TxID:   fundTxid,
+			Vout:   fundVout,
+			Amount: fundAmount,
+			DestPK: dest,
+			Fee:    f,
+		}, nLockTime, refundKey)
+	}
+	lockRaw := leg.RawHex
+	if lockRaw == "" {
+		if fetched, ferr := b.chain.rawTxWalletAware(leg.Funded.TxID); ferr == nil && fetched != "" {
+			lockRaw = fetched
+		}
+	}
+	lockInputs := leg.Inputs
+	if len(lockInputs) == 0 && lockRaw != "" {
+		if parsed, perr := TxInputsFromRawHex(lockRaw); perr == nil {
+			lockInputs = parsed
+		}
+	}
+	lockVSize := 0
+	if lockRaw != "" {
+		if lv, lerr := txVSizeFromRawHex(lockRaw); lerr == nil {
+			lockVSize = lv
+		}
+	}
+	var existingRaw string
+	if existingTxid != "" {
+		existingRaw, _ = b.chain.rawTxWalletAware(existingTxid)
+	}
+	vsize := 280
+	fee := asked
+	if existingRaw != "" {
+		vsize = len(existingRaw)/2 + 2
+		if outSum, oerr := txOutputSumFromRawHex(existingRaw); oerr == nil && leg.Funded.Amount > outSum {
+			fee = leg.Funded.Amount - outSum
+		}
+	}
+	b.keeper().watchOrUpdateSpend(&pendingSpend{
+		kind:         "refund",
+		fundTxid:     leg.Funded.TxID,
+		vout:         leg.Funded.Vout,
+		amount:       leg.Funded.Amount,
+		redeemScript: append([]byte(nil), leg.Script...),
+		lockRaw:      lockRaw,
+		lockInputs:   append([]Outpoint(nil), lockInputs...),
+		lockHeight:   leg.LockHeight,
+		lockVSize:    lockVSize,
+		txid:         existingTxid,
+		raw:          existingRaw,
+		fee:          fee,
+		vsize:        vsize,
+		burialDepth:  burialDepth,
+		rebuild:      build,
+		cache:        &b.spends,
+	})
+	return nil
+}
+
+func (b *bitcoinBTCBackend) DriveBTCKeeper() {
+	b.keeper().pass()
+}
+
+func (b *bitcoinBTCBackend) CurrentBTCSpendTxID(fundTxid string, vout uint32, kind string) string {
+	return b.keeper().currentSpendTxID(fundTxid, vout, kind)
 }
 
 // locateHTLCOutput finds the (vout, value) of the output paying the script's

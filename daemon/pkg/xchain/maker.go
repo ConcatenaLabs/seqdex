@@ -43,7 +43,7 @@ func (s *Swap) InjectSecret(secret []byte) error {
 	if !bytes.Equal(h[:], s.hash.Hash) {
 		return fmt.Errorf("xchain: injected secret hashes to %x, want H=%x", h[:], s.hash.Hash)
 	}
-	s.hash.Secret = append([]byte(nil), secret...)
+	s.hash.SetSecret(secret)
 	return nil
 }
 
@@ -249,16 +249,16 @@ func (s *Swap) VerifySEQLeg(
 }
 
 func (s *Swap) WatchSEQClaim(seqLeg *LegLock) (claimTxid string, secret []byte, err error) {
-	claimTxid, err = s.seq.SpenderOf(seqLeg.Funded.TxID, seqLeg.Funded.Vout)
+	info, err := s.seq.SpenderInfo(seqLeg.Funded.TxID, seqLeg.Funded.Vout)
 	if err != nil {
 		return "", nil, err
 	}
-	if claimTxid == "" {
+	if info == nil || info.TxID == "" {
 		return "", nil, nil // not yet claimed
 	}
-	secret, err = s.seq.ExtractPreimage(claimTxid, s.hash.Hash)
+	secret, err = s.seq.ExtractPreimageInBlock(info.TxID, info.BlockHash, s.hash.Hash)
 	if err != nil {
-		return claimTxid, nil, err
+		return info.TxID, nil, err
 	}
-	return claimTxid, secret, nil
+	return info.TxID, secret, nil
 }

@@ -105,6 +105,16 @@ var (
 	// accepted is in another asset than the leg's. The holder must not settle it,
 	// so the preimage is never revealed for a payment in the wrong asset.
 	ErrLNHoldAsset = errors.New("xchain: Lightning hold is not in this leg's asset")
+
+	// ErrBTCLockReplaced means the Bitcoin HTLC lock transaction was removed
+	// from the active chain (for example by a reorganization) and one of its
+	// funding inputs was spent by a conflicting transaction.
+	ErrBTCLockReplaced = errors.New("xchain: BTC lock replaced by a conflicting spend of its input")
+
+	// ErrNoPreimage means a transaction spending an HTLC was decoded cleanly
+	// but carried no data push whose SHA256 matches the swap's hashlock (for
+	// example a counterparty timelock refund rather than a claim).
+	ErrNoPreimage = errors.New("xchain: preimage not found in transaction scriptSig")
 )
 
 // isTxNotFoundRPC reports whether err is the node's "transaction not found"

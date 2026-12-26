@@ -68,8 +68,9 @@ type fakeChainState struct {
 	seqFundCalls   int   // how many times the asset leg was actually funded
 	btcLegHeight   int64 // height at which the BTC HTLC confirmed (0 => btcTip)
 	btcLegGone     bool  // the BTC HTLC was double-spent / reorged out: VerifyBTCLeg now fails
-	seqBlockOrphan bool  // the block holding the asset leg is no longer on the active chain
-	seenMinConf    []int // every minConf passed to VerifyBTCLeg
+	seqBlockOrphan    bool  // the block holding the asset leg is no longer on the active chain
+	seenMinConf       []int // every minConf passed to VerifyBTCLeg
+	holdBtcClaimConfs bool  // when true, ClaimBTCLeg does not auto-bury "btc-claim"
 }
 
 // confirmBtcLegLocked models a BTC HTLC confirming AND the parent chain moving on
@@ -173,6 +174,14 @@ func (f *fakeOps) VerifyBTCLeg(hashH, makerClaimPub, takerRefundPub, providedScr
 	}, nil
 }
 func (f *fakeOps) ClaimBTCLeg(leg *xchain.LegLock, key *xchain.Key, fee uint64) (string, error) {
+	f.st.mu.Lock()
+	if !f.st.holdBtcClaimConfs {
+		if f.st.btcConfs == nil {
+			f.st.btcConfs = map[string]int{}
+		}
+		f.st.btcConfs["btc-claim"] = MinBTCLegDepth
+	}
+	f.st.mu.Unlock()
 	return "btc-claim", nil
 }
 func (f *fakeOps) RefundBTCLeg(leg *xchain.LegLock, key *xchain.Key, nLockTime uint32, fee uint64) (string, error) {

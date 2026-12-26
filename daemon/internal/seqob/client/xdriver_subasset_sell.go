@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -118,6 +119,32 @@ type LiveSubAssetSellTakerOps struct {
 }
 
 func (o *LiveSubAssetSellTakerOps) BtcTip() (int64, error) { return o.BTC.BlockCount() }
+func (o *LiveSubAssetSellTakerOps) BtcConfirmations(txid string) (int, error) {
+	return o.BTC.Confirmations(txid)
+}
+func (o *LiveSubAssetSellTakerOps) InspectBTCSpend(leg *xchain.LegLock, spendTxid string) (*xchain.BTCSpendState, error) {
+	if o.BTC == nil {
+		return nil, fmt.Errorf("missing BTC chain")
+	}
+	return o.BTC.InspectBTCSpend(leg, spendTxid)
+}
+func (o *LiveSubAssetSellTakerOps) WatchBTCClaim(leg *xchain.LegLock, claimKey *xchain.Key, fee uint64, existingTxid string, burialDepth int) error {
+	if o.Swap == nil {
+		return nil
+	}
+	return o.Swap.WatchBTCClaim(leg, claimKey, fee, existingTxid, burialDepth)
+}
+func (o *LiveSubAssetSellTakerOps) DriveBTCKeeper() {
+	if o.Swap != nil {
+		o.Swap.DriveBTCKeeper()
+	}
+}
+func (o *LiveSubAssetSellTakerOps) CurrentBTCSpendTxID(fundTxid string, vout uint32, kind string) string {
+	if o.Swap == nil {
+		return ""
+	}
+	return o.Swap.CurrentBTCSpendTxID(fundTxid, vout, kind)
+}
 func (o *LiveSubAssetSellTakerOps) VerifyBTCLeg(hashH, takerClaimPub, makerRefundPub, providedScript []byte, btcLocktime uint32,
 	txid string, vout uint32, amount uint64, minConf int) (*xchain.VerifiedBTCLeg, error) {
 	return o.Swap.VerifyBTCLeg(hashH, takerClaimPub, makerRefundPub, providedScript, btcLocktime, txid, vout, amount, "", minConf)
@@ -341,14 +368,16 @@ func RefundSubAssetSellBTC(ops SubAssetSellMakerOps, leg *xchain.LegLock, refund
 // even if this process dies before RunTakerSubAssetSell returns (the whole point: close the
 // window where the asset is paid + the maker settles but the caller never captures P).
 type SubAssetSellState struct {
-	Phase          string // "verified" (BTC HTLC checked; asset NOT yet paid) | "paid" (P learned)
+	Phase          string // "verified" (BTC HTLC checked; asset NOT yet paid) | "paid" (P learned) | "claimed" (BTC claim broadcast)
 	HashH          []byte
 	Preimage       []byte // nil until Phase == "paid"
 	BtcTxid        string
 	BtcVout        uint32
 	BtcAmount      uint64
 	BtcRedeemHex   string
+	BtcRawHex      string
 	BtcLocktime    uint32 // T_btc
+	BtcClaimTxid   string
 	TakerClaimPub  []byte
 	MakerRefundPub []byte
 	MakerLNNodeID  string
@@ -384,7 +413,9 @@ type TakerSubAssetSellParams struct {
 	// asset is paid and the maker reveals P (Phase "paid", Preimage set). Purely additive: a
 	// nil OnState changes nothing. Lets the CLI mirror the BUY's -state-file so a taker crash
 	// after paying (but before the caller captures P) can still be recovered.
-	OnState func(SubAssetSellState)
+	OnState   func(SubAssetSellState)
+	OnClaimed func(claimTxid string)
+	Ctx       context.Context
 	Timing  XcTiming
 	Log     func(format string, args ...interface{})
 }
@@ -578,7 +609,9 @@ func RunTakerSubAssetSell(p TakerSubAssetSellParams, send XcSend, recv XcRecv) (
 			BtcVout:        res.BtcVout,
 			BtcAmount:      sliceBtc, // the SLICE the HTLC actually carries (what the wallet claims)
 			BtcRedeemHex:   res.BtcRedeemHex,
+			BtcRawHex:      verified.Leg.RawHex,
 			BtcLocktime:    res.BtcLocktime,
+			BtcClaimTxid:   res.BtcClaimTxid,
 			TakerClaimPub:  res.TakerClaimPub,
 			MakerRefundPub: res.MakerRefundPub,
 			MakerLNNodeID:  res.MakerLNNodeID,
@@ -607,17 +640,50 @@ func RunTakerSubAssetSell(p TakerSubAssetSellParams, send XcSend, recv XcRecv) (
 	}
 	p.logf("subasset-sell taker: paid the asset + learned P; claiming the BTC HTLC on-chain")
 
-	// 4. Claim the maker's BTC HTLC with P (device-signed).
+	// 4. Claim the maker's BTC HTLC with P (device-signed) and wait until buried.
 	if err := ops.InjectSecret(preimage); err != nil {
 		return res, fmt.Errorf("subasset-sell taker: inject secret (RETRYABLE, taker holds P): %w", err)
 	}
-	claimTxid, err := ops.ClaimBTCLeg(verified.Leg, claimKey, xcSafeFee(p.SpendFeeSats, sliceBtc))
+	claimFee := xcSafeFee(p.SpendFeeSats, sliceBtc)
+	claimTxid, err := ops.ClaimBTCLeg(verified.Leg, claimKey, claimFee)
 	if err != nil {
 		return res, fmt.Errorf("subasset-sell taker: claim BTC HTLC (RETRYABLE, taker holds P): %w", err)
 	}
 	res.BtcClaimTxid = claimTxid
+	if p.OnClaimed != nil {
+		p.OnClaimed(claimTxid)
+	}
+	minBurial := btcClaimBurialDepth(p.MinBTCConf)
+	p.logf("subasset-sell taker: broadcast BTC claim %s; waiting for %d confirmations before settling", claimTxid, minBurial)
+	finalTxid, berr := waitBTCClaimBuried(p.Ctx, ops, verified.Leg, claimKey, claimFee, tBtc, p.MinClaimWindow, minBurial,
+		claimTxid,
+		func(updated string) {
+			res.BtcClaimTxid = updated
+			if p.OnClaimed != nil {
+				p.OnClaimed(updated)
+			}
+		},
+		func(adopted *xchain.LegLock) {
+			verified.Leg = adopted
+			if adopted != nil && adopted.Funded != nil {
+				res.BtcTxid = adopted.Funded.TxID
+				res.BtcVout = adopted.Funded.Vout
+				res.BtcClaimTxid = ""
+				if p.OnState != nil {
+					persistState("paid", preimage)
+				}
+			}
+		},
+		func(ev xchain.BTCLockReplacement) {
+			p.logf("subasset-sell taker: BTC lock %s replaced by %s (confirmed=%v, confs=%d)", ev.LockTxID, ev.ReplacingTxID, ev.Confirmed, ev.Confirmations)
+		},
+		p.Timing, p.logf)
+	if berr != nil {
+		return res, fmt.Errorf("subasset-sell taker: BTC claim %s burial: %w", finalTxid, berr)
+	}
+	res.BtcClaimTxid = finalTxid
 	res.Received = true
-	p.logf("subasset-sell taker: claimed BTC on-chain in %s (asset paid over LN, BTC received)", claimTxid)
+	p.logf("subasset-sell taker: BTC claim %s buried (%d confs) (asset paid over LN, BTC received)", finalTxid, minBurial)
 	return res, nil
 }
 
@@ -680,6 +746,13 @@ func NewLiveSubAssetSellTakerOpsSeq(seq *xchain.Chain, quoteAsset string, assetL
 }
 
 func (o *LiveSubAssetSellTakerOpsSeq) BtcTip() (int64, error) { return o.Seq.BlockCount() }
+func (o *LiveSubAssetSellTakerOpsSeq) BtcConfirmations(txid string) (int, error) {
+	return o.Seq.TxConfirmations(txid)
+}
+func (o *LiveSubAssetSellTakerOpsSeq) InspectBTCSpend(leg *xchain.LegLock, spendTxid string) (*xchain.BTCSpendState, error) {
+	return inspectSeqClaimAsBTCSpend(o.Seq, o.Swap, leg, spendTxid)
+}
+func (o *LiveSubAssetSellTakerOpsSeq) MinClaimBurialDepth() int { return MinSeqClaimDepth }
 func (o *LiveSubAssetSellTakerOpsSeq) VerifyBTCLeg(hashH, takerClaimPub, makerRefundPub, providedScript []byte, btcLocktime uint32,
 	txid string, vout uint32, amount uint64, minConf int) (*xchain.VerifiedBTCLeg, error) {
 	return o.Swap.VerifyBTCLeg(hashH, takerClaimPub, makerRefundPub, providedScript, btcLocktime, txid, vout, amount, o.QuoteAsset, minConf)

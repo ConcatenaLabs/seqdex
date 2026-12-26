@@ -7,13 +7,21 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
+	"sync"
 
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 )
+
+// DefaultBTCBurialDepth is the default number of Bitcoin confirmations required
+// before an HTLC spend (claim or refund) is treated as buried and final. At 1
+// confirmation a single-block orphan reorg returns both the lock and its claim
+// to the mempool, where the lock's payer can replace the lock by fee.
+const DefaultBTCBurialDepth = 2
 
 // BitcoinChain is the maker's view of the REAL Bitcoin parent (bitcoind regtest
 // or testnet4). It is the Bitcoin-format analog of Chain (chain.go, which is
@@ -35,13 +43,79 @@ type BitcoinChain struct {
 	feeRateSatVb float64
 	// fees is what the going rate is read from (DefaultFeePolicy for the chain).
 	fees FeePolicy
+
+	mu               sync.RWMutex
+	spendBurialDepth int
+	onLockReplaced   func(BTCLockReplacement)
 }
 
 // SetFeeRate sets the least sat/vB an HTLC funding, claim or refund pays.
-func (c *BitcoinChain) SetFeeRate(satVb float64) { c.feeRateSatVb = satVb }
+func (c *BitcoinChain) SetFeeRate(satVb float64) {
+	c.mu.Lock()
+	c.feeRateSatVb = satVb
+	c.mu.Unlock()
+}
 
 // FeeRate returns the configured minimum fee rate (sat/vB), 0 if unset.
-func (c *BitcoinChain) FeeRate() float64 { return c.feeRateSatVb }
+func (c *BitcoinChain) FeeRate() float64 {
+	c.mu.RLock()
+	r := c.feeRateSatVb
+	c.mu.RUnlock()
+	return r
+}
+
+// SetSpendBurialDepth configures how many Bitcoin confirmations the keeper
+// requires before stopping its watch on a claim or refund. Values <= 0 restore
+// DefaultBTCBurialDepth.
+func (c *BitcoinChain) SetSpendBurialDepth(depth int) {
+	c.mu.Lock()
+	c.spendBurialDepth = depth
+	c.mu.Unlock()
+}
+
+// SpendBurialDepth returns the confirmation depth required before a Bitcoin
+// HTLC spend is considered buried.
+func (c *BitcoinChain) SpendBurialDepth() int {
+	c.mu.RLock()
+	d := c.spendBurialDepth
+	c.mu.RUnlock()
+	if d < 1 {
+		return DefaultBTCBurialDepth
+	}
+	return d
+}
+
+// SetOnLockReplaced registers an optional callback invoked when the keeper
+// observes a conflicting transaction spending an input of a watched BTC lock.
+func (c *BitcoinChain) SetOnLockReplaced(fn func(BTCLockReplacement)) {
+	c.mu.Lock()
+	c.onLockReplaced = fn
+	c.mu.Unlock()
+}
+
+func (c *BitcoinChain) notifyLockReplaced(ev BTCLockReplacement) {
+	c.mu.RLock()
+	fn := c.onLockReplaced
+	c.mu.RUnlock()
+	if fn != nil {
+		fn(ev)
+	}
+}
+
+// incRelayRateSatVb reads the node's incrementalrelayfee (in sat/vB) via
+// getmempoolinfo, falling back to 1.0 sat/vB if unavailable.
+func (c *BitcoinChain) incRelayRateSatVb() float64 {
+	var info struct {
+		IncrementalRelayFee float64 `json:"incrementalrelayfee"`
+	}
+	if err := c.rpc.Call(&info, "getmempoolinfo"); err == nil && info.IncrementalRelayFee > 0 {
+		rate := info.IncrementalRelayFee * 1e5 // BTC/kvB -> sat/vB
+		if rate >= 1.0 {
+			return rate
+		}
+	}
+	return 1.0
+}
 
 // NewBitcoinChain binds a BitcoinChain to a bitcoind RPC + wallet and chain
 // params (regtest/testnet4). The wallet is used for getnewaddress
@@ -94,23 +168,684 @@ func (c *BitcoinChain) TxConfirmations(txid string) (int, error) {
 	return raw.Confirmations, nil
 }
 
-// RawTxAndConfirmations returns both the raw hex and the confirmation count in
-// one verbose getrawtransaction (the maker needs both to VerifyFundedHTLC).
+// RawTxAndConfirmations returns both the raw hex and the confirmation count,
+// working on both -txindex=1 and -txindex=0 bitcoind nodes (falling back to
+// wallet gettransaction and a bounded reverse block scan with blockhash-scoped
+// getrawtransaction when -txindex is disabled).
 func (c *BitcoinChain) RawTxAndConfirmations(txid string) (string, int, error) {
 	var raw struct {
 		Hex           string `json:"hex"`
 		Confirmations int    `json:"confirmations"`
 	}
-	if err := c.rpc.Call(&raw, "getrawtransaction", txid, true); err != nil {
-		return "", 0, err
+	errRaw := c.rpc.Call(&raw, "getrawtransaction", txid, true)
+	if errRaw == nil {
+		return raw.Hex, raw.Confirmations, nil
 	}
-	return raw.Hex, raw.Confirmations, nil
+	if !IsRPCErrorCode(errRaw, -5) {
+		return "", 0, errRaw
+	}
+	// Fallback 1: wallet tx (works on -txindex=0 for our own locks).
+	var gt struct {
+		Hex           string `json:"hex"`
+		Confirmations int    `json:"confirmations"`
+	}
+	if errW := c.rpc.Call(&gt, "gettransaction", txid, true); errW == nil && gt.Hex != "" {
+		return gt.Hex, gt.Confirmations, nil
+	}
+	// Fallback 2: confirmed counterparty tx on a -txindex=0 node — scan recent
+	// blocks backwards (verbosity=1 returns txids only) and fetch raw hex with
+	// blockhash (which Bitcoin Core 28 serves without -txindex).
+	tip, terr := c.BlockCount()
+	if terr != nil {
+		return "", 0, errRaw
+	}
+	minH := tip - 144
+	if minH < 0 {
+		minH = 0
+	}
+	for h := tip; h >= minH; h-- {
+		var bh string
+		if herr := c.rpc.Call(&bh, "getblockhash", h); herr != nil {
+			break
+		}
+		var blk struct {
+			Tx []string `json:"tx"`
+		}
+		if berr := c.rpc.Call(&blk, "getblock", bh, 1); berr != nil {
+			continue
+		}
+		for _, id := range blk.Tx {
+			if strings.EqualFold(id, txid) {
+				var hexStr string
+				if rerr := c.rpc.Call(&hexStr, "getrawtransaction", txid, false, bh); rerr == nil && hexStr != "" {
+					return hexStr, int(tip-h) + 1, nil
+				}
+				break
+			}
+		}
+	}
+	return "", 0, errRaw
 }
 
 // Broadcast submits a raw Bitcoin tx hex and returns its txid.
 func (c *BitcoinChain) Broadcast(rawHex string) (string, error) {
 	var txid string
 	return txid, c.rpc.Call(&txid, "sendrawtransaction", rawHex)
+}
+
+// BroadcastMaxFee submits a raw Bitcoin tx hex with an explicit maxfeerate
+// (BTC/kvB; 0 disables the max-fee-rate cap). If rawHex contains positive-value
+// unspendable outputs (for example a legacy counterparty lock with a funded
+// OP_RETURN), an explicit maxburnamount is passed so Bitcoin Core 28 does not
+// reject it with its default 0.00 maxburnamount limit.
+func (c *BitcoinChain) BroadcastMaxFee(rawHex string, maxFeeRate float64) (string, error) {
+	var txid string
+	if burnSats := txBurnAmountSatsFromRawHex(rawHex); burnSats > 0 {
+		return txid, c.rpc.Call(&txid, "sendrawtransaction", rawHex, maxFeeRate, float64(burnSats)/1e8)
+	}
+	return txid, c.rpc.Call(&txid, "sendrawtransaction", rawHex, maxFeeRate)
+}
+
+// PrevoutSpend is one entry returned by Bitcoin Core's gettxspendingprevout RPC.
+type PrevoutSpend struct {
+	TxID         string `json:"txid"`
+	Vout         uint32 `json:"vout"`
+	SpendingTxID string `json:"spendingtxid,omitempty"`
+}
+
+// SpendingPrevouts queries Bitcoin Core's mempool via gettxspendingprevout for
+// transactions spending any of the given outpoints.
+func (c *BitcoinChain) SpendingPrevouts(inputs []Outpoint) ([]PrevoutSpend, error) {
+	args := make([]map[string]interface{}, 0, len(inputs))
+	for _, in := range inputs {
+		if in.TxID == "" {
+			continue
+		}
+		args = append(args, map[string]interface{}{"txid": in.TxID, "vout": in.Vout})
+	}
+	if len(args) == 0 {
+		return nil, nil
+	}
+	var out []PrevoutSpend
+	if err := c.rpc.Call(&out, "gettxspendingprevout", args); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// PackageTxResult is one per-transaction entry in Bitcoin Core's submitpackage
+// response.
+type PackageTxResult struct {
+	TxID       string `json:"txid"`
+	OtherWtxid string `json:"other-wtxid,omitempty"`
+	VSize      int64  `json:"vsize,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// PackageSubmitResult is the structured result returned by Bitcoin Core's
+// submitpackage RPC.
+type PackageSubmitResult struct {
+	PackageMsg           string                     `json:"package_msg"`
+	TxResults            map[string]PackageTxResult `json:"tx-results"`
+	ReplacedTransactions []string                   `json:"replaced-transactions,omitempty"`
+}
+
+// SubmitPackage submits a topologically sorted package of raw transactions
+// (parents before child) via Bitcoin Core's submitpackage RPC. Pass
+// maxFeeRate=0 to disable the max-fee-rate rejection for large legs or
+// counter-bids. Returns a non-nil error if the RPC fails, if package_msg is not
+// "success", or if any transaction in tx-results carries an error.
+func (c *BitcoinChain) SubmitPackage(rawTxs []string, maxFeeRate float64) (*PackageSubmitResult, error) {
+	var res PackageSubmitResult
+	var burnSats uint64
+	for _, r := range rawTxs {
+		burnSats += txBurnAmountSatsFromRawHex(r)
+	}
+	var err error
+	if burnSats > 0 {
+		err = c.rpc.Call(&res, "submitpackage", rawTxs, maxFeeRate, float64(burnSats)/1e8)
+	} else {
+		err = c.rpc.Call(&res, "submitpackage", rawTxs, maxFeeRate)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var txErrs []string
+	if len(res.TxResults) > 0 {
+		keys := make([]string, 0, len(res.TxResults))
+		for k := range res.TxResults {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			tr := res.TxResults[k]
+			if tr.Error != "" {
+				id := tr.TxID
+				if id == "" {
+					id = k
+				}
+				txErrs = append(txErrs, fmt.Sprintf("%s: %s", id, tr.Error))
+			}
+		}
+	}
+	if res.PackageMsg != "success" {
+		if len(txErrs) > 0 {
+			return &res, fmt.Errorf("submitpackage: %s (%s)", res.PackageMsg, strings.Join(txErrs, "; "))
+		}
+		return &res, fmt.Errorf("submitpackage: %s", res.PackageMsg)
+	}
+	if len(txErrs) > 0 {
+		return &res, fmt.Errorf("submitpackage: tx errors (%s)", strings.Join(txErrs, "; "))
+	}
+	return &res, nil
+}
+
+// BTCLockReplacement reports that a watched Bitcoin HTLC lock transaction was
+// displaced by a conflicting spend of one of its funding inputs.
+type BTCLockReplacement struct {
+	LockTxID      string
+	LockVout      uint32
+	SpendKind     string // "claim" or "refund"
+	ReplacingTxID string
+	Confirmed     bool
+	Confirmations int
+}
+
+// BTCSpendState summarizes the active-chain and mempool disposition of a
+// Bitcoin HTLC spend (claim or refund) and its parent lock transaction.
+type BTCSpendState struct {
+	SpendTxID           string
+	SpendInMempool      bool
+	SpendConfs          int
+	LockInMempool       bool
+	LockConfs           int
+	LockOutputUnspent   bool
+	OutputSpenderTxID   string
+	OutputSpenderConfs  int
+	OutputSpenderStatus BTCHTLCSpendStatus
+	LockReplaced        bool
+	ReplacingTxID       string
+	ReplacingTxIDs      []string
+	ReplacingConfs      int
+	ReplacementHTLC     *FundedHTLC
+	ReplacementRawHex   string
+	ReplacementInputs   []Outpoint
+	ReplacementHeight   int64
+	LockInputsUnspent   bool
+	LockParentAbsent    bool
+	LegacyLockMissing   bool
+}
+
+var errOutputSpenderNotFound = errors.New("output spender not located")
+
+// rawTxByBlockHash fetches raw hex for txid using blockHash when available
+// (which Bitcoin Core 28 serves even without -txindex), falling back to
+// wallet-aware lookup.
+func (c *BitcoinChain) rawTxByBlockHash(txid, blockHash string) (string, error) {
+	if blockHash != "" {
+		var hexStr string
+		if err := c.rpc.Call(&hexStr, "getrawtransaction", txid, false, blockHash); err == nil && hexStr != "" {
+			return hexStr, nil
+		}
+	}
+	return c.rawTxWalletAware(txid)
+}
+
+// findConfirmedSpenderInBlocks scans ONLY confirmed active-chain blocks in
+// [fromHeight, tipHeight] for a transaction spending fundingTxid:vout. It
+// never consults the mempool or wallet, so a 0-conf spend can never be
+// misclassified as mined, and it returns the block hash and height so callers
+// can compute exact confirmations and fetch raw tx hex even without -txindex.
+func (c *BitcoinChain) findConfirmedSpenderInBlocks(fundingTxid string, vout uint32, fromHeight, tipHeight int64) (txid, blockHash string, blockHeight int64, found bool, err error) {
+	if fromHeight < 0 {
+		fromHeight = 0
+	}
+	for h := fromHeight; h <= tipHeight; h++ {
+		var bh string
+		if gerr := c.rpc.Call(&bh, "getblockhash", h); gerr != nil {
+			return "", "", 0, false, fmt.Errorf("getblockhash %d: %w", h, gerr)
+		}
+		sp, hit, berr := c.spenderInBlock(bh, fundingTxid, vout)
+		if berr != nil {
+			return "", "", 0, false, fmt.Errorf("getblock %s: %w", bh, berr)
+		}
+		if hit {
+			return sp, bh, h, true, nil
+		}
+	}
+	return "", "", 0, false, nil
+}
+
+func (c *BitcoinChain) getMempoolEntry(txid string) (*mempoolEntry, bool, error) {
+	if txid == "" {
+		return nil, false, nil
+	}
+	var e mempoolEntry
+	err := c.rpc.Call(&e, "getmempoolentry", txid)
+	if err == nil {
+		return &e, true, nil
+	}
+	if IsRPCErrorCode(err, -5) {
+		return nil, false, nil
+	}
+	return nil, false, err
+}
+
+func (c *BitcoinChain) txActiveConfirmations(txid string) (int, error) {
+	if txid == "" {
+		return 0, nil
+	}
+	var grt struct {
+		Confirmations int `json:"confirmations"`
+	}
+	errRaw := c.rpc.Call(&grt, "getrawtransaction", txid, true)
+	if errRaw == nil {
+		if grt.Confirmations > 0 {
+			return grt.Confirmations, nil
+		}
+		return 0, nil
+	}
+	if !IsRPCErrorCode(errRaw, -5) {
+		// Fall through to gettransaction in case of wallet-only lookup, but
+		// preserve transport errors if both fail.
+	}
+	var gt struct {
+		Confirmations int `json:"confirmations"`
+	}
+	errWallet := c.rpc.Call(&gt, "gettransaction", txid, true)
+	if errWallet == nil {
+		if gt.Confirmations > 0 {
+			return gt.Confirmations, nil
+		}
+		return 0, nil
+	}
+	if IsRPCErrorCode(errRaw, -5) && IsRPCErrorCode(errWallet, -5) {
+		return 0, nil
+	}
+	if !IsRPCErrorCode(errRaw, -5) {
+		return 0, errRaw
+	}
+	return 0, errWallet
+}
+
+func (c *BitcoinChain) inspectLockOutputSpender(leg *LegLock, st *BTCSpendState) error {
+	var spender string
+	var spenderBlkHash string
+	var spenderConfs int
+	spends, serr := c.SpendingPrevouts([]Outpoint{{TxID: leg.Funded.TxID, Vout: leg.Funded.Vout}})
+	if serr == nil {
+		for _, sp := range spends {
+			if sp.SpendingTxID != "" {
+				spender = sp.SpendingTxID
+				break
+			}
+		}
+	} else if !IsRPCErrorCode(serr, -32601) {
+		return serr
+	}
+	// If the lock is confirmed or no mempool spender was found, scan confirmed
+	// blocks directly so we capture blockHash + height and work on -txindex=0
+	// bitcoind nodes for counterparty spends.
+	if st.LockConfs > 0 || spender == "" {
+		tipHeight, terr := c.BlockCount()
+		if terr == nil {
+			scanFrom := tipHeight - spenderScanBlocks
+			if leg.LockHeight > 0 {
+				scanFrom = leg.LockHeight - 12
+			} else if fh, ok := c.txBlockHeight(leg.Funded.TxID); ok {
+				scanFrom = fh
+			}
+			if scanFrom < 0 {
+				scanFrom = 0
+			}
+			if foundTx, bh, blkH, hit, ferr := c.findConfirmedSpenderInBlocks(leg.Funded.TxID, leg.Funded.Vout, scanFrom, tipHeight); ferr == nil && hit {
+				spender = foundTx
+				spenderBlkHash = bh
+				spenderConfs = int(tipHeight-blkH) + 1
+				if spenderConfs < 1 {
+					spenderConfs = 1
+				}
+			} else if spender == "" {
+				// Fall back to findSpender (mempool/wallet scan) when not found in confirmed blocks.
+				found, fserr := c.findSpender(leg.Funded.TxID, leg.Funded.Vout)
+				if fserr != nil {
+					return fserr
+				}
+				spender = found
+			}
+		} else if spender == "" {
+			found, fserr := c.findSpender(leg.Funded.TxID, leg.Funded.Vout)
+			if fserr != nil {
+				return fserr
+			}
+			spender = found
+		}
+	}
+	if spender == "" {
+		return fmt.Errorf("%w: output %s:%d", errOutputSpenderNotFound, leg.Funded.TxID, leg.Funded.Vout)
+	}
+	st.OutputSpenderTxID = spender
+	if spenderConfs > 0 {
+		st.OutputSpenderConfs = spenderConfs
+	} else {
+		st.OutputSpenderConfs = c.spenderConfirmations(spender)
+	}
+	if len(leg.Script) > 0 {
+		if raw, rerr := c.rawTxByBlockHash(spender, spenderBlkHash); rerr == nil {
+			if sigScript, herr := htlcSpendSigScript(raw, leg.Funded.TxID, leg.Funded.Vout); herr == nil {
+				if status, _, cerr := ClassifyBTCHTLCSpendScriptSig(sigScript, leg.Script); cerr == nil {
+					st.OutputSpenderStatus = status
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// InspectBTCSpend inspects the live active-chain and mempool state of a BTC
+// HTLC spend (spendTxid) and its parent lock transaction (leg), watching both
+// the lock's output and the lock's funding inputs (via gettxspendingprevout for
+// mempool replacements and gettxout + block scan for mined replacements).
+// Fails closed by returning a non-nil error on transient RPC or tip-change faults.
+func (c *BitcoinChain) InspectBTCSpend(leg *LegLock, spendTxid string) (*BTCSpendState, error) {
+	if leg == nil || leg.Funded == nil || leg.Funded.TxID == "" {
+		return nil, fmt.Errorf("inspect BTC spend: missing lock leg")
+	}
+	st := &BTCSpendState{SpendTxID: spendTxid}
+
+	// 1) Check our spend tx first (fast path when live in mempool or confirmed).
+	if spendTxid != "" {
+		_, inPool, merr := c.getMempoolEntry(spendTxid)
+		if merr != nil {
+			return nil, fmt.Errorf("getmempoolentry %s: %w", spendTxid, merr)
+		}
+		confs, cerr := c.txActiveConfirmations(spendTxid)
+		if cerr != nil {
+			return nil, fmt.Errorf("confirmations %s: %w", spendTxid, cerr)
+		}
+		st.SpendInMempool = inPool
+		st.SpendConfs = confs
+		if confs > 0 {
+			return st, nil
+		}
+		if inPool {
+			_, lockInPool, lerr := c.getMempoolEntry(leg.Funded.TxID)
+			if lerr == nil {
+				st.LockInMempool = lockInPool
+			}
+			return st, nil
+		}
+	}
+
+	// 2) Our spend is neither confirmed nor in mempool. Is the lock output still unspent?
+	var utxo *struct {
+		Confirmations int `json:"confirmations"`
+	}
+	if err := c.rpc.Call(&utxo, "gettxout", leg.Funded.TxID, leg.Funded.Vout, true); err != nil {
+		return nil, fmt.Errorf("gettxout %s:%d: %w", leg.Funded.TxID, leg.Funded.Vout, err)
+	}
+	if utxo != nil {
+		st.LockOutputUnspent = true
+		st.LockConfs = utxo.Confirmations
+		if utxo.Confirmations == 0 {
+			st.LockInMempool = true
+		} else if _, lockInPool, lerr := c.getMempoolEntry(leg.Funded.TxID); lerr == nil {
+			st.LockInMempool = lockInPool
+		}
+		return st, nil
+	}
+
+	// 3) Lock output is absent from the UTXO set. Distinguish between:
+	//    (a) lock still exists (confirmed or in mempool) and its output was spent by another tx;
+	//    (b) lock was removed/evicted (e.g. reorg) and its inputs are either unspent or replaced.
+	_, lockInPool, lerr := c.getMempoolEntry(leg.Funded.TxID)
+	if lerr != nil {
+		return nil, fmt.Errorf("getmempoolentry lock %s: %w", leg.Funded.TxID, lerr)
+	}
+	lockConfs, cerr := c.txActiveConfirmations(leg.Funded.TxID)
+	if cerr != nil {
+		return nil, fmt.Errorf("confirmations lock %s: %w", leg.Funded.TxID, cerr)
+	}
+	if lockInPool || lockConfs > 0 {
+		st.LockInMempool = lockInPool
+		st.LockConfs = lockConfs
+		if err := c.inspectLockOutputSpender(leg, st); err != nil {
+			return nil, err
+		}
+		return st, nil
+	}
+
+	// Lock is not in mempool and not known confirmed via txindex/wallet.
+	// Inspect the lock's funding inputs to tell eviction, mempool replacement,
+	// mined replacement, and txindex=0 confirmed-and-spent apart.
+	inputs := leg.Inputs
+	rawHex := leg.RawHex
+	if len(inputs) == 0 && rawHex == "" {
+		if fetched, ferr := c.rawTxWalletAware(leg.Funded.TxID); ferr == nil && fetched != "" {
+			rawHex = fetched
+		}
+	}
+	if len(inputs) == 0 && rawHex != "" {
+		if parsed, perr := TxInputsFromRawHex(rawHex); perr == nil {
+			inputs = parsed
+		}
+	}
+	if len(inputs) == 0 {
+		// Legacy swap without stored inputs or raw tx: propagate RPC errors so
+		// transient faults are never mistaken for a replaced lock.
+		if err := c.inspectLockOutputSpender(leg, st); err != nil {
+			if errors.Is(err, errOutputSpenderNotFound) {
+				st.LegacyLockMissing = true
+				return st, nil
+			}
+			return nil, err
+		}
+		return st, nil
+	}
+
+	// 3a) Fast mempool replacement check via gettxspendingprevout across all inputs.
+	// Do not return early on a mempool conflict before checking every input for
+	// mined/buried replacements (a mempool conflict on one input must not mask
+	// a buried replacement on another).
+	spends, serr := c.SpendingPrevouts(inputs)
+	if serr != nil && !IsRPCErrorCode(serr, -32601) {
+		return nil, fmt.Errorf("gettxspendingprevout lock %s: %w", leg.Funded.TxID, serr)
+	}
+	var mempoolRepls []string
+	seenRepl := map[string]struct{}{}
+	for _, sp := range spends {
+		if sp.SpendingTxID == "" {
+			continue
+		}
+		if strings.EqualFold(sp.SpendingTxID, leg.Funded.TxID) {
+			st.LockInMempool = true
+			if err := c.inspectLockOutputSpender(leg, st); err != nil {
+				return nil, err
+			}
+			return st, nil
+		}
+		if _, dup := seenRepl[sp.SpendingTxID]; !dup {
+			seenRepl[sp.SpendingTxID] = struct{}{}
+			mempoolRepls = append(mempoolRepls, sp.SpendingTxID)
+		}
+	}
+
+	// 3b) Confirmed UTXO / block-scan check on every funding input, bracketed by
+	// tip stability. include_mempool=false isolates confirmed spends from mempool
+	// conflicts already captured in mempoolRepls.
+	tipBefore, err := c.BestBlockHash()
+	if err != nil {
+		return nil, fmt.Errorf("getbestblockhash before inspect %s: %w", leg.Funded.TxID, err)
+	}
+	tipHeight, err := c.BlockCount()
+	if err != nil {
+		return nil, fmt.Errorf("getblockcount during inspect %s: %w", leg.Funded.TxID, err)
+	}
+	const reorgScanMargin = 12
+	defaultScanFrom := tipHeight - 144
+	if leg.LockHeight > 0 {
+		defaultScanFrom = leg.LockHeight - reorgScanMargin
+	}
+	if defaultScanFrom < 0 {
+		defaultScanFrom = 0
+	}
+
+	allUnspent := true
+	lockConfirmed := false
+	parentAbsent := false
+	bestReplaceTxid := ""
+	bestReplaceConfs := -1
+	var bestReplacementHTLC *FundedHTLC
+	var bestReplacementRawHex string
+	var bestReplacementInputs []Outpoint
+	var bestReplacementHeight int64
+	var scanErr error
+	for _, in := range inputs {
+		if in.TxID == "" {
+			continue
+		}
+		var inUtxo *struct {
+			Confirmations int `json:"confirmations"`
+		}
+		if err := c.rpc.Call(&inUtxo, "gettxout", in.TxID, in.Vout, false); err != nil {
+			return nil, fmt.Errorf("gettxout confirmed input %s:%d: %w", in.TxID, in.Vout, err)
+		}
+		if inUtxo != nil {
+			continue
+		}
+		// Not in the confirmed UTXO set. Check if the parent tx itself is
+		// unconfirmed in the mempool and whether its output is still unspent
+		// (fail closed on RPC errors).
+		_, parentInPool, perr := c.getMempoolEntry(in.TxID)
+		if perr != nil {
+			return nil, fmt.Errorf("getmempoolentry parent %s: %w", in.TxID, perr)
+		}
+		if parentInPool {
+			var mpUtxo *struct {
+				Confirmations int `json:"confirmations"`
+			}
+			if gerr := c.rpc.Call(&mpUtxo, "gettxout", in.TxID, in.Vout, true); gerr != nil {
+				return nil, fmt.Errorf("gettxout mempool parent %s:%d: %w", in.TxID, in.Vout, gerr)
+			}
+			if mpUtxo != nil {
+				continue
+			}
+			// Parent is in mempool and its output is spent in mempool (already
+			// captured in mempoolRepls via gettxspendingprevout above). Do not
+			// fall through to confirmed block scanning for a mempool-only parent.
+			allUnspent = false
+			continue
+		}
+		allUnspent = false
+		scanFrom := defaultScanFrom
+		if leg.LockHeight == 0 {
+			if fh, ok := c.txBlockHeight(in.TxID); ok && fh > scanFrom {
+				scanFrom = fh
+			}
+		}
+		spender, blkHash, blkHeight, found, ferr := c.findConfirmedSpenderInBlocks(in.TxID, in.Vout, scanFrom, tipHeight)
+		if ferr != nil {
+			if scanErr == nil {
+				scanErr = fmt.Errorf("scan confirmed spender of lock input %s:%d: %w", in.TxID, in.Vout, ferr)
+			}
+			continue
+		}
+		if !found {
+			// Input is absent from the confirmed UTXO set, its parent tx is not
+			// in mempool, and no confirmed block in the reorg window spends it.
+			// Without an identified confirmed conflicting tx, keep this
+			// unresolved (parentAbsent) rather than synthesizing buried
+			// confirmations.
+			parentAbsent = true
+			continue
+		}
+		if strings.EqualFold(spender, leg.Funded.TxID) {
+			lockConfirmed = true
+			continue
+		}
+		rConfs := int(tipHeight-blkHeight) + 1
+		if rConfs < 1 {
+			rConfs = 1
+		}
+		var replHTLC *FundedHTLC
+		var replRawHex string
+		var replInputs []Outpoint
+		if len(leg.Script) > 0 {
+			rRaw, rErr := c.rawTxByBlockHash(spender, blkHash)
+			if rErr != nil {
+				if scanErr == nil {
+					scanErr = fmt.Errorf("fetch conflicting spender %s (block %s) of input %s:%d: %w", spender, blkHash, in.TxID, in.Vout, rErr)
+				}
+				continue
+			}
+			if voutIdx, amt, lerr := LocateSafeReplacementHTLC(c.params, rRaw, leg.Script, leg.Funded.Amount); lerr == nil {
+				// Confirmed replacement tx still pays >= the expected amount to
+				// the exact same HTLC P2SH script: capture full recovery
+				// material so callers can adopt and claim it cleanly.
+				replHTLC = &FundedHTLC{TxID: spender, Vout: voutIdx, Amount: amt}
+				replRawHex = rRaw
+				replInputs, _ = TxInputsFromRawHex(rRaw)
+			}
+		}
+		if replHTLC != nil && (bestReplacementHTLC == nil || rConfs > bestReplaceConfs) {
+			bestReplacementHTLC = replHTLC
+			bestReplacementRawHex = replRawHex
+			bestReplacementInputs = replInputs
+			bestReplacementHeight = blkHeight
+		}
+		if rConfs > bestReplaceConfs {
+			bestReplaceTxid = spender
+			bestReplaceConfs = rConfs
+		}
+	}
+	tipAfter, err := c.BestBlockHash()
+	if err != nil {
+		return nil, fmt.Errorf("getbestblockhash after inspect %s: %w", leg.Funded.TxID, err)
+	}
+	if tipBefore != tipAfter {
+		return nil, fmt.Errorf("chain tip changed during BTC spend inspect for %s (%s -> %s)", leg.Funded.TxID, tipBefore, tipAfter)
+	}
+	if bestReplaceTxid != "" {
+		st.LockReplaced = true
+		st.ReplacingTxID = bestReplaceTxid
+		st.ReplacingConfs = bestReplaceConfs
+		if bestReplacementHTLC != nil {
+			st.ReplacementHTLC = bestReplacementHTLC
+			st.ReplacementRawHex = bestReplacementRawHex
+			st.ReplacementInputs = bestReplacementInputs
+			st.ReplacementHeight = bestReplacementHeight
+		}
+		return st, nil
+	}
+	if len(mempoolRepls) > 0 {
+		st.LockReplaced = true
+		st.ReplacingTxID = mempoolRepls[0]
+		st.ReplacingTxIDs = mempoolRepls
+		st.ReplacingConfs = 0
+		return st, nil
+	}
+	if lockConfirmed {
+		st.LockConfs = c.spenderConfirmations(leg.Funded.TxID)
+		if st.LockConfs == 0 {
+			st.LockConfs = 1
+		}
+		if err := c.inspectLockOutputSpender(leg, st); err != nil {
+			return nil, err
+		}
+		return st, nil
+	}
+	if allUnspent {
+		st.LockInputsUnspent = true
+		return st, nil
+	}
+	if scanErr != nil {
+		return nil, scanErr
+	}
+	if parentAbsent {
+		st.LockParentAbsent = true
+		return st, nil
+	}
+	return nil, fmt.Errorf("cannot verify disposition of BTC lock %s", leg.Funded.TxID)
 }
 
 // IsDefiniteBroadcastRejection reports whether err is a definite JSON-RPC
@@ -1056,6 +1791,10 @@ const (
 // costs ONE RPC (no per-tx fetch), keeping a hundreds-of-blocks scan affordable; a hit is
 // bound structurally (an input referencing fundingTxid:vout), so it is never ambiguous.
 func (c *BitcoinChain) findSpender(fundingTxid string, vout uint32) (string, error) {
+	return c.findSpenderSince(fundingTxid, vout, -1)
+}
+
+func (c *BitcoinChain) findSpenderSince(fundingTxid string, vout uint32, minHeight int64) (string, error) {
 	var lookupErrs []string
 	note := func(what string, e error) {
 		lookupErrs = append(lookupErrs, fmt.Sprintf("%s: %v", what, e))
@@ -1092,7 +1831,9 @@ func (c *BitcoinChain) findSpender(fundingTxid string, vout uint32) (string, err
 		note("getblockcount", err)
 	} else {
 		from := tip - spenderScanBlocks
-		if fh, ok := c.txBlockHeight(fundingTxid); ok {
+		if minHeight >= 0 {
+			from = minHeight
+		} else if fh, ok := c.txBlockHeight(fundingTxid); ok {
 			// The spender is at height >= the funding height; start exactly there so no
 			// in-range block is skipped no matter how long the LSP was offline.
 			from = fh
@@ -1191,7 +1932,7 @@ func spenderMissErr(fundingTxid string, vout uint32, lookupErrs []string) error 
 	if len(lookupErrs) > 0 {
 		return fmt.Errorf("classify UNCERTAIN: spender of %s:%d not found and a lookup failed (fail closed, re-drive): %s", fundingTxid, vout, strings.Join(lookupErrs, "; "))
 	}
-	return fmt.Errorf("classify UNCERTAIN: output %s:%d is spent but its spender was not found in the mempool, this wallet, or the scanned blocks (funding height..tip, else the last %d blocks) (fail closed, re-drive)", fundingTxid, vout, spenderScanBlocks)
+	return fmt.Errorf("%w: classify UNCERTAIN: output %s:%d is spent but its spender was not found in the mempool, this wallet, or the scanned blocks (funding height..tip, else the last %d blocks) (fail closed, re-drive)", errOutputSpenderNotFound, fundingTxid, vout, spenderScanBlocks)
 }
 
 // spenderInBlock reads block <hash> at verbosity 2 (each tx WITH its inputs' prevouts)

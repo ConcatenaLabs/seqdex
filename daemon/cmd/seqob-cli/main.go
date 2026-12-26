@@ -98,6 +98,16 @@ func main() {
 	settleBTC()
 }
 
+func settleTimeout() time.Duration {
+	d := 6 * time.Hour
+	if v := os.Getenv("SEQOB_BTC_SETTLE"); v != "" {
+		if p, err := time.ParseDuration(v); err == nil {
+			d = p
+		}
+	}
+	return d
+}
+
 // settleBTC waits, before the command exits, for every Bitcoin HTLC claim or
 // refund it broadcast to confirm, bumping each to the going rate while it
 // waits (xchain.SettleBTCSpends): no one bumps a spend once its process is
@@ -105,14 +115,50 @@ func main() {
 // after the other side could still claim, loses the swap.
 // SEQOB_BTC_SETTLE bounds the wait (a Go duration; default 6h).
 func settleBTC() {
-	d := 6 * time.Hour
-	if v := os.Getenv("SEQOB_BTC_SETTLE"); v != "" {
-		if p, err := time.ParseDuration(v); err == nil {
-			d = p
-		}
-	}
+	d := settleTimeout()
 	if err := xchain.SettleBTCSpends(d, func(f string, a ...interface{}) { fmt.Fprintf(os.Stderr, f+"\n", a...) }); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: %v; bump it with seqob-cli xsubas-refund-btc -feerate, or wait\n", err)
+	}
+}
+
+// waitBTCRefundBuried drives the Bitcoin keeper until the broadcast refund is
+// buried to client.MinBTCLegDepth confirmations, returning the final refund
+// txid and whether burial was verified.
+func waitBTCRefundBuried(btcChain *xchain.BitcoinChain, leg *xchain.LegLock, txid string) (string, bool) {
+	settleBTC()
+	if btcChain == nil || leg == nil || leg.Funded == nil {
+		return txid, false
+	}
+	st, err := btcChain.InspectBTCSpend(leg, txid)
+	if err != nil {
+		return txid, false
+	}
+	if st.SpendConfs >= client.MinBTCLegDepth {
+		return txid, true
+	}
+	if st.OutputSpenderTxID != "" && st.OutputSpenderStatus == xchain.BTCHTLCSpendRefund && st.OutputSpenderConfs >= client.MinBTCLegDepth {
+		return st.OutputSpenderTxID, true
+	}
+	return txid, false
+}
+
+// waitSeqRefundBuried polls the Sequentia chain until txid reaches
+// client.MinSeqClaimDepth active-chain confirmations (bounded by
+// settleTimeout).
+func waitSeqRefundBuried(seqChain *xchain.Chain, txid string) bool {
+	if seqChain == nil || txid == "" {
+		return false
+	}
+	deadline := time.Now().Add(settleTimeout())
+	for {
+		if confs, err := seqChain.TxActiveConfirmations(txid); err == nil && confs >= client.MinSeqClaimDepth {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		fmt.Fprintf(os.Stderr, "waiting for Sequentia refund %s to bury to %d confirmations...\n", txid, client.MinSeqClaimDepth)
+		time.Sleep(5 * time.Second)
 	}
 }
 

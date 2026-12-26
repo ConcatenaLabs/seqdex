@@ -91,6 +91,53 @@ type LiveXcOps struct {
 
 func (o *LiveXcOps) BtcTip() (int64, error)                    { return o.BTC.BlockCount() }
 func (o *LiveXcOps) BtcConfirmations(txid string) (int, error) { return o.BTC.Confirmations(txid) }
+func (o *LiveXcOps) InspectBTCSpend(leg *xchain.LegLock, spendTxid string) (*xchain.BTCSpendState, error) {
+	if o.BTC == nil {
+		return nil, fmt.Errorf("missing BTC chain")
+	}
+	return o.BTC.InspectBTCSpend(leg, spendTxid)
+}
+func (o *LiveXcOps) WatchBTCClaim(leg *xchain.LegLock, claimKey *xchain.Key, fee uint64, existingTxid string, burialDepth int) error {
+	if o.Swap == nil {
+		return nil
+	}
+	return o.Swap.WatchBTCClaim(leg, claimKey, fee, existingTxid, burialDepth)
+}
+func (o *LiveXcOps) WatchBTCRefund(leg *xchain.LegLock, refundKey *xchain.Key, nLockTime uint32, fee uint64, existingTxid string, burialDepth int) error {
+	if o.Swap == nil {
+		return nil
+	}
+	return o.Swap.WatchBTCRefund(leg, refundKey, nLockTime, fee, existingTxid, burialDepth)
+}
+func (o *LiveXcOps) DriveBTCKeeper() {
+	if o.Swap != nil {
+		o.Swap.DriveBTCKeeper()
+	}
+}
+func (o *LiveXcOps) CurrentBTCSpendTxID(fundTxid string, vout uint32, kind string) string {
+	if o.Swap == nil {
+		return ""
+	}
+	return o.Swap.CurrentBTCSpendTxID(fundTxid, vout, kind)
+}
+func (o *LiveXcOps) BroadcastBTCRaw(rawHex string) (string, error) {
+	if o.BTC == nil {
+		return "", fmt.Errorf("missing BTC chain")
+	}
+	return o.BTC.BroadcastMaxFee(rawHex, 0)
+}
+func (o *LiveXcOps) SeqTxConfirmations(txid string) (int, error) {
+	if o.SEQ == nil {
+		return 0, fmt.Errorf("missing SEQ chain")
+	}
+	return o.SEQ.TxActiveConfirmations(txid)
+}
+func (o *LiveXcOps) SeqOutputUnspent(txid string, vout uint32) (bool, error) {
+	if o.SEQ == nil {
+		return false, fmt.Errorf("missing SEQ chain")
+	}
+	return o.SEQ.OutputUnspent(txid, vout)
+}
 func (o *LiveXcOps) ClassifyBTCLegSpend(leg *xchain.LegLock) (xchain.BTCHTLCSpendStatus, int, error) {
 	if o.BTC == nil || leg == nil || leg.Funded == nil {
 		return xchain.BTCHTLCSpendUnknown, 0, fmt.Errorf("missing BTC chain or leg")
@@ -1115,14 +1162,21 @@ func RunTakerForward(p TakerForwardParams, send XcSend, recv XcRecv) (*TakerForw
 	}
 
 	// 8. Claim the SEQ leg (reveals the secret on-chain; the maker's watcher
-	// extracts it and claims the BTC leg — the handshake is complete for us).
+	// extracts it and claims the BTC leg) and wait until our claim is buried.
 	fee := xcSeqLegFee(p.Ops, p.ExpectAsset, p.SpendFeeSats, locked.Leg.Amount)
 	claimTxid, err := p.Ops.ClaimSEQLeg(verified.Leg, p.SeqClaimKey, fee)
 	if err != nil {
 		return res, fmt.Errorf("seq claim failed: %w (BTC refundable after T_btc %d)", err, terms.BtcLocktime)
 	}
 	res.SeqClaimTxid = claimTxid
-	p.logf("claimed SEQ leg: %s (secret revealed)", claimTxid)
+	p.logf("claimed SEQ leg: %s (secret revealed); waiting for burial", claimTxid)
+	claimTxid, err = waitSEQClaimBuried(p.Ctx, p.Ops, verified.Leg, p.SeqClaimKey, fee, terms.SeqLocktime, claimTxid,
+		func(txid string) { res.SeqClaimTxid = txid }, p.Timing, p.logf)
+	if err != nil {
+		return res, fmt.Errorf("seq claim %s burial: %w", claimTxid, err)
+	}
+	res.SeqClaimTxid = claimTxid
+	p.logf("SEQ claim buried: %s", claimTxid)
 	return res, nil
 }
 
@@ -1261,6 +1315,8 @@ type MakerForwardResult struct {
 	Secret       []byte
 	BtcClaimTxid string
 	SeqRefundTx  string
+	RefundBuried bool
+	MinBTCConf   int
 	Settled      bool
 	// FilledSeq / FilledBtc are the asset atoms and BTC sats this lift ACTUALLY took
 	// (== the offer for a whole lift; a smaller slice + its proportional BTC for a
@@ -1325,7 +1381,7 @@ func RunMakerForward(p MakerForwardParams, in <-chan []byte, send XcSend) (*Make
 			return nil, errors.New("courier timeout")
 		}
 	}
-	res := &MakerForwardResult{}
+	res := &MakerForwardResult{MinBTCConf: p.MinBTCConf}
 
 	// 1. Terms request, then mint per-lift terms with FRESH keys (the offer's
 	// resting keys are advisory/discovery only).
@@ -1638,51 +1694,303 @@ func RunMakerForward(p MakerForwardParams, in <-chan []byte, send XcSend) (*Make
 	// the near-T_btc guard use the ACTUAL leg sizes (wantBtc/takeSeq), not the whole
 	// offer, so a partial's fees are sized to the partial legs.
 	res.FilledSeq, res.FilledBtc = takeSeq, wantBtc
-	return settleMakerForward(ops, res, verifiedBtc.Leg, seqLeg, makerBtcClaim, makerSeqRefund,
-		btcLocktime, seqLocktime, p.AssetHex, wantBtc, takeSeq, p.SpendFeeSats, p.Timing,
+	return settleMakerForward(p.Ctx, ops, res, verifiedBtc.Leg, seqLeg, makerBtcClaim, makerSeqRefund,
+		btcLocktime, seqLocktime, p.AssetHex, wantBtc, takeSeq, p.SpendFeeSats, btcClaimBurialDepth(p.MinBTCConf), p.Timing,
 		func(code, msg string) { sendXcFail(p.Crypter, send, code, msg) }, p.OnUpdate, p.logf)
 }
 
 // settleMakerForward is the maker's on-chain settle loop, shared by
 // RunMakerForward (live) and ResumeMakerForward (post-restart). It watches the
-// maker's SEQ leg for the taker's claim (which reveals the secret) and redeems
-// the taker's BTC leg, or refunds the SEQ leg once T_seq passes. res is mutated
-// and returned; onUpdate persists each transition. onRefundNote couriers an
-// advisory XcFail if a live session is still attached (nil-safe).
-func settleMakerForward(ops XcOps, res *MakerForwardResult, btcLeg, seqLeg *xchain.LegLock,
+// maker's SEQ leg for the taker's claim (which reveals the secret), redeems
+// the taker's BTC leg, and waits until the BTC claim is buried before marking
+// res.Settled = true. If the BTC lock is replaced by a buried conflicting spend
+// while the SEQ leg is still unspent (for example after an anchored Sequentia
+// reorg), it falls back to refunding the SEQ leg once T_seq passes. res is
+// mutated and returned; onUpdate persists each transition. onRefundNote
+// couriers an advisory XcFail if a live session is still attached (nil-safe).
+func settleMakerForward(ctx context.Context, ops XcOps, res *MakerForwardResult, btcLeg, seqLeg *xchain.LegLock,
 	makerBtcClaim, makerSeqRefund *xchain.Key, btcLocktime, seqLocktime uint32,
-	assetHex string, btcAmount, seqAmount, spendFeeSats uint64, timing XcTiming,
+	assetHex string, btcAmount, seqAmount, spendFeeSats uint64, minBtcBurial int, timing XcTiming,
 	onRefundNote func(code, msg string), onUpdate func(*MakerForwardResult), logf func(string, ...interface{})) (*MakerForwardResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	timing.setDefaults()
-	for {
-		claimTxid, secret, werr := ops.WatchSEQClaim(seqLeg)
-		if werr == nil && len(secret) > 0 {
+	minBtcBurial = btcClaimBurialDepth(minBtcBurial)
+	btcLost := false
+	btcFee := xcSafeFee(spendFeeSats, btcAmount)
+
+	var btcLostErr error
+	tryFallbackToSeqRefund := func(lostErr error) (bool, error) {
+		btcLostErr = lostErr
+		checker, hasChecker := ops.(seqClaimBurialChecker)
+		if !hasChecker || seqLeg == nil || seqLeg.Funded == nil {
+			return false, lostErr
+		}
+		unspent, uerr := checker.SeqOutputUnspent(seqLeg.Funded.TxID, seqLeg.Funded.Vout)
+		if uerr != nil {
+			// Transient RPC error checking SEQ output: retry on next tick
+			// rather than giving up on a potentially refundable SEQ leg.
+			logf("BTC leg lost (%v), checking SEQ leg %s:%d failed (%v); retrying", lostErr, seqLeg.Funded.TxID, seqLeg.Funded.Vout, uerr)
+			return true, nil
+		}
+		if unspent {
+			logf("BTC leg lost (%v), but SEQ leg %s:%d is still unspent; falling back to T_seq %d refund",
+				lostErr, seqLeg.Funded.TxID, seqLeg.Funded.Vout, seqLocktime)
+			btcLost = true
+			return true, nil
+		}
+		// Output not in UTXO set: check whether a BURIED transaction actually
+		// spent it. If not (e.g. our SEQ lock itself was temporarily absent
+		// after an anchored reorg and could be rebroadcast later), keep
+		// watching in the btcLost fallback loop so we refund at T_seq if it
+		// reappears rather than exiting prematurely.
+		if spenderTxid, _, werr := ops.WatchSEQClaim(seqLeg); spenderTxid != "" && (werr == nil || errors.Is(werr, xchain.ErrNoPreimage)) {
+			if confs, cerr := checker.SeqTxConfirmations(spenderTxid); cerr == nil && confs >= MinSeqClaimDepth {
+				return false, lostErr
+			}
+		}
+		logf("BTC leg lost (%v) and SEQ leg %s:%d has no buried spend; falling back to T_seq %d refund watch",
+			lostErr, seqLeg.Funded.TxID, seqLeg.Funded.Vout, seqLocktime)
+		btcLost = true
+		return true, nil
+	}
+
+	claimAndBuryBTC := func(seqClaimTxid string, secret []byte) (bool, error) {
+		if len(secret) > 0 {
 			if err := ops.InjectSecret(secret); err != nil {
-				return res, err
+				return false, err
 			}
-			res.Secret = secret
-			if onUpdate != nil {
-				onUpdate(res)
+			if len(res.Secret) == 0 {
+				res.Secret = secret
+				if onUpdate != nil {
+					onUpdate(res)
+				}
 			}
-			btcClaimTxid, cerr := ops.ClaimBTCLeg(btcLeg, makerBtcClaim, xcSafeFee(spendFeeSats, btcAmount))
+		}
+		if res.BtcClaimTxid == "" {
+			btcClaimTxid, cerr := ops.ClaimBTCLeg(btcLeg, makerBtcClaim, btcFee)
 			if cerr != nil {
-				if tip, terr := ops.BtcTip(); terr == nil && uint32(tip) >= btcLocktime-6 {
-					return res, fmt.Errorf("btc claim still failing near T_btc %d (secret persisted): %w", btcLocktime, cerr)
+				if insp, ok := ops.(btcSpendInspector); ok && btcLeg != nil {
+					if st, ierr := insp.InspectBTCSpend(btcLeg, ""); ierr == nil {
+						if st.ReplacementHTLC != nil && btcLeg.Funded != nil && st.ReplacementHTLC.Amount >= btcLeg.Funded.Amount {
+							logf("BTC lock %s replaced by %s:%d paying %d sats to same HTLC script; adopting",
+								btcLeg.Funded.TxID, st.ReplacementHTLC.TxID, st.ReplacementHTLC.Vout, st.ReplacementHTLC.Amount)
+							btcLeg = adoptReplacementHTLC(btcLeg, st)
+							res.BtcLeg = btcLeg
+							if onUpdate != nil {
+								onUpdate(res)
+							}
+							return false, nil
+						}
+						if st.LockReplaced && st.ReplacingConfs >= minBtcBurial {
+							lostErr := fmt.Errorf("%w: BTC lock %s replaced by buried tx %s (%d confs)",
+								xchain.ErrBTCLockReplaced, btcLeg.Funded.TxID, st.ReplacingTxID, st.ReplacingConfs)
+							if retry, ferr := tryFallbackToSeqRefund(lostErr); ferr != nil {
+								return false, ferr
+							} else if retry {
+								return false, nil
+							}
+						}
+						if st.OutputSpenderTxID != "" && st.OutputSpenderStatus == xchain.BTCHTLCSpendClaim {
+							// Our claim was already broadcast (and possibly buried)
+							// before a crash persisted BtcClaimTxid: adopt it!
+							res.BtcClaimTxid = st.OutputSpenderTxID
+							if st.OutputSpenderConfs >= minBtcBurial {
+								res.Settled = true
+								if onUpdate != nil {
+									onUpdate(res)
+								}
+								logf("settled: discovered already-buried BTC claim %s (%d confs)", st.OutputSpenderTxID, st.OutputSpenderConfs)
+								return true, nil
+							}
+							if onUpdate != nil {
+								onUpdate(res)
+							}
+							goto waitBurial
+						}
+						if st.OutputSpenderTxID != "" && st.OutputSpenderStatus == xchain.BTCHTLCSpendRefund && st.OutputSpenderConfs >= minBtcBurial {
+							lostErr := fmt.Errorf("%w: BTC leg %s:%d refunded in %s (%d confs)",
+								errBTCLegRefunded, btcLeg.Funded.TxID, btcLeg.Funded.Vout, st.OutputSpenderTxID, st.OutputSpenderConfs)
+							if retry, ferr := tryFallbackToSeqRefund(lostErr); ferr != nil {
+								return false, ferr
+							} else if retry {
+								return false, nil
+							}
+						}
+						if st.LockReplaced {
+							if _, hasKeeper := ops.(btcClaimKeeper); hasKeeper {
+								goto waitBurial
+							}
+						}
+					}
+				}
+				if isErrBTCLockLost(cerr) {
+					if retry, ferr := tryFallbackToSeqRefund(cerr); ferr != nil {
+						return false, ferr
+					} else if retry {
+						return false, nil
+					}
 				}
 				logf("btc claim retrying: %v", cerr)
-				time.Sleep(timing.Poll)
-				continue
+				return false, nil
 			}
 			res.BtcClaimTxid = btcClaimTxid
-			res.Settled = true
 			if onUpdate != nil {
 				onUpdate(res)
 			}
-			logf("settled: taker claimed SEQ (%s), we claimed BTC (%s)", claimTxid, btcClaimTxid)
-			return res, nil
+			logf("broadcast BTC claim %s; waiting for %d confirmations before settling", btcClaimTxid, minBtcBurial)
+		}
+	waitBurial:
+		finalTxid, berr := waitBTCClaimBuried(ctx, ops, btcLeg, makerBtcClaim, btcFee, btcLocktime, 6, minBtcBurial,
+			res.BtcClaimTxid,
+			func(txid string) {
+				res.BtcClaimTxid = txid
+				if onUpdate != nil {
+					onUpdate(res)
+				}
+			},
+			func(adopted *xchain.LegLock) {
+				btcLeg = adopted
+				res.BtcLeg = adopted
+				if onUpdate != nil {
+					onUpdate(res)
+				}
+			},
+			func(ev xchain.BTCLockReplacement) {
+				logf("BTC lock %s replaced by %s (confirmed=%v, confs=%d)", ev.LockTxID, ev.ReplacingTxID, ev.Confirmed, ev.Confirmations)
+			},
+			timing, logf)
+		if berr != nil {
+			if isErrBTCLockLost(berr) {
+				if retry, ferr := tryFallbackToSeqRefund(berr); ferr != nil {
+					return false, ferr
+				} else if retry {
+					return false, nil
+				}
+			}
+			return false, berr
+		}
+		res.BtcClaimTxid = finalTxid
+		res.Settled = true
+		if onUpdate != nil {
+			onUpdate(res)
+		}
+		logf("settled: taker claimed SEQ (%s), BTC claim %s buried (%d confs)", seqClaimTxid, finalTxid, minBtcBurial)
+		return true, nil
+	}
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return res, fmt.Errorf("%w: forward settle interrupted before burial", ErrXcCanceled)
+		}
+		if !btcLost && (len(res.Secret) > 0 || res.BtcClaimTxid != "") {
+			settled, err := claimAndBuryBTC("", res.Secret)
+			if err != nil {
+				return res, err
+			}
+			if settled {
+				return res, nil
+			}
+			if !btcLost {
+				if perr := pollSleep(ctx, timing.Poll); perr != nil {
+					return res, fmt.Errorf("%w: forward settle interrupted", ErrXcCanceled)
+				}
+				continue
+			}
+		}
+		if !btcLost {
+			// Watch the BTC lock even before the secret is revealed: re-broadcast
+			// an evicted lock while its inputs remain unspent, adopt a confirmed
+			// full-amount replacement HTLC, or fall back to T_seq refund on a
+			// buried replacement.
+			if insp, ok := ops.(btcSpendInspector); ok && btcLeg != nil {
+				if st, ierr := insp.InspectBTCSpend(btcLeg, ""); ierr == nil {
+					if st.LockInputsUnspent && btcLeg.RawHex != "" {
+						if bcast, ok := ops.(btcRawBroadcaster); ok {
+							if _, berr := bcast.BroadcastBTCRaw(btcLeg.RawHex); berr == nil {
+								logf("re-broadcast evicted BTC lock %s before reveal", btcLeg.Funded.TxID)
+							}
+						}
+					} else if st.LockReplaced {
+						if st.ReplacementHTLC != nil && btcLeg.Funded != nil && st.ReplacementHTLC.Amount >= btcLeg.Funded.Amount {
+							logf("BTC lock %s replaced pre-reveal by %s:%d paying %d sats to same HTLC script; adopting",
+								btcLeg.Funded.TxID, st.ReplacementHTLC.TxID, st.ReplacementHTLC.Vout, st.ReplacementHTLC.Amount)
+							btcLeg = adoptReplacementHTLC(btcLeg, st)
+							res.BtcLeg = btcLeg
+							if onUpdate != nil {
+								onUpdate(res)
+							}
+						} else if st.ReplacingConfs >= minBtcBurial {
+							lostErr := fmt.Errorf("%w: BTC lock %s replaced pre-reveal by buried tx %s (%d confs)",
+								xchain.ErrBTCLockReplaced, btcLeg.Funded.TxID, st.ReplacingTxID, st.ReplacingConfs)
+							if retry, ferr := tryFallbackToSeqRefund(lostErr); ferr != nil {
+								return res, ferr
+							} else if retry && !btcLost {
+								if perr := pollSleep(ctx, timing.Poll); perr != nil {
+									return res, fmt.Errorf("%w: forward settle interrupted", ErrXcCanceled)
+								}
+								continue
+							}
+						}
+					}
+				}
+			}
+			claimTxid, secret, werr := ops.WatchSEQClaim(seqLeg)
+			if werr == nil && len(secret) > 0 {
+				settled, err := claimAndBuryBTC(claimTxid, secret)
+				if err != nil {
+					return res, err
+				}
+				if settled {
+					return res, nil
+				}
+				if !btcLost {
+					if perr := pollSleep(ctx, timing.Poll); perr != nil {
+						return res, fmt.Errorf("%w: forward settle interrupted", ErrXcCanceled)
+					}
+					continue
+				}
+			}
+		}
+		if res.SeqRefundTx != "" {
+			if checker, ok := ops.(seqClaimBurialChecker); ok {
+				if confs, cerr := checker.SeqTxConfirmations(res.SeqRefundTx); cerr == nil && confs >= MinSeqClaimDepth {
+					res.RefundBuried = true
+					if onUpdate != nil {
+						onUpdate(res)
+					}
+					logf("SEQ refund %s buried (%d confs)", res.SeqRefundTx, confs)
+					return res, fmt.Errorf("%w: no claim by T_seq %d", ErrXcRefunded, seqLocktime)
+				} else if cerr == nil && confs > 0 {
+					if perr := pollSleep(ctx, timing.Poll); perr != nil {
+						return res, fmt.Errorf("%w: SEQ refund %s not yet buried (%d/%d confs)", ErrXcCanceled, res.SeqRefundTx, confs, MinSeqClaimDepth)
+					}
+					continue
+				}
+				if seqLeg != nil && seqLeg.Funded != nil {
+					if unspent, uerr := checker.SeqOutputUnspent(seqLeg.Funded.TxID, seqLeg.Funded.Vout); uerr == nil && unspent {
+						logf("SEQ refund %s evicted while output unspent; rebroadcasting", res.SeqRefundTx)
+						res.SeqRefundTx = ""
+					}
+				}
+			} else {
+				return res, fmt.Errorf("%w: no claim by T_seq %d", ErrXcRefunded, seqLocktime)
+			}
+		}
+		if btcLost {
+			if checker, ok := ops.(seqClaimBurialChecker); ok && seqLeg != nil && seqLeg.Funded != nil {
+				if unspent, uerr := checker.SeqOutputUnspent(seqLeg.Funded.TxID, seqLeg.Funded.Vout); uerr == nil && !unspent {
+					if spenderTxid, _, werr := ops.WatchSEQClaim(seqLeg); spenderTxid != "" && (werr == nil || errors.Is(werr, xchain.ErrNoPreimage)) {
+						if confs, cerr := checker.SeqTxConfirmations(spenderTxid); cerr == nil && confs >= MinSeqClaimDepth {
+							return res, fmt.Errorf("%w (SEQ leg %s:%d also spent in buried tx %s)", btcLostErr, seqLeg.Funded.TxID, seqLeg.Funded.Vout, spenderTxid)
+						}
+					}
+				}
+			}
 		}
 		tip, terr := ops.SeqTip()
-		if terr == nil && uint32(tip) >= seqLocktime {
+		if res.SeqRefundTx == "" && terr == nil && uint32(tip) >= seqLocktime {
 			raw, rerr := ops.RefundSEQLeg(seqLeg, makerSeqRefund, seqLocktime, xcSeqLegFee(ops, assetHex, spendFeeSats, seqAmount))
 			if rerr == nil {
 				if txid, berr := ops.SeqBroadcast(raw); berr == nil {
@@ -1693,13 +2001,17 @@ func settleMakerForward(ops XcOps, res *MakerForwardResult, btcLeg, seqLeg *xcha
 					if onRefundNote != nil {
 						onRefundNote("refunded", "seq leg refunded after T_seq")
 					}
-					logf("refunded SEQ leg after T_seq: %s", txid)
-					return res, fmt.Errorf("%w: no claim by T_seq %d", ErrXcRefunded, seqLocktime)
+					logf("broadcast SEQ refund %s after T_seq; waiting for %d confirmations", txid, MinSeqClaimDepth)
+					if _, hasChecker := ops.(seqClaimBurialChecker); !hasChecker {
+						return res, fmt.Errorf("%w: no claim by T_seq %d", ErrXcRefunded, seqLocktime)
+					}
 				}
 			}
 			// Build/broadcast hiccup: retry next tick until it lands.
 		}
-		time.Sleep(timing.Poll)
+		if perr := pollSleep(ctx, timing.Poll); perr != nil {
+			return res, fmt.Errorf("%w: forward settle interrupted", ErrXcCanceled)
+		}
 	}
 }
 
@@ -1708,16 +2020,21 @@ func settleMakerForward(ops XcOps, res *MakerForwardResult, btcLeg, seqLeg *xcha
 // the driver re-enters the on-chain settle loop with no courier.
 type MakerForwardResumeParams struct {
 	Ops          XcOps
+	Ctx          context.Context
 	BtcLeg       *xchain.LegLock // the taker's BTC leg (we claim it with the secret)
 	SeqLeg       *xchain.LegLock // our asset leg (we watch it / refund it)
 	BtcClaimKey  *xchain.Key
 	SeqRefundKey *xchain.Key
 	HashH        []byte
+	Secret       []byte // optional: persisted preimage if already learned before restart
+	BtcClaimTxid string // optional: persisted BTC claim txid if broadcast before restart
+	SeqRefundTx  string // optional: persisted SEQ refund txid awaiting burial
 	BtcLocktime  uint32
 	SeqLocktime  uint32
 	AssetHex     string
 	BtcAmount    uint64
 	SeqAmount    uint64
+	MinBTCConf   int
 	SpendFeeSats uint64
 	Timing       XcTiming
 	OnUpdate     func(*MakerForwardResult)
@@ -1726,8 +2043,8 @@ type MakerForwardResumeParams struct {
 
 // ResumeMakerForward finishes a maker forward session after a restart: it drives
 // the same on-chain settle loop RunMakerForward ends with, so a mid-swap crash
-// or courier timeout completes (claim on the taker's reveal) or refunds (after
-// T_seq) instead of stranding the maker's asset leg.
+// or courier timeout completes (claim on the taker's reveal and wait for
+// burial) or refunds (after T_seq) instead of stranding the maker's asset leg.
 func ResumeMakerForward(p MakerForwardResumeParams) (*MakerForwardResult, error) {
 	if p.Ops == nil || p.BtcLeg == nil || p.SeqLeg == nil || p.BtcClaimKey == nil || p.SeqRefundKey == nil {
 		return nil, errors.New("maker forward resume: incomplete state")
@@ -1740,8 +2057,12 @@ func ResumeMakerForward(p MakerForwardResumeParams) (*MakerForwardResult, error)
 		HashH: p.HashH, BtcClaimKey: p.BtcClaimKey, SeqRefundKey: p.SeqRefundKey,
 		BtcLocktime: p.BtcLocktime, SeqLocktime: p.SeqLocktime,
 		BtcLeg: p.BtcLeg, SeqLeg: p.SeqLeg,
+		Secret:       p.Secret,
+		BtcClaimTxid: p.BtcClaimTxid,
+		SeqRefundTx:  p.SeqRefundTx,
+		MinBTCConf:   p.MinBTCConf,
 	}
-	return settleMakerForward(p.Ops, res, p.BtcLeg, p.SeqLeg, p.BtcClaimKey, p.SeqRefundKey,
+	return settleMakerForward(p.Ctx, p.Ops, res, p.BtcLeg, p.SeqLeg, p.BtcClaimKey, p.SeqRefundKey,
 		p.BtcLocktime, p.SeqLocktime, p.AssetHex, p.BtcAmount, p.SeqAmount, p.SpendFeeSats,
-		p.Timing, nil, p.OnUpdate, logf)
+		btcClaimBurialDepth(p.MinBTCConf), p.Timing, nil, p.OnUpdate, logf)
 }

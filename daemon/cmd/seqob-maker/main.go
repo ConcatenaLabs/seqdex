@@ -1095,8 +1095,8 @@ func drivePendingCrossSessions(dir string, btcChain *xchain.BitcoinChain, seqCha
 			fmt.Printf("%s: parse: %v\n", name, jerr)
 			continue
 		}
-		if st.Settled || st.SeqRefundTx != "" || st.BtcRefundTx != "" {
-			fmt.Printf("%s: already terminal (settled=%v seqrefund=%s btcrefund=%s); skipping\n", name, st.Settled, st.SeqRefundTx, st.BtcRefundTx)
+		if st.Settled || st.RefundBuried {
+			fmt.Printf("%s: already terminal (settled=%v refund_buried=%v seqrefund=%s btcrefund=%s); skipping\n", name, st.Settled, st.RefundBuried, st.SeqRefundTx, st.BtcRefundTx)
 			continue
 		}
 		if st.Direction == "submarine" {
@@ -1206,16 +1206,30 @@ func resumeParamsFromState(st *xmakerSessionState, btcChain *xchain.BitcoinChain
 		return zero, fmt.Errorf("bad seq_leg_script_hex")
 	}
 	sid := st.SessionID
+	btcLeg := &xchain.LegLock{
+		Script:     btcScript,
+		Funded:     &xchain.FundedHTLC{TxID: st.BtcLegTxid, Vout: st.BtcLegVout, Amount: st.BtcLegAmount},
+		Locktime:   st.BtcLocktime,
+		RawHex:     st.BtcLegRawHex,
+		LockHeight: st.BtcLegHeight,
+	}
+	if st.BtcLegRawHex != "" {
+		if ins, ierr := xchain.TxInputsFromRawHex(st.BtcLegRawHex); ierr == nil {
+			btcLeg.Inputs = ins
+		}
+	}
+	var secret []byte
+	if st.SecretHex != "" {
+		if sb, serr := hex.DecodeString(st.SecretHex); serr == nil && len(sb) == xchain.PreimageLen {
+			secret = sb
+		}
+	}
 	return client.MakerForwardResumeParams{
 		Ops: &client.LiveXcOps{
 			Swap: xchain.NewSwapBitcoin(btcChain, seqChain, xchain.NewHashLockFromHash(hashH)),
 			BTC:  btcChain, SEQ: seqChain,
 		},
-		BtcLeg: &xchain.LegLock{
-			Script:   btcScript,
-			Funded:   &xchain.FundedHTLC{TxID: st.BtcLegTxid, Vout: st.BtcLegVout, Amount: st.BtcLegAmount},
-			Locktime: st.BtcLocktime,
-		},
+		BtcLeg: btcLeg,
 		SeqLeg: &xchain.LegLock{
 			Script:   seqScript,
 			Funded:   &xchain.FundedHTLC{TxID: st.SeqLegTxid, Vout: st.SeqLegVout, Amount: st.SeqLegAmount, AssetID: st.SeqLegAsset},
@@ -1224,11 +1238,15 @@ func resumeParamsFromState(st *xmakerSessionState, btcChain *xchain.BitcoinChain
 		BtcClaimKey:  xchain.KeyFromBytes(btcClaimBytes),
 		SeqRefundKey: xchain.KeyFromBytes(seqRefundBytes),
 		HashH:        hashH,
+		Secret:       secret,
+		BtcClaimTxid: st.BtcClaimTxid,
+		SeqRefundTx:  st.SeqRefundTx,
 		BtcLocktime:  st.BtcLocktime,
 		SeqLocktime:  st.SeqLocktime,
 		AssetHex:     st.SeqLegAsset,
 		BtcAmount:    st.BtcLegAmount,
 		SeqAmount:    st.SeqLegAmount,
+		MinBTCConf:   st.MinBTCConf,
 		SpendFeeSats: spendFee,
 		OnUpdate: func(r *client.MakerForwardResult) {
 			persistXSession(dir, sid, st.OfferID, r)
@@ -1264,18 +1282,27 @@ func resumeParamsFromStateReverse(st *xmakerSessionState, btcChain *xchain.Bitco
 		return zero, fmt.Errorf("bad btc_leg_script_hex")
 	}
 	sid := st.SessionID
+	btcLeg := &xchain.LegLock{
+		Script:     btcScript,
+		Funded:     &xchain.FundedHTLC{TxID: st.BtcLegTxid, Vout: st.BtcLegVout, Amount: st.BtcLegAmount},
+		Locktime:   st.BtcLocktime,
+		RawHex:     st.BtcLegRawHex,
+		LockHeight: st.BtcLegHeight,
+	}
+	if st.BtcLegRawHex != "" {
+		if ins, ierr := xchain.TxInputsFromRawHex(st.BtcLegRawHex); ierr == nil {
+			btcLeg.Inputs = ins
+		}
+	}
 	rp := client.MakerReverseResumeParams{
 		// The maker holds the secret, so the ops swap is built from it.
 		Ops: &client.LiveXcOps{
 			Swap: xchain.NewSwapBitcoin(btcChain, seqChain, xchain.NewHashLock(secret)),
 			BTC:  btcChain, SEQ: seqChain,
 		},
-		BtcLeg: &xchain.LegLock{
-			Script:   btcScript,
-			Funded:   &xchain.FundedHTLC{TxID: st.BtcLegTxid, Vout: st.BtcLegVout, Amount: st.BtcLegAmount},
-			Locktime: st.BtcLocktime,
-		},
+		BtcLeg:       btcLeg,
 		SeqBlockHash: st.SeqBlockHash,
+		SeqClaimTxid: st.SeqClaimTxid,
 		Secret:       secret,
 		HashH:        hashH,
 		SeqClaimKey:  xchain.KeyFromBytes(seqClaimBytes),
@@ -1285,7 +1312,9 @@ func resumeParamsFromStateReverse(st *xmakerSessionState, btcChain *xchain.Bitco
 		AssetHex:     st.SeqLegAsset,
 		BtcAmount:    st.BtcLegAmount,
 		SeqAmount:    st.SeqLegAmount,
+		MinBTCConf:   st.MinBTCConf,
 		SpendFeeSats: spendFee,
+		BtcRefundTx:  st.BtcRefundTx,
 		OnUpdate: func(r *client.MakerReverseResult) {
 			persistXSessionReverse(dir, sid, st.OfferID, r)
 		},
@@ -2087,6 +2116,9 @@ type xmakerSessionState struct {
 	BtcLegVout         uint32 `json:"btc_leg_vout"`
 	BtcLegAmount       uint64 `json:"btc_leg_amount,omitempty"`
 	BtcLegScriptHex    string `json:"btc_leg_script_hex,omitempty"`
+	BtcLegRawHex       string `json:"btc_leg_raw_hex,omitempty"`
+	BtcLegHeight       int64  `json:"btc_leg_height,omitempty"`
+	MinBTCConf         int    `json:"min_btc_conf,omitempty"`
 	SeqLegTxid         string `json:"seq_leg_txid,omitempty"`
 	SeqLegVout         uint32 `json:"seq_leg_vout"`
 	SeqLegAmount       uint64 `json:"seq_leg_amount,omitempty"`
@@ -2100,6 +2132,7 @@ type xmakerSessionState struct {
 	BtcClaimTxid       string `json:"btc_claim_txid,omitempty"` // forward: maker claimed the taker's BTC
 	SeqRefundTx        string `json:"seq_refund_tx,omitempty"`  // forward: maker refunded its SEQ leg
 	SeqClaimTxid       string `json:"seq_claim_txid,omitempty"` // reverse: maker claimed the taker's SEQ
+	RefundBuried       bool   `json:"refund_buried,omitempty"`
 	Settled            bool   `json:"settled"`
 	UpdatedAt          string `json:"updated_at"`
 }
@@ -2108,9 +2141,11 @@ func persistXSession(dir, sid, offerID string, r *client.MakerForwardResult) {
 	st := xmakerSessionState{
 		SessionID: sid, OfferID: offerID, Direction: "forward",
 		BtcLocktime: r.BtcLocktime, SeqLocktime: r.SeqLocktime,
+		MinBTCConf:   r.MinBTCConf,
 		SeqBlockHash: r.SeqBlockHash,
 		BtcClaimTxid: r.BtcClaimTxid, SeqRefundTx: r.SeqRefundTx,
-		Settled:   r.Settled,
+		RefundBuried: r.RefundBuried,
+		Settled:      r.Settled,
 		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
 	}
 	if len(r.HashH) > 0 {
@@ -2125,6 +2160,8 @@ func persistXSession(dir, sid, offerID string, r *client.MakerForwardResult) {
 	if r.BtcLeg != nil && r.BtcLeg.Funded != nil {
 		st.BtcLegTxid, st.BtcLegVout, st.BtcLegAmount = r.BtcLeg.Funded.TxID, r.BtcLeg.Funded.Vout, r.BtcLeg.Funded.Amount
 		st.BtcLegScriptHex = hex.EncodeToString(r.BtcLeg.Script)
+		st.BtcLegRawHex = r.BtcLeg.RawHex
+		st.BtcLegHeight = r.BtcLeg.LockHeight
 	}
 	if r.SeqLeg != nil && r.SeqLeg.Funded != nil {
 		st.SeqLegTxid, st.SeqLegVout, st.SeqLegAmount = r.SeqLeg.Funded.TxID, r.SeqLeg.Funded.Vout, r.SeqLeg.Funded.Amount
@@ -2151,10 +2188,12 @@ func persistXSessionReverse(dir, sid, offerID string, r *client.MakerReverseResu
 	st := xmakerSessionState{
 		SessionID: sid, OfferID: offerID, Direction: "reverse",
 		BtcLocktime: r.BtcLocktime, SeqLocktime: r.SeqLocktime,
+		MinBTCConf:   r.MinBTCConf,
 		SeqBlockHash: r.SeqBlockHash,
 		SeqClaimTxid: r.SeqClaimTxid, BtcRefundTx: r.BtcRefundTx,
-		Settled:   r.Settled,
-		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+		RefundBuried: r.RefundBuried,
+		Settled:      r.Settled,
+		UpdatedAt:    time.Now().UTC().Format(time.RFC3339),
 	}
 	if len(r.HashH) > 0 {
 		st.HashHex = hex.EncodeToString(r.HashH)
@@ -2178,6 +2217,8 @@ func persistXSessionReverse(dir, sid, offerID string, r *client.MakerReverseResu
 	if r.BtcLeg != nil && r.BtcLeg.Funded != nil {
 		st.BtcLegTxid, st.BtcLegVout, st.BtcLegAmount = r.BtcLeg.Funded.TxID, r.BtcLeg.Funded.Vout, r.BtcLeg.Funded.Amount
 		st.BtcLegScriptHex = hex.EncodeToString(r.BtcLeg.Script)
+		st.BtcLegRawHex = r.BtcLeg.RawHex
+		st.BtcLegHeight = r.BtcLeg.LockHeight
 	}
 	if r.SeqLeg != nil && r.SeqLeg.Funded != nil {
 		st.SeqLegTxid, st.SeqLegVout, st.SeqLegAmount = r.SeqLeg.Funded.TxID, r.SeqLeg.Funded.Vout, r.SeqLeg.Funded.Amount
@@ -2305,6 +2346,8 @@ func persistXSessionSubAssetSell(dir, sid, offerID string, r *client.MakerSubAss
 	if r.BtcLeg != nil && r.BtcLeg.Funded != nil {
 		st.BtcLegTxid, st.BtcLegVout, st.BtcLegAmount = r.BtcLeg.Funded.TxID, r.BtcLeg.Funded.Vout, r.BtcLeg.Funded.Amount
 		st.BtcLegScriptHex = hex.EncodeToString(r.BtcLeg.Script)
+		st.BtcLegRawHex = r.BtcLeg.RawHex
+		st.BtcLegHeight = r.BtcLeg.LockHeight
 	}
 	writeSessionState(dir, sid, &st)
 }
@@ -2338,7 +2381,7 @@ func onchainBackend(quoteAsset string) string {
 // persistXSessionSubAsset records a sub-asset BUY maker lift from the moment P is
 // learned: the taker's on-chain leg is then claimable with P and the identity key
 // until T_btc, and only a record on disk makes a crash before the claim a retry.
-func persistXSessionSubAsset(dir, sid, offerID string, preimage []byte, leg *xchain.LegLock, tBtc uint32, quoteAsset string, settled bool, claimTxid string) {
+func persistXSessionSubAsset(dir, sid, offerID string, preimage []byte, leg *xchain.LegLock, tBtc uint32, quoteAsset string, minBTCConf int, settled bool, claimTxid string) {
 	if dir == "" {
 		dir = "xmaker-sessions"
 	}
@@ -2350,6 +2393,7 @@ func persistXSessionSubAsset(dir, sid, offerID string, preimage []byte, leg *xch
 		SessionID: sid, OfferID: offerID, Direction: "subasset",
 		BtcLocktime:   tBtc,
 		BtcLegBackend: onchainBackend(quoteAsset),
+		MinBTCConf:    minBTCConf,
 		SecretHex:     hex.EncodeToString(preimage),
 		BtcClaimTxid:  claimTxid,
 		Settled:       settled,
@@ -2360,6 +2404,8 @@ func persistXSessionSubAsset(dir, sid, offerID string, preimage []byte, leg *xch
 	if leg != nil && leg.Funded != nil {
 		st.BtcLegTxid, st.BtcLegVout, st.BtcLegAmount = leg.Funded.TxID, leg.Funded.Vout, leg.Funded.Amount
 		st.BtcLegScriptHex = hex.EncodeToString(leg.Script)
+		st.BtcLegRawHex = leg.RawHex
+		st.BtcLegHeight = leg.LockHeight
 	}
 	writeSessionState(dir, sid, &st)
 }
@@ -2459,8 +2505,34 @@ func resumeSubmarineSession(st *xmakerSessionState, seqChain *xchain.Chain, lnSo
 	// Persist any discovery immediately, even if the claim below fails.
 	persist(mustHexOrNil(st.SecretHex), st.SeqClaimTxid, false)
 
+	seqClaimBuried := func(txid string) (bool, int) {
+		if txid == "" {
+			return false, 0
+		}
+		confs, cerr := seqChain.TxActiveConfirmations(txid)
+		if cerr != nil {
+			return false, 0
+		}
+		return confs >= client.MinSeqClaimDepth, confs
+	}
+
+	if st.SeqClaimTxid != "" {
+		if buried, confs := seqClaimBuried(st.SeqClaimTxid); buried {
+			fmt.Printf("%s: SUBMARINE CLAIM %s BURIED (%d confs); marked settled\n", name, st.SeqClaimTxid, confs)
+			persist(mustHexOrNil(st.SecretHex), st.SeqClaimTxid, true)
+			return
+		} else if confs > 0 {
+			fmt.Printf("%s: submarine claim %s has %d/%d confs; waiting for burial\n", name, st.SeqClaimTxid, confs, client.MinSeqClaimDepth)
+			return
+		}
+		if mp, merr := seqChain.InMempool(st.SeqClaimTxid); merr == nil && mp {
+			fmt.Printf("%s: submarine claim %s still in mempool; waiting for %d confs\n", name, st.SeqClaimTxid, client.MinSeqClaimDepth)
+			return
+		}
+	}
+
 	if st.SecretHex != "" {
-		// Tier 1: paid, crashed before the claim - chain-only recovery.
+		// Tier 1: paid, crashed before the claim (or claim evicted) - chain-only recovery.
 		preimage, perr := hex.DecodeString(st.SecretHex)
 		if perr != nil || len(preimage) != 32 {
 			fmt.Printf("%s: submarine resume: bad persisted preimage; skipping\n", name)
@@ -2481,8 +2553,13 @@ func resumeSubmarineSession(st *xmakerSessionState, seqChain *xchain.Chain, lnSo
 			fmt.Printf("%s: submarine resume: claim (RETRYABLE, we hold P): %v\n", name, cerr)
 			return
 		}
-		fmt.Printf("%s: SUBMARINE RESUMED + SETTLED: claimed the asset in %s\n", name, claimTx)
-		persist(preimage, claimTx, true)
+		buried, confs := seqClaimBuried(claimTx)
+		persist(preimage, claimTx, buried)
+		if buried {
+			fmt.Printf("%s: SUBMARINE RESUMED + SETTLED: claimed the asset in %s (%d confs)\n", name, claimTx, confs)
+		} else {
+			fmt.Printf("%s: submarine claim broadcast in %s (%d/%d confs); keeping pending until buried\n", name, claimTx, confs, client.MinSeqClaimDepth)
+		}
 		return
 	}
 	if st.Bolt11 != "" && ln != nil {
@@ -2496,13 +2573,24 @@ func resumeSubmarineSession(st *xmakerSessionState, seqChain *xchain.Chain, lnSo
 			MinAnchorDepth: 3, AnchorTimeout: 20 * time.Minute,
 		}, claimKey, spendFee)
 		if nr != nil && len(nr.Preimage) > 0 {
-			persist(nr.Preimage, nr.SeqClaimTxID, rerr == nil)
+			buried := false
+			if rerr == nil {
+				buried, _ = seqClaimBuried(nr.SeqClaimTxID)
+			}
+			persist(nr.Preimage, nr.SeqClaimTxID, buried)
+			if rerr == nil {
+				if buried {
+					fmt.Printf("%s: SUBMARINE RESUMED + SETTLED: paid the invoice, claimed the asset in %s\n", name, nr.SeqClaimTxID)
+				} else {
+					fmt.Printf("%s: submarine claim broadcast in %s; waiting for %d confs before settling\n", name, nr.SeqClaimTxID, client.MinSeqClaimDepth)
+				}
+				return
+			}
 		}
 		if rerr != nil {
 			fmt.Printf("%s: submarine resume: settle: %v\n", name, rerr)
 			return
 		}
-		fmt.Printf("%s: SUBMARINE RESUMED + SETTLED: paid the invoice, claimed the asset in %s\n", name, nr.SeqClaimTxID)
 		return
 	}
 	fmt.Printf("%s: submarine resume: leg known but no preimage and no -ln-socket to pay with; the taker refunds itself at T_seq %d\n", name, st.SeqLocktime)

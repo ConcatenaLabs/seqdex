@@ -50,6 +50,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aejkcs50/seqdex/daemon/pkg/restricted"
@@ -114,9 +115,10 @@ type RestrictedResult struct {
 	// before broadcast so an eviction after the cut-off can be rebroadcast
 	// without re-requesting a policy co-signature.
 	SeqClaimRaw   string `json:",omitempty"`
-	BtcClaimTxid  string
-	BtcRefundTxid string `json:",omitempty"`
-	Refunds       []string
+	BtcClaimTxid       string
+	BtcRefundTxid      string `json:",omitempty"`
+	BtcLockAbsentSince int64  `json:"btc_lock_absent_since,omitempty"`
+	Refunds            []string
 	// FundingStarted is persisted right before broadcasting this side's own
 	// lock (HTLC+pot for seller, BTC leg for buyer) so ResumeRestricted can
 	// distinguish a clean pre-funding abort from a crash during lock broadcast.
@@ -682,10 +684,12 @@ func (r *RestrictedSwap) btcFinalDepth() int {
 
 // sellerClaimBTC ensures a seller's BTC claim with secret is broadcast and
 // checks whether it is buried on Bitcoin (>= MinBTCLegDepth confs). When r.Ops
-// supports outpoint classification, it also detects evicted 0-conf claims
-// (outpoint unspent again), recovers confirmed claims whose txid was lost
-// before saving, and returns errBTCLegRefunded once the buyer's BTC refund is
-// buried.
+// supports btcSpendInspector it watches both the lock's output and its funding
+// inputs (detecting mempool/mined lock replacements via gettxspendingprevout,
+// driving [lock, claim] package re-submission through the keeper, and returning
+// xchain.ErrBTCLockReplaced once a conflicting replacement is buried). When
+// r.Ops only implements btcLegClassifier it falls back to outpoint
+// classification and confirmation checks.
 func (r *RestrictedSwap) sellerClaimBTC(res *RestrictedResult, btcKey *xchain.Key, secret []byte) (confirmed bool, err error) {
 	l := res.Locked
 	minConf := r.btcFinalDepth()
@@ -698,59 +702,190 @@ func (r *RestrictedSwap) sellerClaimBTC(res *RestrictedResult, btcKey *xchain.Ke
 		r.logf("%s", msg)
 		return true, nil
 	}
+	ensureSecret := func() error {
+		if secret != nil {
+			if hexS := hex.EncodeToString(secret); res.Secret != hexS {
+				res.Secret = hexS
+				r.update(res)
+			}
+			return r.Ops.InjectSecret(secret)
+		}
+		return nil
+	}
 
-	if clf, ok := r.Ops.(btcLegClassifier); ok && res.BtcLeg != nil {
-		st, confs, cerr := clf.ClassifyBTCLegSpend(res.BtcLeg)
-		if cerr == nil {
-			switch st {
-			case xchain.BTCHTLCSpendClaim:
-				if confs >= minConf {
-					return finishSettled(fmt.Sprintf("BTC claim confirmed (%d confs)", confs))
-				}
-				return false, fmt.Errorf("BTC claim has %d/%d confirmations; waiting for burial", confs, minConf)
-			case xchain.BTCHTLCSpendRefund:
-				if confs >= minConf {
-					return false, errBTCLegRefunded
-				}
-				// Unburied counterparty refund: attempt our claim immediately.
-				if res.BtcClaimTxid != "" {
-					res.BtcClaimTxid = ""
-					r.update(res)
-				}
-			case xchain.BTCHTLCSpendUnspent:
-				// Outpoint is unspent in chain and mempool: any prior BtcClaimTxid was evicted.
-				if res.BtcClaimTxid != "" {
-					r.logf("previously broadcast BTC claim %s was evicted (outpoint unspent); rebroadcasting", res.BtcClaimTxid)
-					res.BtcClaimTxid = ""
+	keeper, hasKeeper := r.Ops.(btcClaimKeeper)
+	if hasKeeper && res.BtcLeg != nil && res.BtcLeg.Funded != nil {
+		if res.BtcClaimTxid != "" {
+			if err := ensureSecret(); err == nil {
+				_ = keeper.WatchBTCClaim(res.BtcLeg, btcKey, r.BtcFee, res.BtcClaimTxid, minConf)
+			}
+		}
+		if cur := keeper.CurrentBTCSpendTxID(res.BtcLeg.Funded.TxID, res.BtcLeg.Funded.Vout, "claim"); cur != "" && cur != res.BtcClaimTxid {
+			res.BtcClaimTxid = cur
+			r.update(res)
+		}
+	}
+
+	if insp, ok := r.Ops.(btcSpendInspector); ok && res.BtcLeg != nil {
+		st, ierr := insp.InspectBTCSpend(res.BtcLeg, res.BtcClaimTxid)
+		if ierr != nil {
+			return false, fmt.Errorf("inspecting BTC claim %s: %w", res.BtcClaimTxid, ierr)
+		}
+		if !st.LockParentAbsent && !st.LegacyLockMissing && res.BtcLockAbsentSince != 0 {
+			res.BtcLockAbsentSince = 0
+			r.update(res)
+		}
+		if st.SpendConfs >= minConf {
+			return finishSettled(fmt.Sprintf("BTC claim confirmed: %s (%d confs)", res.BtcClaimTxid, st.SpendConfs))
+		}
+		if st.SpendConfs > 0 {
+			return false, fmt.Errorf("BTC claim %s has %d/%d confirmations; waiting for burial", res.BtcClaimTxid, st.SpendConfs, minConf)
+		}
+		if st.SpendInMempool {
+			if hasKeeper {
+				keeper.DriveBTCKeeper()
+				if cur := keeper.CurrentBTCSpendTxID(res.BtcLeg.Funded.TxID, res.BtcLeg.Funded.Vout, "claim"); cur != "" && cur != res.BtcClaimTxid {
+					res.BtcClaimTxid = cur
 					r.update(res)
 				}
 			}
+			return false, fmt.Errorf("BTC claim %s is in the mempool (0/%d confirmations); waiting for burial", res.BtcClaimTxid, minConf)
+		}
+		if st.LockReplaced {
+			if st.ReplacementHTLC != nil && res.BtcLeg.Funded != nil && st.ReplacementHTLC.Amount >= res.BtcLeg.Funded.Amount {
+				r.logf("BTC lock %s replaced by %s:%d paying %d sats to same HTLC script; adopting and claiming",
+					res.BtcLeg.Funded.TxID, st.ReplacementHTLC.TxID, st.ReplacementHTLC.Vout, st.ReplacementHTLC.Amount)
+				res.BtcLeg = adoptReplacementHTLC(res.BtcLeg, st)
+				res.BtcClaimTxid = ""
+				r.update(res)
+			} else if st.ReplacingConfs >= minConf {
+				return false, fmt.Errorf("%w: BTC lock %s replaced by buried tx %s (%d confs)",
+					xchain.ErrBTCLockReplaced, res.BtcLeg.Funded.TxID, st.ReplacingTxID, st.ReplacingConfs)
+			} else if st.ReplacingConfs == 0 {
+				if hasKeeper {
+					if err := ensureSecret(); err == nil {
+						_ = keeper.WatchBTCClaim(res.BtcLeg, btcKey, r.BtcFee, res.BtcClaimTxid, minConf)
+					}
+					keeper.DriveBTCKeeper()
+					if cur := keeper.CurrentBTCSpendTxID(res.BtcLeg.Funded.TxID, res.BtcLeg.Funded.Vout, "claim"); cur != "" && cur != res.BtcClaimTxid {
+						res.BtcClaimTxid = cur
+						r.update(res)
+					}
+				}
+				if res.BtcClaimTxid == "" {
+					// Not yet broadcast/registered: fall through to ClaimBTCLeg
+					// so [lock, claim] package submission is attempted.
+				} else {
+					return false, fmt.Errorf("BTC lock %s replaced in mempool by %s; counter-bidding and waiting", res.BtcLeg.Funded.TxID, st.ReplacingTxID)
+				}
+			} else {
+				return false, fmt.Errorf("BTC lock %s replaced by unburied tx %s (%d/%d confs); watching",
+					res.BtcLeg.Funded.TxID, st.ReplacingTxID, st.ReplacingConfs, minConf)
+			}
+		} else if st.OutputSpenderTxID != "" {
+			switch st.OutputSpenderStatus {
+			case xchain.BTCHTLCSpendClaim:
+				if res.BtcClaimTxid != st.OutputSpenderTxID {
+					res.BtcClaimTxid = st.OutputSpenderTxID
+					r.update(res)
+				}
+				if st.OutputSpenderConfs >= minConf {
+					return finishSettled(fmt.Sprintf("BTC claim confirmed: %s (%d confs)", st.OutputSpenderTxID, st.OutputSpenderConfs))
+				}
+				return false, fmt.Errorf("BTC claim %s has %d/%d confirmations; waiting for burial", st.OutputSpenderTxID, st.OutputSpenderConfs, minConf)
+			case xchain.BTCHTLCSpendRefund:
+				if st.OutputSpenderConfs >= minConf {
+					return false, errBTCLegRefunded
+				}
+				if res.BtcClaimTxid != "" {
+					res.BtcClaimTxid = ""
+					r.update(res)
+				}
+			default:
+				if st.OutputSpenderConfs >= minConf {
+					return false, fmt.Errorf("BTC leg %s:%d spent by buried tx %s (%d confs)",
+						res.BtcLeg.Funded.TxID, res.BtcLeg.Funded.Vout, st.OutputSpenderTxID, st.OutputSpenderConfs)
+				}
+				return false, fmt.Errorf("BTC leg %s:%d spent by unburied tx %s (%d/%d confs); watching",
+					res.BtcLeg.Funded.TxID, res.BtcLeg.Funded.Vout, st.OutputSpenderTxID, st.OutputSpenderConfs, minConf)
+			}
+		} else if st.LockOutputUnspent || st.LockInputsUnspent {
+			if res.BtcClaimTxid != "" {
+				r.logf("previously broadcast BTC claim %s was evicted (lock unspent=%v, inputs unspent=%v); re-submitting",
+					res.BtcClaimTxid, st.LockOutputUnspent, st.LockInputsUnspent)
+				res.BtcClaimTxid = ""
+				r.update(res)
+			}
+		} else if st.LockParentAbsent {
+			if checker, ok := r.Ops.(btcTxAbsenceChecker); ok {
+				if abs, aerr := checker.CheckBTCTxAbsence(res.BtcLeg, minConf); aerr == nil && abs == xchain.BTCTxAbsenceConflictingSpend {
+					return false, fmt.Errorf("%w: BTC lock %s funding parent absent and conflicting spend buried", xchain.ErrBTCLockReplaced, res.BtcLeg.Funded.TxID)
+				}
+			}
+			return false, r.trackBTCLockAbsent(res, minConf, "funding parent absent")
+		} else if st.LegacyLockMissing {
+			if checker, ok := r.Ops.(btcTxAbsenceChecker); ok {
+				if abs, aerr := checker.CheckBTCTxAbsence(res.BtcLeg, minConf); aerr == nil && abs == xchain.BTCTxAbsenceConflictingSpend {
+					return false, fmt.Errorf("%w: legacy BTC lock %s invalidated by buried conflicting spend", xchain.ErrBTCLockReplaced, res.BtcLeg.Funded.TxID)
+				}
+			}
+			return false, r.trackBTCLockAbsent(res, minConf, "missing from chain and mempool (legacy)")
+		} else {
+			return false, fmt.Errorf("BTC lock %s disposition indeterminate; waiting", res.BtcLeg.Funded.TxID)
+		}
+	} else {
+		if clf, ok := r.Ops.(btcLegClassifier); ok && res.BtcLeg != nil {
+			st, confs, cerr := clf.ClassifyBTCLegSpend(res.BtcLeg)
+			if cerr == nil {
+				switch st {
+				case xchain.BTCHTLCSpendClaim:
+					if confs >= minConf {
+						return finishSettled(fmt.Sprintf("BTC claim confirmed (%d confs)", confs))
+					}
+					return false, fmt.Errorf("BTC claim has %d/%d confirmations; waiting for burial", confs, minConf)
+				case xchain.BTCHTLCSpendRefund:
+					if confs >= minConf {
+						return false, errBTCLegRefunded
+					}
+					// Unburied counterparty refund: attempt our claim immediately.
+					if res.BtcClaimTxid != "" {
+						res.BtcClaimTxid = ""
+						r.update(res)
+					}
+				case xchain.BTCHTLCSpendUnspent:
+					// Outpoint is unspent in chain and mempool: any prior BtcClaimTxid was evicted.
+					if res.BtcClaimTxid != "" {
+						r.logf("previously broadcast BTC claim %s was evicted (outpoint unspent); rebroadcasting", res.BtcClaimTxid)
+						res.BtcClaimTxid = ""
+						r.update(res)
+					}
+				}
+			} else if checker, ok := r.Ops.(btcTxAbsenceChecker); ok {
+				if abs, aerr := checker.CheckBTCTxAbsence(res.BtcLeg, minConf); aerr == nil && abs == xchain.BTCTxAbsenceConflictingSpend {
+					return false, fmt.Errorf("%w: BTC lock %s invalidated by buried conflicting spend", xchain.ErrBTCLockReplaced, res.BtcLeg.Funded.TxID)
+				}
+			}
+		}
+
+		if res.BtcClaimTxid != "" {
+			confs, cerr := r.Ops.BtcConfirmations(res.BtcClaimTxid)
+			if cerr == nil && confs >= minConf {
+				return finishSettled(fmt.Sprintf("BTC claim confirmed: %s (%d confs)", res.BtcClaimTxid, confs))
+			}
+			if cerr == nil && confs >= 0 {
+				return false, fmt.Errorf("BTC claim %s has %d/%d confirmations; waiting for burial", res.BtcClaimTxid, confs, minConf)
+			}
+			if cerr != nil && !isMissingTxErr(cerr) {
+				return false, fmt.Errorf("checking BTC claim %s confirmations: %w", res.BtcClaimTxid, cerr)
+			}
+			r.logf("previously recorded BTC claim %s no longer active (%v, confs=%d); retrying", res.BtcClaimTxid, cerr, confs)
+			res.BtcClaimTxid = ""
+			r.update(res)
 		}
 	}
 
-	if res.BtcClaimTxid != "" {
-		confs, cerr := r.Ops.BtcConfirmations(res.BtcClaimTxid)
-		if cerr == nil && confs >= minConf {
-			return finishSettled(fmt.Sprintf("BTC claim confirmed: %s (%d confs)", res.BtcClaimTxid, confs))
-		}
-		if cerr == nil && confs >= 0 {
-			return false, fmt.Errorf("BTC claim %s has %d/%d confirmations; waiting for burial", res.BtcClaimTxid, confs, minConf)
-		}
-		if cerr != nil && !isMissingTxErr(cerr) {
-			return false, fmt.Errorf("checking BTC claim %s confirmations: %w", res.BtcClaimTxid, cerr)
-		}
-		r.logf("previously recorded BTC claim %s no longer active (%v, confs=%d); retrying", res.BtcClaimTxid, cerr, confs)
-		res.BtcClaimTxid = ""
-		r.update(res)
-	}
-	if secret != nil {
-		if hexS := hex.EncodeToString(secret); res.Secret != hexS {
-			res.Secret = hexS
-			r.update(res)
-		}
-		if err := r.Ops.InjectSecret(secret); err != nil {
-			return false, err
-		}
+	if err := ensureSecret(); err != nil {
+		return false, err
 	}
 	txid, err := r.Ops.ClaimBTCLeg(res.BtcLeg, btcKey, r.BtcFee)
 	if err != nil {
@@ -758,11 +893,67 @@ func (r *RestrictedSwap) sellerClaimBTC(res *RestrictedResult, btcKey *xchain.Ke
 	}
 	res.BtcClaimTxid = txid
 	r.update(res)
-	if confs, cerr := r.Ops.BtcConfirmations(txid); cerr == nil && confs >= minConf {
+	if insp, ok := r.Ops.(btcSpendInspector); ok && res.BtcLeg != nil {
+		if st, ierr := insp.InspectBTCSpend(res.BtcLeg, txid); ierr == nil && st.SpendConfs >= minConf {
+			return finishSettled(fmt.Sprintf("claimed the BTC: %s", txid))
+		}
+	} else if confs, cerr := r.Ops.BtcConfirmations(txid); cerr == nil && confs >= minConf {
 		return finishSettled(fmt.Sprintf("claimed the BTC: %s", txid))
 	}
 	r.logf("broadcast BTC claim %s; waiting for %d confirmations", txid, minConf)
 	return false, fmt.Errorf("BTC claim %s broadcast; waiting for %d confirmations", txid, minConf)
+}
+
+// sellerCancelOnBTCLockReplaced acts on the Sequentia side when the BTC lock
+// was provably replaced by a buried conflicting spend: if the anchored
+// Sequentia reorg also removed our Sequentia lock from the chain and mempool,
+// immediately cancel it via CancelAbsentTx (without waiting for T_seq) so it
+// can never confirm; if already invalidated by a buried conflict, mark Ended.
+// Returns (handled, err): handled=true means either res.Ended was persisted
+// (err==nil) or the cancel is in flight waiting for RefundDepth burial
+// (err!=nil). handled=false means the Sequentia lock is still present on-chain
+// and the caller should fall back to T_seq refund (sellerRefundAndCheckHome).
+func (r *RestrictedSwap) sellerCancelOnBTCLockReplaced(res *RestrictedResult) (handled bool, err error) {
+	l := res.Locked
+	if l == nil || len(l.Inputs) == 0 || r.Party == nil || r.Party.Node == nil {
+		return false, nil
+	}
+	abs, aerr := r.Party.Node.CheckTxAbsence(l.Txid, []uint32{l.HTLCVout, l.PotVout}, l.Inputs)
+	if aerr != nil {
+		return true, fmt.Errorf("BTC lock replaced; checking Sequentia lock %s presence: %w", l.Txid, aerr)
+	}
+	switch abs {
+	case restricted.TxAbsencePresent:
+		return false, nil
+	case restricted.TxAbsenceConflictingSpend:
+		if abErr := r.Party.Node.AbandonTransaction(l.Txid); abErr != nil {
+			return true, fmt.Errorf("abandon unmined lock %s after BTC lock replacement: %w", l.Txid, abErr)
+		}
+		if uerr := r.Party.Node.UnlockOutpoints(l.FeeInputs); uerr != nil {
+			return true, fmt.Errorf("unlocking lock fee inputs after BTC lock replacement: %w", uerr)
+		}
+		if uerr := unlockReserveCoins(r.Party.Node, l.Reserve, r.logf); uerr != nil {
+			return true, fmt.Errorf("unlocking refund reserve coins after BTC lock replacement: %w", uerr)
+		}
+		res.Ended = "BTC lock replaced; Sequentia lock cancelled"
+		r.update(res)
+		r.logf("BTC lock replaced and Sequentia lock %s cancelled (buried conflicting spend)", l.Txid)
+		return true, nil
+	case restricted.TxAbsenceConflictingUnconfirmed:
+		return true, fmt.Errorf("BTC lock replaced; Sequentia lock %s cancel spend waiting for %d confirmations", l.Txid, restricted.RefundDepth)
+	case restricted.TxAbsenceInputsUnspent:
+		if abErr := r.Party.Node.AbandonTransaction(l.Txid); abErr != nil {
+			return true, fmt.Errorf("abandon unmined lock %s after BTC lock replacement: %w", l.Txid, abErr)
+		}
+		rtxid, cerr := r.Party.Node.CancelAbsentTx(l.Txid, l.FeeInputs, l.Terms.PotAsset, r.RfaPerVb)
+		if cerr != nil {
+			return true, fmt.Errorf("cancel absent Sequentia lock %s after BTC lock replacement: %w", l.Txid, cerr)
+		}
+		r.logf("BTC lock replaced; cancelled absent Sequentia lock %s via self-spend %s", l.Txid, rtxid)
+		return true, fmt.Errorf("BTC lock replaced; broadcast Sequentia lock cancel %s and waiting for %d confirmations", rtxid, restricted.RefundDepth)
+	default:
+		return false, nil
+	}
 }
 
 // sellerRefundAndCheckHome broadcasts any unspent lock refunds after T_seq and
@@ -798,6 +989,92 @@ func (r *RestrictedSwap) sellerRefundAndCheckHome(res *RestrictedResult) (home b
 	return true, nil, nil
 }
 
+// trackBTCLockAbsent bounds LockParentAbsent (ancestor-chain double-spend) and
+// LegacyLockMissing across minConf Bitcoin blocks on the active chain so
+// neither pre-reveal cancellation nor post-reveal T_seq refund fallthrough can
+// wedge indefinitely.
+func (r *RestrictedSwap) trackBTCLockAbsent(res *RestrictedResult, minConf int, reason string) error {
+	if res == nil || res.BtcLeg == nil || res.BtcLeg.Funded == nil {
+		return fmt.Errorf("BTC lock %s; waiting", reason)
+	}
+	if tip, err := r.Ops.BtcTip(); err == nil && tip > 0 {
+		if res.BtcLockAbsentSince == 0 {
+			res.BtcLockAbsentSince = tip
+			r.update(res)
+		} else if tip-res.BtcLockAbsentSince >= int64(minConf) {
+			return fmt.Errorf("%w: BTC lock %s %s for %d blocks (>= %d)",
+				xchain.ErrBTCLockReplaced, res.BtcLeg.Funded.TxID, reason, tip-res.BtcLockAbsentSince, minConf)
+		}
+	}
+	return fmt.Errorf("BTC lock %s %s; waiting", res.BtcLeg.Funded.TxID, reason)
+}
+
+// sellerWatchBTCLockPreReveal watches the buyer's BTC lock BEFORE the secret
+// is revealed: re-broadcasts an evicted lock while its inputs remain unspent,
+// adopts a confirmed full-amount replacement HTLC, and surfaces a buried
+// replacement or bounded parent/legacy absence (ErrBTCLockReplaced) so
+// sellerCancelOnBTCLockReplaced can immediately cancel an absent Sequentia
+// lock without waiting for T_seq.
+func (r *RestrictedSwap) sellerWatchBTCLockPreReveal(res *RestrictedResult) error {
+	insp, ok := r.Ops.(btcSpendInspector)
+	if !ok || res.BtcLeg == nil || res.BtcLeg.Funded == nil {
+		return nil
+	}
+	minConf := r.MinBTCConf
+	if minConf < MinBTCLegDepth {
+		minConf = MinBTCLegDepth
+	}
+	st, err := insp.InspectBTCSpend(res.BtcLeg, "")
+	if err != nil {
+		return nil
+	}
+	if !st.LockParentAbsent && !st.LegacyLockMissing && res.BtcLockAbsentSince != 0 {
+		res.BtcLockAbsentSince = 0
+		r.update(res)
+	}
+	if st.LockInputsUnspent && res.BtcLeg.RawHex != "" {
+		if bcast, ok := r.Ops.(btcRawBroadcaster); ok {
+			if _, berr := bcast.BroadcastBTCRaw(res.BtcLeg.RawHex); berr == nil {
+				r.logf("re-broadcast evicted BTC lock %s before reveal", res.BtcLeg.Funded.TxID)
+			}
+		}
+		return nil
+	}
+	if st.LockReplaced {
+		if st.ReplacementHTLC != nil && st.ReplacementHTLC.Amount >= res.BtcLeg.Funded.Amount {
+			r.logf("BTC lock %s replaced pre-reveal by %s:%d paying %d sats to same HTLC script; adopting",
+				res.BtcLeg.Funded.TxID, st.ReplacementHTLC.TxID, st.ReplacementHTLC.Vout, st.ReplacementHTLC.Amount)
+			res.BtcLeg = adoptReplacementHTLC(res.BtcLeg, st)
+			r.update(res)
+			return nil
+		}
+		if st.ReplacingConfs >= minConf {
+			return fmt.Errorf("%w: BTC lock %s replaced pre-reveal by buried tx %s (%d confs)",
+				xchain.ErrBTCLockReplaced, res.BtcLeg.Funded.TxID, st.ReplacingTxID, st.ReplacingConfs)
+		}
+	}
+	if st.LockParentAbsent {
+		if checker, ok := r.Ops.(btcTxAbsenceChecker); ok {
+			if abs, aerr := checker.CheckBTCTxAbsence(res.BtcLeg, minConf); aerr == nil && abs == xchain.BTCTxAbsenceConflictingSpend {
+				return fmt.Errorf("%w: BTC lock %s funding parent absent pre-reveal and conflicting spend buried", xchain.ErrBTCLockReplaced, res.BtcLeg.Funded.TxID)
+			}
+		}
+		if aerr := r.trackBTCLockAbsent(res, minConf, "funding parent absent pre-reveal"); errors.Is(aerr, xchain.ErrBTCLockReplaced) {
+			return aerr
+		}
+	} else if st.LegacyLockMissing {
+		if checker, ok := r.Ops.(btcTxAbsenceChecker); ok {
+			if abs, aerr := checker.CheckBTCTxAbsence(res.BtcLeg, minConf); aerr == nil && abs == xchain.BTCTxAbsenceConflictingSpend {
+				return fmt.Errorf("%w: legacy BTC lock %s invalidated pre-reveal by buried conflicting spend", xchain.ErrBTCLockReplaced, res.BtcLeg.Funded.TxID)
+			}
+		}
+		if aerr := r.trackBTCLockAbsent(res, minConf, "missing pre-reveal (legacy)"); errors.Is(aerr, xchain.ErrBTCLockReplaced) {
+			return aerr
+		}
+	}
+	return nil
+}
+
 // sellerResumeOnce runs one non-blocking settlement pass for a resumed seller
 // swap: claims BTC (or checks confirmation of an already-broadcast BTC claim),
 // falls through to refunding an unspent lock after T_seq if the BTC leg was
@@ -813,20 +1090,40 @@ func (r *RestrictedSwap) sellerResumeOnce(res *RestrictedResult, btcKey *xchain.
 	if len(hint) == 32 && sha256.Sum256(hint) == l.Terms.Hash {
 		secret = hint
 	}
-	btcRefunded := false
+	btcLost := false
+	var btcLostErr error
+	var btcWaitErr error
 	if res.BtcClaimTxid != "" {
 		confirmed, err := r.sellerClaimBTC(res, btcKey, secret)
 		if confirmed {
 			return nil
 		}
-		if errors.Is(err, errBTCLegRefunded) {
-			btcRefunded = true
-		} else {
+		if errors.Is(err, xchain.ErrBTCLockReplaced) {
+			if handled, cerr := r.sellerCancelOnBTCLockReplaced(res); handled {
+				return cerr
+			}
+			btcLost = true
+			btcLostErr = err
+		} else if errors.Is(err, errBTCLegRefunded) {
+			btcLost = true
+			btcLostErr = err
+		} else if r.Party.Node.Now().Unix() <= int64(tSeq) {
 			return err
+		} else {
+			btcWaitErr = err
 		}
 	}
-	if !btcRefunded {
+	if !btcLost && btcWaitErr == nil {
 		if secret == nil {
+			if lerr := r.sellerWatchBTCLockPreReveal(res); errors.Is(lerr, xchain.ErrBTCLockReplaced) {
+				if handled, cerr := r.sellerCancelOnBTCLockReplaced(res); handled {
+					return cerr
+				}
+				btcLost = true
+				btcLostErr = lerr
+			}
+		}
+		if !btcLost && secret == nil {
 			s, txid, err := r.Party.WatchSecretSince(l, res.HTLCBlockHash)
 			if err != nil {
 				r.logf("watching the pot: %v", err)
@@ -841,24 +1138,36 @@ func (r *RestrictedSwap) sellerResumeOnce(res *RestrictedResult, btcKey *xchain.
 			if confirmed {
 				return nil
 			}
-			if errors.Is(err, errBTCLegRefunded) {
-				btcRefunded = true
-			} else {
+			if errors.Is(err, xchain.ErrBTCLockReplaced) {
+				if handled, cerr := r.sellerCancelOnBTCLockReplaced(res); handled {
+					return cerr
+				}
+				btcLost = true
+				btcLostErr = err
+			} else if errors.Is(err, errBTCLegRefunded) {
+				btcLost = true
+				btcLostErr = err
+			} else if r.Party.Node.Now().Unix() <= int64(tSeq) {
 				return err
+			} else {
+				btcWaitErr = err
 			}
 		}
 	}
 	if r.Party.Node.Now().Unix() <= int64(tSeq) {
-		if btcRefunded {
-			return fmt.Errorf("%w; lock %s refund opens at T_seq %d", errBTCLegRefunded, l.Txid, tSeq)
+		if btcLost {
+			return fmt.Errorf("%w; lock %s refund opens at T_seq %d", btcLostErr, l.Txid, tSeq)
 		}
 		return fmt.Errorf("lock %s is still active until T_seq %d", l.Txid, tSeq)
 	}
 	home, claimed, err := r.sellerRefundAndCheckHome(res)
 	if claimed != nil {
 		res.SeqClaimTxid = claimed.Txid
-		if btcRefunded {
-			return fmt.Errorf("%w after lock claim %s", errBTCLegRefunded, claimed.Txid)
+		if btcLost {
+			return fmt.Errorf("%w after lock claim %s", btcLostErr, claimed.Txid)
+		}
+		if btcWaitErr != nil && secret != nil {
+			return btcWaitErr
 		}
 		confirmed, cerr := r.sellerClaimBTC(res, btcKey, claimed.Secret)
 		if confirmed {
@@ -870,6 +1179,9 @@ func (r *RestrictedSwap) sellerResumeOnce(res *RestrictedResult, btcKey *xchain.
 		return err
 	}
 	if !home {
+		if btcWaitErr != nil {
+			return fmt.Errorf("refunds for lock %s are not yet buried to %d confirmations (BTC claim: %v)", l.Txid, restricted.RefundDepth, btcWaitErr)
+		}
 		return fmt.Errorf("refunds for lock %s are not yet buried to %d confirmations", l.Txid, restricted.RefundDepth)
 	}
 	r.logf("no claim by T_seq: the HTLC and the pot went home (%v)", res.Refunds)
@@ -899,13 +1211,27 @@ func (r *RestrictedSwap) sellerSettle(res *RestrictedResult, btcKey *xchain.Key,
 			return nil
 		}
 	}
-	btcRefunded := false
+	btcLost := false
+	var btcLostErr error
 	for {
 		if err := r.Ctx.Err(); err != nil {
 			return fmt.Errorf("%w: the lock %s is unsettled; resume this swap's state to finish it", ErrXcCanceled, l.Txid)
 		}
+		if btcLost && errors.Is(btcLostErr, xchain.ErrBTCLockReplaced) {
+			handled, cerr := r.sellerCancelOnBTCLockReplaced(res)
+			if handled {
+				if cerr == nil {
+					return fmt.Errorf("%w; Sequentia lock cancelled", btcLostErr)
+				}
+				r.logf("%v; watching", cerr)
+				if err := sleepPoll(); err != nil {
+					return fmt.Errorf("%w: the lock %s is unsettled; resume this swap's state to finish it", ErrXcCanceled, l.Txid)
+				}
+				continue
+			}
+		}
 		var secret []byte
-		if !btcRefunded {
+		if !btcLost {
 			select {
 			case s := <-hint:
 				if sha256.Sum256(s) == l.Terms.Hash {
@@ -914,6 +1240,12 @@ func (r *RestrictedSwap) sellerSettle(res *RestrictedResult, btcKey *xchain.Key,
 			default:
 			}
 			if secret == nil && res.BtcClaimTxid == "" {
+				if lerr := r.sellerWatchBTCLockPreReveal(res); errors.Is(lerr, xchain.ErrBTCLockReplaced) {
+					btcLost = true
+					btcLostErr = lerr
+					r.logf("%v; checking Sequentia-side cancel/refund", lerr)
+					continue
+				}
 				s, txid, err := r.Party.WatchSecretSince(l, res.HTLCBlockHash)
 				if err != nil {
 					r.logf("watching the pot: %v", err)
@@ -924,12 +1256,12 @@ func (r *RestrictedSwap) sellerSettle(res *RestrictedResult, btcKey *xchain.Key,
 				}
 			}
 		}
-		if (btcRefunded || (secret == nil && res.BtcClaimTxid == "")) && r.Party.Node.Now().Unix() > int64(tSeq) {
+		if (btcLost || (secret == nil && res.BtcClaimTxid == "")) && r.Party.Node.Now().Unix() > int64(tSeq) {
 			home, claimed, err := r.sellerRefundAndCheckHome(res)
 			if claimed != nil {
 				res.SeqClaimTxid = claimed.Txid
-				if btcRefunded {
-					return fmt.Errorf("%w after lock claim %s", errBTCLegRefunded, claimed.Txid)
+				if btcLost {
+					return fmt.Errorf("%w after lock claim %s", btcLostErr, claimed.Txid)
 				}
 				secret = claimed.Secret
 			} else if err != nil {
@@ -939,7 +1271,7 @@ func (r *RestrictedSwap) sellerSettle(res *RestrictedResult, btcKey *xchain.Key,
 				return fmt.Errorf("no claim by T_seq; refunded %v", res.Refunds)
 			}
 		}
-		if !btcRefunded && (secret != nil || res.BtcClaimTxid != "") {
+		if !btcLost && (secret != nil || res.BtcClaimTxid != "") {
 			if secret != nil {
 				res.Secret = hex.EncodeToString(secret)
 				r.update(res)
@@ -952,12 +1284,33 @@ func (r *RestrictedSwap) sellerSettle(res *RestrictedResult, btcKey *xchain.Key,
 				if confirmed {
 					return nil
 				}
+				if errors.Is(err, xchain.ErrBTCLockReplaced) {
+					btcLost = true
+					btcLostErr = err
+					r.logf("%v; checking Sequentia-side cancel/refund", err)
+					break
+				}
 				if errors.Is(err, errBTCLegRefunded) {
-					btcRefunded = true
+					btcLost = true
+					btcLostErr = err
 					r.logf("%v; falling back to lock refund", err)
 					break
 				}
 				r.logf("BTC claim: %v; retrying", err)
+				if r.Party.Node.Now().Unix() > int64(tSeq) {
+					home, claimed, rerr := r.sellerRefundAndCheckHome(res)
+					if claimed != nil && secret == nil {
+						secret = claimed.Secret
+						res.SeqClaimTxid = claimed.Txid
+						res.Secret = hex.EncodeToString(secret)
+						r.update(res)
+					} else if rerr != nil {
+						r.logf("the refunds: %v; watching", rerr)
+					} else if home {
+						r.logf("BTC claim stalled and lock went home after T_seq (%v)", res.Refunds)
+						return fmt.Errorf("BTC claim stalled after T_seq; refunded %v", res.Refunds)
+					}
+				}
 				if res.BtcClaimTxid == "" {
 					if btcMTP, e := r.BtcMedianTime(); e == nil && btcMTP >= int64(res.TBtc) {
 						return fmt.Errorf("the BTC refund has opened before the claim landed: %w", err)
@@ -1311,14 +1664,38 @@ func RunTakerRestrictedSell(r *RestrictedSwap, makerAID string, send XcSend, rec
 	}
 	// The maker's secret_revealed is a hint only; the pot's spend is the source.
 	hint := make(chan []byte, 1)
+	hintCtx, cancelHint := context.WithCancel(r.Ctx)
+	var hintWG sync.WaitGroup
+	hintWG.Add(1)
 	go func() {
-		if sm, err := recvXcType(recv, r.Crypter, XcSecretRevealed, time.Until(time.Unix(int64(locked.Terms.TSeq), 0))); err == nil {
-			if s, err := hex.DecodeString(sm.Preimage); err == nil {
-				hint <- s
+		defer hintWG.Done()
+		step := r.Timing.Poll
+		if step <= 0 || step > 500*time.Millisecond {
+			step = 500 * time.Millisecond
+		}
+		deadline := time.Unix(int64(locked.Terms.TSeq), 0)
+		sm, err := recvXcTypeWhile(recv, r.Crypter, XcSecretRevealed, step, func() error {
+			if err := hintCtx.Err(); err != nil {
+				return err
+			}
+			if !time.Now().Before(deadline) {
+				return errXcRecvWindowElapsed
+			}
+			return nil
+		}, nil)
+		if err == nil {
+			if s, derr := hex.DecodeString(sm.Preimage); derr == nil {
+				select {
+				case hint <- s:
+				default:
+				}
 			}
 		}
 	}()
-	return res, r.sellerSettle(res, claimKey, hint)
+	err = r.sellerSettle(res, claimKey, hint)
+	cancelHint()
+	hintWG.Wait()
+	return res, err
 }
 
 // --- the maker buys ----------------------------------------------------------
