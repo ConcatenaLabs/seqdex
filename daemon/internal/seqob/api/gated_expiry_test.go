@@ -136,3 +136,71 @@ func TestGatedOrderFilteredAtReadTimeAndRejectedWhenOutlivingExpiry(t *testing.T
 		t.Fatalf("SweepExpired = %d, want 1", n)
 	}
 }
+
+// POST /v1/lift (and WS openLift) must refuse a gated order and direct the
+// taker to the order's policy server fill endpoint without opening a session.
+func TestLiftRefusesGatedOrder(t *testing.T) {
+	now := time.Unix(1750000000, 0)
+	clock := func() time.Time { return now }
+
+	store := offerstore.New(clock)
+	vcfg := validator.DefaultConfig()
+	vcfg.Now = clock
+	v := validator.New(vcfg, nil)
+	router := session.NewRouter(session.Options{})
+	var opened int
+	router.SetNotifyMaker(func(*session.Session) { opened++ })
+	srv := New(store, v, router, nil)
+	srv.nowFn = clock
+	h := srv.Handler()
+
+	priv, err := btcec.NewPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gatedExpiry := uint32(now.Unix() + 600)
+	delistAt := uint64(offer.GatedDelistAt(&seqobv1.GatedOrderTerms{Expiry: gatedExpiry}))
+	good := signedGatedOffer(t, priv, "gated-no-lift", now, gatedExpiry, delistAt)
+	good.GetGatedOrder().PolicyServer = "https://policy.example/openamp/"
+	if err := offer.SignOffer(good, priv); err != nil {
+		t.Fatal(err)
+	}
+	rawGood, err := jsonMarshal.Marshal(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/offers", bytes.NewReader(rawGood)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admit gated offer: %d %s", rec.Code, rec.Body.String())
+	}
+
+	takerKey, err := btcec.NewPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sl := &seqobv1.StartLift{
+		OfferId:            good.GetOfferId(),
+		MakerPubkey:        good.GetMakerPubkey(),
+		TakeAmount:         50,
+		TakerSessionPubkey: takerKey.PubKey().SerializeCompressed(),
+	}
+	rawLift, err := jsonMarshal.Marshal(sl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/lift", bytes.NewReader(rawLift)))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("POST /v1/lift on gated order: got %d (%s), want 409", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "https://policy.example/openamp/v1/cosign") {
+		t.Fatalf("POST /v1/lift body = %q, want policy server /v1/cosign hint", rec.Body.String())
+	}
+	if sess, err := srv.openLift(sl); err == nil || sess != nil || !strings.Contains(err.Error(), "https://policy.example/openamp/v1/cosign") {
+		t.Fatalf("openLift on gated order = (sess=%+v, err=%v), want /v1/cosign refusal", sess, err)
+	}
+	if opened != 0 {
+		t.Fatalf("router opened %d session(s), want 0", opened)
+	}
+}
