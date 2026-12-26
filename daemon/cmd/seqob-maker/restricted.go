@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -39,6 +40,7 @@ type restrictedMakerConfig struct {
 	potAsset     string
 	potAmount    uint64
 	rfaPerVb     uint64
+	resume       bool
 }
 
 func buildRestrictedOffer(cfg restrictedMakerConfig, policyX [32]byte) *seqobv1.Offer {
@@ -69,17 +71,89 @@ func buildRestrictedOffer(cfg restrictedMakerConfig, policyX [32]byte) *seqobv1.
 	return o
 }
 
+// validateSessionID ensures a session identifier is a safe single filename
+// component with no path separators or traversal elements.
+func validateSessionID(sid string) error {
+	if sid == "" || sid == "." || sid == ".." ||
+		strings.Contains(sid, "..") ||
+		strings.ContainsAny(sid, "/\\\x00") ||
+		filepath.Base(sid) != sid {
+		return fmt.Errorf("invalid session id %q", sid)
+	}
+	return nil
+}
+
+// lockRestrictedSession acquires a non-blocking exclusive flock for a single
+// restricted swap session so a live maker and concurrent -resume invocations
+// never read-modify-overwrite each other's state files.
+func lockRestrictedSession(dir, sid string) (func(), error) {
+	if err := validateSessionID(sid); err != nil {
+		return nil, err
+	}
+	p := filepath.Join(dir, ".restricted-"+sid+".lock")
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
+}
+
+// writeRestrictedStateErr persists a lift's state atomically using a unique
+// temp file so concurrent writers never corrupt each other's temp inode.
+func writeRestrictedStateErr(dir, sid string, r *client.RestrictedResult) error {
+	if err := validateSessionID(sid); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(r, "", " ")
+	if err != nil {
+		return err
+	}
+	p := filepath.Join(dir, "restricted-"+sid+".json")
+	f, err := os.CreateTemp(dir, "restricted-"+sid+".tmp.*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 // writeRestrictedState persists a lift's state; the BTC key and the secret in
 // it are the recovery material.
 func writeRestrictedState(dir, sid string, r *client.RestrictedResult) {
-	b, err := json.MarshalIndent(r, "", " ")
-	if err != nil {
+	if err := writeRestrictedStateErr(dir, sid, r); err != nil {
 		fmt.Printf("lift %s: state: %v\n", sid, err)
-		return
-	}
-	p := filepath.Join(dir, "restricted-"+sid+".json")
-	if err := os.WriteFile(p+".tmp", b, 0o600); err == nil {
-		_ = os.Rename(p+".tmp", p)
 	}
 }
 
@@ -126,10 +200,17 @@ func quoteRestrictedOffer(cfg restrictedMakerConfig, party *restricted.Party, sp
 func runRestrictedMaker(cfg restrictedMakerConfig) {
 	c := cfg.cross
 	side := strings.ToLower(c.side)
-	if side != "sell" && side != "buy" {
+	if !cfg.resume && side != "sell" && side != "buy" {
 		fatal("-mode restricted -side must be sell (taker pays BTC) or buy (the maker pays BTC)")
 	}
-	if c.btcRPCURL == "" || c.seqRPCURL == "" || cfg.policyServer == "" || cfg.aid == "" || cfg.enclaveKey == nil ||
+	if cfg.rfaPerVb == 0 {
+		fatal("-rfa-per-vb must be > 0")
+	}
+	if cfg.resume {
+		if c.btcRPCURL == "" || c.seqRPCURL == "" || cfg.policyServer == "" || cfg.aid == "" || cfg.enclaveKey == nil {
+			fatal("-mode restricted -resume requires -btc-rpc, -xseq-rpc, -policy-server, -openamp-aid and -openamp-key")
+		}
+	} else if c.btcRPCURL == "" || c.seqRPCURL == "" || cfg.policyServer == "" || cfg.aid == "" || cfg.enclaveKey == nil ||
 		cfg.potAsset == "" || cfg.potAmount == 0 {
 		fatal("-mode restricted requires -btc-rpc, -xseq-rpc, -policy-server, -openamp-aid, -openamp-key, -pot-asset and -pot-amount")
 	}
@@ -150,6 +231,28 @@ func runRestrictedMaker(cfg restrictedMakerConfig) {
 	seqChain := xchain.NewChain(seqRPC, c.seqWallet)
 	party := &restricted.Party{Node: &restricted.Node{Chain: seqChain}, Policy: restricted.NewPolicy(cfg.policyServer),
 		AID: cfg.aid, Key: cfg.enclaveKey, Asset: c.asset}
+
+	btcMTP := func() (int64, error) {
+		var i struct {
+			MedianTime int64 `json:"mediantime"`
+		}
+		if err := btcRPC.Call(&i, "getblockchaininfo"); err != nil {
+			return 0, err
+		}
+		return i.MedianTime, nil
+	}
+	newOps := func(h []byte) (client.XcOps, error) {
+		return &client.LiveXcOps{Swap: xchain.NewSwapBitcoin(btcChain, seqChain, xchain.NewHashLockFromHash(h)), BTC: btcChain, SEQ: seqChain}, nil
+	}
+	if cfg.resume {
+		if err := btcChain.EnsureWalletLoaded(); err != nil {
+			fatal("%v", err)
+		}
+		if resumeRestricted(cfg, party, btcMTP, newOps) > 0 {
+			os.Exit(1)
+		}
+		return
+	}
 
 	// Posted only when it can be filled: the enclave is this key's, and holds
 	// the asset (sell); the wallets hold the pot and its fees, and the BTC (buy).
@@ -193,43 +296,131 @@ func runRestrictedMaker(cfg restrictedMakerConfig) {
 	fmt.Printf("seqob-maker up (RESTRICTED): posted %s offer %s: %d %s for %d BTC sats, account %s at %s\n",
 		side, o.GetOfferId(), c.assetAmt, c.asset, c.btcAmt, cfg.aid, cfg.policyServer)
 
-	btcMTP := func() (int64, error) {
-		var i struct {
-			MedianTime int64 `json:"mediantime"`
-		}
-		return i.MedianTime, btcRPC.Call(&i, "getblockchaininfo")
-	}
-	newOps := func(h []byte) (client.XcOps, error) {
-		return &client.LiveXcOps{Swap: xchain.NewSwapBitcoin(btcChain, seqChain, xchain.NewHashLockFromHash(h)), BTC: btcChain, SEQ: seqChain}, nil
-	}
 	srv := &restrictedServer{relay: c.relay, wsURL: wsURL, key: c.makerKey, expiry: c.expiry, whole: c.assetAmt, ws: ws,
 		quote: quote, exit: os.Exit, retryPause: time.Minute,
 		lift: func(sid string, o *seqobv1.Offer, cr *client.Crypter, in chan []byte, send func([]byte) error) (string, bool, error) {
-			r := &client.RestrictedSwap{Party: party, Crypter: cr, BtcMedianTime: btcMTP,
-				Value: c.assetAmt, BtcAmount: c.btcAmt, PotAsset: cfg.potAsset, PotAmount: cfg.potAmount,
-				RfaPerVb: cfg.rfaPerVb, BtcFee: c.spendFee, MinBTCConf: c.minBTCConf,
-				Log:      func(f string, a ...interface{}) { fmt.Printf("lift "+sid+": "+f+"\n", a...) },
-				OnUpdate: func(res *client.RestrictedResult) { writeRestrictedState(c.stateDir, sid, res) }}
-			var res *client.RestrictedResult
-			var err error
-			if side == "sell" {
-				res, err = client.RunMakerRestrictedSell(r, newOps, in, send)
-			} else {
-				res, err = client.RunMakerRestrictedBuy(r, newOps, in, send)
-			}
-			if res != nil {
-				writeRestrictedState(c.stateDir, sid, res)
-			}
-			if err != nil || res == nil || !res.Settled {
-				return "", false, err
-			}
-			txid := res.BtcClaimTxid
-			if txid == "" {
-				txid = res.SeqClaimTxid
-			}
-			return txid, true, nil
+			return runLockedRestrictedLift(c.stateDir, sid, func() (string, bool, error) {
+				r := &client.RestrictedSwap{Party: party, Crypter: cr, BtcMedianTime: btcMTP,
+					Value: c.assetAmt, BtcAmount: c.btcAmt, PotAsset: cfg.potAsset, PotAmount: cfg.potAmount,
+					RfaPerVb: cfg.rfaPerVb, BtcFee: c.spendFee, MinBTCConf: c.minBTCConf,
+					Log:      func(f string, a ...interface{}) { fmt.Printf("lift "+sid+": "+f+"\n", a...) },
+					OnUpdate: func(res *client.RestrictedResult) { writeRestrictedState(c.stateDir, sid, res) }}
+				var res *client.RestrictedResult
+				var err error
+				if side == "sell" {
+					res, err = client.RunMakerRestrictedSell(r, newOps, in, send)
+				} else {
+					res, err = client.RunMakerRestrictedBuy(r, newOps, in, send)
+				}
+				if res != nil {
+					writeRestrictedState(c.stateDir, sid, res)
+				}
+				if err != nil || res == nil || !res.Settled {
+					return "", false, err
+				}
+				txid := res.BtcClaimTxid
+				if txid == "" {
+					txid = res.SeqClaimTxid
+				}
+				return txid, true, nil
+			})
 		}}
 	srv.serve(o)
+}
+
+// runLockedRestrictedLift acquires the per-session exclusive flock before
+// running fn and fails closed if sid is invalid or the session lock cannot be
+// acquired.
+func runLockedRestrictedLift(stateDir, sid string, fn func() (string, bool, error)) (string, bool, error) {
+	unlock, lerr := lockRestrictedSession(stateDir, sid)
+	if lerr != nil {
+		return "", false, fmt.Errorf("lock session %s: %w", sid, lerr)
+	}
+	defer unlock()
+	return fn()
+}
+
+// resumeRestricted finishes every unsettled swap saved under -xstate-dir, in
+// turn, and returns how many still owe something (run it again later: a
+// refund opens only at its lock time).
+func resumeRestricted(cfg restrictedMakerConfig, party *restricted.Party, btcMTP func() (int64, error),
+	newOps func([]byte) (client.XcOps, error)) int {
+	if cfg.rfaPerVb == 0 {
+		fmt.Printf("resume: -rfa-per-vb must be > 0\n")
+		return 1
+	}
+	c := cfg.cross
+	entries, err := os.ReadDir(c.stateDir)
+	if err != nil {
+		fmt.Printf("resume: reading -xstate-dir %s: %v\n", c.stateDir, err)
+		return 1
+	}
+	owed := 0
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasPrefix(name, "restricted-") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		p := filepath.Join(c.stateDir, name)
+		sid := strings.TrimSuffix(strings.TrimPrefix(name, "restricted-"), ".json")
+		unlock, lerr := lockRestrictedSession(c.stateDir, sid)
+		if lerr != nil {
+			fmt.Printf("resume %s: session busy (%v); skipping\n", sid, lerr)
+			owed++
+			continue
+		}
+		func() {
+			defer unlock()
+			b, err := os.ReadFile(p)
+			if err != nil {
+				fmt.Printf("resume %s: %v\n", sid, err)
+				owed++
+				return
+			}
+			var res client.RestrictedResult
+			if err := json.Unmarshal(b, &res); err != nil {
+				fmt.Printf("resume %s: the state does not read: %v\n", sid, err)
+				owed++
+				return
+			}
+			if !res.Pending() {
+				return
+			}
+			r := &client.RestrictedSwap{Party: party, BtcMedianTime: btcMTP, RfaPerVb: cfg.rfaPerVb, BtcFee: c.spendFee,
+				MinBTCConf: c.minBTCConf,
+				Log:        func(f string, a ...interface{}) { fmt.Printf("resume "+sid+": "+f+"\n", a...) },
+				OnUpdate:   func(x *client.RestrictedResult) { writeRestrictedState(c.stateDir, sid, x) }}
+			out, err := client.ResumeRestricted(r, &res, newOps)
+			var writeErr error
+			if out != nil {
+				writeErr = writeRestrictedStateErr(c.stateDir, sid, out)
+			}
+			switch {
+			case err != nil:
+				if writeErr != nil {
+					fmt.Printf("resume %s: still owed: %v (state write failed: %v)\n", sid, err, writeErr)
+				} else {
+					fmt.Printf("resume %s: still owed: %v\n", sid, err)
+				}
+				owed++
+			case writeErr != nil:
+				fmt.Printf("resume %s: state write failed: %v\n", sid, writeErr)
+				owed++
+			case out != nil && out.Settled:
+				fmt.Printf("resume %s: settled\n", sid)
+			case out != nil:
+				fmt.Printf("resume %s: ended: %s\n", sid, out.Ended)
+			default:
+				fmt.Printf("resume %s: still owed: empty state\n", sid)
+				owed++
+			}
+		}()
+	}
+	fmt.Printf("resume: %d swap(s) still owe something\n", owed)
+	return owed
 }
 
 func hexKey(h string) *btcec.PrivateKey {

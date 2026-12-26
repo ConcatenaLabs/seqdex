@@ -380,7 +380,15 @@ one; the relay grants makers no special standing. Its settlement modes:
   transaction through the policy server; then only `-xseq-rpc`,
   `-xseq-wallet`, the account flags and `-pot-asset` (the fee asset a held
   trade's respend pays in) are needed. Each lift's state (keys, secret, legs,
-  the lock) is written to `-xstate-dir/restricted-<session>.json`.
+  the lock) is written to `-xstate-dir/restricted-<session>.json`. With
+  `-resume` (bitcoin quote), the same flags finish every saved swap that is
+  still unsettled, with no relay and no counterparty: as seller, it claims the
+  bitcoin with the secret read from the lock's claim, or sends the HTLC and the
+  pot home after `T_seq` and watches until both spends are buried
+  (`RefundDepth` confirmations); as buyer, it claims the asset before the
+  cut-off, or refunds its bitcoin once Bitcoin's median time passes `T_btc`. It
+  exits non-zero while something is still owed (a refund opens only at its lock
+  time), so run it again until it does not.
 - `-mode gated`: a resting offer to sell a restricted (OpenAMP) asset while
   the maker is away (offer member 30). Placement moves `-base-amount` of
   `-base` from the maker's enclave into a gated order through the policy
