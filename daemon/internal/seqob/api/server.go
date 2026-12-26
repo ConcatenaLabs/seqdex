@@ -524,6 +524,14 @@ func (s *Server) openLift(sl *seqobv1.StartLift) (*session.Session, error) {
 	if offer.IsPool(e.Offer) {
 		return nil, errString("this is a pool: fill it on the chain with the pool's own fill (seqdex/pool), not by a lift")
 	}
+	if offer.IsGatedOrder(e.Offer) {
+		ps := strings.TrimRight(e.Offer.GetGatedOrder().GetPolicyServer(), "/")
+		if ps != "" {
+			return nil, errString("this is a gated order: fill it through its policy server (" +
+				ps + "/v1/cosign), not by a lift")
+		}
+		return nil, errString("this is a gated order: fill it through its policy server (/v1/cosign), not by a lift")
+	}
 	if sl.GetTakeAmount() > e.ActiveAmount {
 		return nil, errString("take_amount exceeds active_amount")
 	}
