@@ -1,11 +1,15 @@
 package xchain
 
 import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strings"
 	"sync"
 
-	"fmt"
-
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/wire"
 )
 
 // btcBackend abstracts the maker's BTC-leg (parent / anchor-source) operations
@@ -55,6 +59,13 @@ type btcBackend interface {
 	RefundBTCLeg(leg *LegLock, refundKey *Key, nLockTime uint32, fee uint64) (string, error)
 }
 
+// btcHookBackend is implemented by live BTC backends to invoke beforeBroadcast
+// after building and signing the funding tx, immediately before broadcast.
+type btcHookBackend interface {
+	LockBTCLegWithHook(script []byte, amountCoins string, locktime uint32, beforeBroadcast func(*LegLock) error) (*LegLock, int64, error)
+	IsDefiniteBroadcastRejection(txid string, err error) bool
+}
+
 // --- Elements BTC backend (original behaviour) ------------------------------
 
 // elementsBTCBackend runs the BTC leg against an Elements-mode parent, reusing
@@ -88,22 +99,44 @@ func (b *elementsBTCBackend) HTLCScript(claimPub, refundPub []byte, locktime uin
 }
 
 func (b *elementsBTCBackend) LockBTCLeg(script []byte, amountCoins string, locktime uint32) (*LegLock, int64, error) {
-	funded, err := b.chain.LockHTLC(script, amountCoins, b.lockAsset) // "" => pegged bitcoin asset
+	return b.LockBTCLegWithHook(script, amountCoins, locktime, nil)
+}
+
+func (b *elementsBTCBackend) LockBTCLegWithHook(script []byte, amountCoins string, locktime uint32, beforeBroadcast func(*LegLock) error) (*LegLock, int64, error) {
+	var builtFunded *FundedHTLC
+	var builtInputs []Outpoint
+	var hook func(*FundedHTLC, []Outpoint) error
+	if beforeBroadcast != nil {
+		hook = func(funded *FundedHTLC, inputs []Outpoint) error {
+			builtFunded = funded
+			builtInputs = inputs
+			return beforeBroadcast(&LegLock{Script: script, Funded: funded, Locktime: locktime, Inputs: inputs})
+		}
+	}
+	funded, err := b.chain.LockHTLCWithHook(script, amountCoins, b.lockAsset, hook) // "" => pegged bitcoin asset
 	if err != nil {
+		if builtFunded != nil && b.chain.IsDefiniteBroadcastRejectionWithInputs(builtFunded.TxID, builtInputs, err) {
+			return nil, 0, &DefiniteBroadcastRejectionError{TxID: builtFunded.TxID, Err: err}
+		}
 		return nil, 0, err
 	}
+	leg := &LegLock{Script: script, Funded: funded, Locktime: locktime, Inputs: builtInputs}
 	// Regtest harness convenience: mine the funding in and report its height.
 	// On a LIVE network (the PoS testnet/mainnet cannot generatetoaddress) this
 	// fails — that is not an error: return height 0 (broadcast-only) and let
 	// the caller poll confirmations, exactly the bitcoin backend's live path.
 	if err := b.chain.Mine(1); err != nil {
-		return &LegLock{Script: script, Funded: funded, Locktime: locktime}, 0, nil
+		return leg, 0, nil
 	}
 	hp, err := b.chain.BlockCount()
 	if err != nil {
 		return nil, 0, err
 	}
-	return &LegLock{Script: script, Funded: funded, Locktime: locktime}, hp, nil
+	return leg, hp, nil
+}
+
+func (b *elementsBTCBackend) IsDefiniteBroadcastRejection(txid string, err error) bool {
+	return b.chain.IsDefiniteBroadcastRejection(txid, err)
 }
 
 func (b *elementsBTCBackend) VerifyBTCLeg(
@@ -235,6 +268,7 @@ func (b *elementsBTCBackend) RefundBTCLeg(leg *LegLock, refundKey *Key, nLockTim
 type bitcoinBTCBackend struct {
 	chain  *BitcoinChain
 	leg    *BitcoinLeg
+	lockMu sync.Mutex
 	spends spendCache
 	keep   *btcKeeper
 	once   sync.Once
@@ -269,60 +303,179 @@ func (b *bitcoinBTCBackend) HTLCScript(claimPub, refundPub []byte, locktime uint
 // the forward flow the taker funds the BTC leg and the maker only
 // VerifyBTCLeg/ClaimBTCLeg.
 func (b *bitcoinBTCBackend) LockBTCLeg(script []byte, amountCoins string, locktime uint32) (*LegLock, int64, error) {
+	return b.LockBTCLegWithHook(script, amountCoins, locktime, nil)
+}
+
+// LockBTCLegWithHook builds, funds, and signs the Bitcoin HTLC funding tx
+// before calling beforeBroadcast, then broadcasts via sendrawtransaction so
+// callers can persist the exact outpoint, script, locktime, and funding inputs
+// before any coins touch the network.
+func (b *bitcoinBTCBackend) LockBTCLegWithHook(script []byte, amountCoins string, locktime uint32, beforeBroadcast func(*LegLock) error) (*LegLock, int64, error) {
+	b.lockMu.Lock()
+	defer b.lockMu.Unlock()
+
+	wantAtoms := coinsToAtoms(json.Number(amountCoins))
+	if wantAtoms == 0 {
+		return nil, 0, fmt.Errorf("lock BTC HTLC: invalid non-positive amount %q", amountCoins)
+	}
 	addr, err := b.leg.P2SHAddress(script)
 	if err != nil {
 		return nil, 0, err
 	}
-	// The going rate (GoingRate: the live mempool, never under the policy's floor
-	// or SetFeeRate), so funding never waits on a stale estimate; the keeper
-	// lifts it by CPFP while it waits, keeping its txid, which the other side
-	// has been told.
-	var txid string
-	rate, _ := b.chain.GoingRate()
-	named := map[string]interface{}{"address": addr, "amount": amountCoins, "fee_rate": rate}
-	if err := b.chain.RPC().CallNamed(&txid, "sendtoaddress", named); err != nil {
+	// Build, fund, and sign without broadcasting so txid, vout, and inputs are
+	// known and persisted before broadcast. lockUnspents=true holds in-memory
+	// wallet locks on the selected UTXOs across persistence and broadcast so
+	// concurrent wallet spends cannot double-select them; locks are explicitly
+	// released on pre-broadcast error or definite broadcast rejection (and
+	// non-persistent locks clear automatically if bitcoind restarts).
+	var rawHex string
+	outputs := []map[string]interface{}{{addr: amountCoins}}
+	if err := b.chain.RPC().Call(&rawHex, "createrawtransaction", []interface{}{}, outputs, uint32(0), false); err != nil {
 		return nil, 0, err
+	}
+	rate, _ := b.chain.GoingRate()
+	fundOpts := map[string]interface{}{
+		"replaceable":  false,
+		"lockUnspents": true,
+	}
+	if rate > 0 {
+		fundOpts["fee_rate"] = rate
+	}
+	var funded struct {
+		Hex string `json:"hex"`
+	}
+	if err := b.chain.RPC().Call(&funded, "fundrawtransaction", rawHex, fundOpts); err != nil {
+		return nil, 0, err
+	}
+	if funded.Hex == "" {
+		return nil, 0, fmt.Errorf("fundrawtransaction returned empty hex")
+	}
+	var fundedInputs []Outpoint
+	if fb, derr := hex.DecodeString(funded.Hex); derr == nil {
+		var fmsg wire.MsgTx
+		if fmsg.Deserialize(bytes.NewReader(fb)) == nil {
+			for _, in := range fmsg.TxIn {
+				fundedInputs = append(fundedInputs, Outpoint{
+					TxID: in.PreviousOutPoint.Hash.String(),
+					Vout: in.PreviousOutPoint.Index,
+				})
+			}
+		}
+	}
+	unlockInputs := b.chain.UnlockOutpoints
+	var signed struct {
+		Hex      string `json:"hex"`
+		Complete bool   `json:"complete"`
+		Errors   []struct {
+			Error string `json:"error"`
+		} `json:"errors"`
+	}
+	if err := b.chain.RPC().Call(&signed, "signrawtransactionwithwallet", funded.Hex); err != nil {
+		_ = unlockInputs(fundedInputs)
+		return nil, 0, err
+	}
+	if !signed.Complete || signed.Hex == "" {
+		_ = unlockInputs(fundedInputs)
+		if len(signed.Errors) > 0 && signed.Errors[0].Error != "" {
+			return nil, 0, fmt.Errorf("signrawtransactionwithwallet incomplete (complete=%v): %s", signed.Complete, signed.Errors[0].Error)
+		}
+		return nil, 0, fmt.Errorf("signrawtransactionwithwallet incomplete (complete=%v, empty_hex=%v)", signed.Complete, signed.Hex == "")
+	}
+	rawBytes, err := hex.DecodeString(signed.Hex)
+	if err != nil {
+		_ = unlockInputs(fundedInputs)
+		return nil, 0, fmt.Errorf("decode signed BTC lock hex: %w", err)
+	}
+	var msg wire.MsgTx
+	if err := msg.Deserialize(bytes.NewReader(rawBytes)); err != nil {
+		_ = unlockInputs(fundedInputs)
+		return nil, 0, fmt.Errorf("parse signed BTC lock tx: %w", err)
+	}
+	if len(msg.TxIn) == 0 {
+		_ = unlockInputs(fundedInputs)
+		return nil, 0, fmt.Errorf("signed BTC lock tx has no inputs")
+	}
+	txid := msg.TxHash().String()
+	vout, amount, err := b.locateHTLCOutput(signed.Hex, script)
+	if err != nil {
+		_ = unlockInputs(fundedInputs)
+		return nil, 0, err
+	}
+	if amount != wantAtoms {
+		_ = unlockInputs(fundedInputs)
+		return nil, 0, fmt.Errorf("signed BTC lock output amount %d != requested %d", amount, wantAtoms)
+	}
+	inputs := make([]Outpoint, 0, len(msg.TxIn))
+	for _, in := range msg.TxIn {
+		inputs = append(inputs, Outpoint{
+			TxID: in.PreviousOutPoint.Hash.String(),
+			Vout: in.PreviousOutPoint.Index,
+		})
+	}
+	leg := &LegLock{
+		Script:   script,
+		Funded:   &FundedHTLC{TxID: txid, Vout: vout, Amount: amount, AssetID: ""},
+		Locktime: locktime,
+		Inputs:   inputs,
+	}
+	if beforeBroadcast != nil {
+		if err := beforeBroadcast(leg); err != nil {
+			_ = unlockInputs(inputs)
+			return nil, 0, err
+		}
+	}
+
+	btxid, err := b.chain.Broadcast(signed.Hex)
+	if err != nil {
+		// Reconcile ambiguous transport errors: if the node already holds txid
+		// in UTXO set or mempool, treat the broadcast as succeeded.
+		accepted := false
+		var utxo *struct {
+			Confirmations int `json:"confirmations"`
+		}
+		if gerr := b.chain.RPC().Call(&utxo, "gettxout", txid, vout, true); gerr == nil && utxo != nil {
+			accepted = true
+		} else {
+			var mp json.RawMessage
+			if merr := b.chain.RPC().Call(&mp, "getmempoolentry", txid); merr == nil {
+				accepted = true
+			}
+		}
+		if !accepted {
+			if b.chain.IsDefiniteBroadcastRejectionWithInputs(txid, inputs, err) {
+				if uerr := unlockInputs(inputs); uerr != nil {
+					return nil, 0, fmt.Errorf("%w (unlock BTC funding inputs failed: %v)", err, uerr)
+				}
+				return nil, 0, &DefiniteBroadcastRejectionError{TxID: txid, Err: err}
+			}
+			return nil, 0, err
+		}
+	} else if btxid != "" && !strings.EqualFold(btxid, txid) {
+		return nil, 0, fmt.Errorf("sendrawtransaction txid %s != signed txid %s", btxid, txid)
 	}
 	b.keeper().watchFunding(txid)
 
 	// Only regtest can confirm the funding tx on demand; a real network must wait.
+	var hp int64
 	regtest := b.chain.Params() == &chaincfg.RegressionNetParams
 	if regtest {
 		var mineAddr string
 		if err := b.chain.RPC().Call(&mineAddr, "getnewaddress"); err != nil {
-			return nil, 0, err
+			return leg, 0, err
 		}
 		var hashes []string
 		if err := b.chain.RPC().Call(&hashes, "generatetoaddress", 1, mineAddr); err != nil {
-			return nil, 0, err
+			return leg, 0, err
 		}
-	}
-
-	// Locate the funded vout by matching the P2SH scriptPubKey in the raw tx.
-	// RawTxAndConfirmations resolves the tx at 0 confirmations too (txindex), so
-	// this works whether or not we mined above.
-	rawHex, _, err := b.chain.RawTxAndConfirmations(txid)
-	if err != nil {
-		return nil, 0, err
-	}
-	vout, amount, err := b.locateHTLCOutput(rawHex, script)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	// Hp is the confirmation height: known on regtest (we just mined it), unknown
-	// (0) on a live network until the tx confirms and the watcher records it.
-	var hp int64
-	if regtest {
 		if hp, err = b.chain.BlockCount(); err != nil {
-			return nil, 0, err
+			return leg, 0, err
 		}
 	}
-	return &LegLock{
-		Script:   script,
-		Funded:   &FundedHTLC{TxID: txid, Vout: vout, Amount: amount, AssetID: ""},
-		Locktime: locktime,
-	}, hp, nil
+	return leg, hp, nil
+}
+
+func (b *bitcoinBTCBackend) IsDefiniteBroadcastRejection(txid string, err error) bool {
+	return b.chain.IsDefiniteBroadcastRejection(txid, err)
 }
 
 func (b *bitcoinBTCBackend) VerifyBTCLeg(

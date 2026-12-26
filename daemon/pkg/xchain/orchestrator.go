@@ -136,17 +136,43 @@ type LegLock struct {
 	Script   []byte
 	Funded   *FundedHTLC
 	Locktime uint32
+	// Inputs holds the funding transaction's input outpoints so crash recovery
+	// can verify whether a pre-broadcast persisted lock never landed on-chain.
+	Inputs []Outpoint `json:",omitempty"`
 }
 
 // LockBTCLeg performs step 1: Alice locks the BTC leg first. Returns the funded
 // leg and the parent height at which it confirmed (Hp), which the SEQ-leg
 // ordering check is measured against.
 func (s *Swap) LockBTCLeg(claimPub, refundPub []byte, amountCoins string, locktime uint32) (*LegLock, int64, error) {
+	return s.LockBTCLegWithHook(claimPub, refundPub, amountCoins, locktime, nil)
+}
+
+// LockBTCLegWithHook is LockBTCLeg with an optional beforeBroadcast hook
+// invoked after the BTC lock transaction is built and signed, immediately
+// before sendrawtransaction. If beforeBroadcast returns an error, the
+// transaction is not broadcast and the error is returned.
+func (s *Swap) LockBTCLegWithHook(claimPub, refundPub []byte, amountCoins string, locktime uint32, beforeBroadcast func(*LegLock) error) (*LegLock, int64, error) {
 	script, err := s.btcBackend.HTLCScript(claimPub, refundPub, locktime)
 	if err != nil {
 		return nil, 0, err
 	}
+	if hb, ok := s.btcBackend.(btcHookBackend); ok {
+		return hb.LockBTCLegWithHook(script, amountCoins, locktime, beforeBroadcast)
+	}
+	if beforeBroadcast != nil {
+		return nil, 0, fmt.Errorf("BTC backend does not support pre-broadcast persistence hook; refusing to broadcast")
+	}
 	return s.btcBackend.LockBTCLeg(script, amountCoins, locktime)
+}
+
+// IsDefiniteBTCBroadcastRejection reports whether err is a definite JSON-RPC
+// rejection from broadcasting txid on the BTC backend.
+func (s *Swap) IsDefiniteBTCBroadcastRejection(txid string, err error) bool {
+	if hb, ok := s.btcBackend.(btcHookBackend); ok {
+		return hb.IsDefiniteBroadcastRejection(txid, err)
+	}
+	return false
 }
 
 // LockSEQLeg performs step 2: Bob locks the SEQ leg only after the BTC leg is

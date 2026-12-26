@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -53,10 +54,11 @@ type gatedMakerConfig struct {
 
 // gatedState is what -xstate-dir keeps of a placed order.
 type gatedState struct {
-	Placed  *restricted.Placed
-	OfferID string
-	Refund  string `json:",omitempty"` // the refund's txid once sent home
-	Ended   string `json:",omitempty"`
+	Placed             *restricted.Placed
+	OfferID            string
+	Refund             string `json:",omitempty"` // the refund's txid once sent home
+	Ended              string `json:",omitempty"`
+	ReserveLockPending bool   `json:",omitempty"`
 }
 
 // gatedRate reduces want/value to the order's rate, so that
@@ -102,15 +104,121 @@ func buildGatedOffer(pl *restricted.Placed, offerID, policyServer, aid string) *
 }
 
 func writeGatedState(dir string, st *gatedState) error {
+	if st == nil || st.Placed == nil || st.Placed.Txid == "" {
+		return fmt.Errorf("gated state missing placed txid")
+	}
 	b, err := json.MarshalIndent(st, "", " ")
 	if err != nil {
 		return err
 	}
 	p := filepath.Join(dir, "gated-"+st.Placed.Txid+".json")
-	if err := os.WriteFile(p+".tmp", b, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, "gated-"+st.Placed.Txid+".tmp.*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(p+".tmp", p)
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		return err
+	}
+	cleanup = false
+	if df, err := os.Open(dir); err == nil {
+		serr := df.Sync()
+		cerr := df.Close()
+		if serr != nil {
+			return serr
+		}
+		if cerr != nil {
+			return cerr
+		}
+	} else {
+		return err
+	}
+	return nil
+}
+
+// placeGatedOrder builds, persists gated-<txid>.json atomically BEFORE
+// broadcasting, and broadcasts the placement. If writing state fails, the
+// placement is never broadcast and fee coins are unlocked. If broadcast fails
+// with a definite JSON-RPC rejection, the pre-broadcast state file is removed.
+// On ambiguous transport errors the state file is kept so -resume reconciles.
+func placeGatedOrder(cfg gatedMakerConfig, party *restricted.Party, terms restricted.GatedTerms, offerID string) (*restricted.Placed, *gatedState, error) {
+	var saved *gatedState
+	pl, err := party.PlaceGatedWithHook(terms, cfg.rfaPerVb, func(pl *restricted.Placed) error {
+		// Persist ReserveLockPending=true BEFORE broadcast so a crash between
+		// sendrawtransaction and persistent locking of pl.Reserve causes
+		// -resume to lock the reserve output on restart.
+		st := &gatedState{Placed: pl, OfferID: offerID, ReserveLockPending: true}
+		if err := writeGatedState(cfg.stateDir, st); err != nil {
+			// If rename succeeded but directory sync failed, durably remove
+			// the unbroadcast file so -resume never acts on released inputs.
+			p := filepath.Join(cfg.stateDir, "gated-"+pl.Txid+".json")
+			if rerr := os.Remove(p); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				return fmt.Errorf("persist gated state before broadcast: %w (cleanup %s failed: %v)", err, p, rerr)
+			}
+			if df, derr := os.Open(cfg.stateDir); derr == nil {
+				_ = df.Sync()
+				_ = df.Close()
+			}
+			return fmt.Errorf("persist gated state before broadcast: %w", err)
+		}
+		saved = st
+		return nil
+	})
+	if err != nil {
+		var rle *restricted.ReserveLockError
+		if pl != nil && errors.As(err, &rle) {
+			fmt.Printf("warning: %v (placement %s is broadcast; ReserveLockPending retained)\n", rle, pl.Txid)
+			return pl, saved, nil
+		}
+		var defRej *xchain.DefiniteBroadcastRejectionError
+		if saved != nil && errors.As(err, &defRej) {
+			p := filepath.Join(cfg.stateDir, "gated-"+saved.Placed.Txid+".json")
+			if rerr := os.Remove(p); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				return nil, nil, fmt.Errorf("%w (remove pre-broadcast state %s: %v)", err, p, rerr)
+			}
+			if df, derr := os.Open(cfg.stateDir); derr == nil {
+				serr := df.Sync()
+				cerr := df.Close()
+				if serr != nil {
+					return nil, nil, fmt.Errorf("%w (sync state dir after removing %s: %v)", err, p, serr)
+				}
+				if cerr != nil {
+					return nil, nil, fmt.Errorf("%w (close state dir after removing %s: %v)", err, p, cerr)
+				}
+			} else {
+				return nil, nil, fmt.Errorf("%w (open state dir after removing %s: %v)", err, p, derr)
+			}
+		}
+		return nil, nil, err
+	}
+	if saved != nil && saved.ReserveLockPending {
+		saved.ReserveLockPending = false
+		if werr := writeGatedState(cfg.stateDir, saved); werr != nil {
+			fmt.Printf("warning: clearing ReserveLockPending for %s: %v\n", pl.Txid, werr)
+		}
+	}
+	return pl, saved, nil
 }
 
 func postOffer(relay string, o *seqobv1.Offer) error {
@@ -173,14 +281,11 @@ func runGatedMaker(cfg gatedMakerConfig) {
 	}
 	num, den := gatedRate(cfg.value, cfg.want)
 	expiry := uint32(party.Node.Now().Add(cfg.expiry).Unix())
-	pl, err := party.PlaceGated(restricted.GatedTerms{AssetB: cfg.assetB, Value: cfg.value, RateNum: num, RateDen: den,
-		MinLot: minLot, Expiry: expiry, FeeAsset: cfg.feeAsset}, cfg.rfaPerVb)
+	offerID := orDefault(cfg.offerID, randstr.Hex(16))
+	pl, st, err := placeGatedOrder(cfg, party, restricted.GatedTerms{AssetB: cfg.assetB, Value: cfg.value, RateNum: num, RateDen: den,
+		MinLot: minLot, Expiry: expiry, FeeAsset: cfg.feeAsset}, offerID)
 	if err != nil {
 		fatal("not placed: %v", err)
-	}
-	st := &gatedState{Placed: pl, OfferID: orDefault(cfg.offerID, randstr.Hex(16))}
-	if err := writeGatedState(cfg.stateDir, st); err != nil {
-		fmt.Printf("state: %v (the order goes home after %d by -resume only with its state)\n", err, expiry)
 	}
 	fmt.Printf("placed %d %s in the gated order %s:%d, expiry %d\n", cfg.value, cfg.asset, pl.Txid, pl.Vout, expiry)
 	// The relay lists a covenant order only once its coin is on the chain.
@@ -228,6 +333,26 @@ func resumeGated(cfg gatedMakerConfig, party *restricted.Party) int {
 		if st.Ended != "" {
 			continue
 		}
+		if st.ReserveLockPending && st.Placed.Reserve.Txid != "" {
+			rc, cerr := party.Node.CoinAt(st.Placed.Reserve.Txid, st.Placed.Reserve.Vout)
+			if cerr != nil {
+				fmt.Printf("resume %s: warning: checking pending reserve lock: %v (continuing)\n", st.Placed.Txid, cerr)
+			} else if rc != nil {
+				if lerr := party.Node.Lock([]restricted.Coin{st.Placed.Reserve}); lerr != nil {
+					fmt.Printf("resume %s: warning: locking pending refund reserve: %v (continuing)\n", st.Placed.Txid, lerr)
+				} else {
+					st.ReserveLockPending = false
+					if werr := writeGatedState(cfg.stateDir, &st); werr != nil {
+						fmt.Printf("resume %s: warning: clearing ReserveLockPending: %v\n", st.Placed.Txid, werr)
+					}
+				}
+			} else {
+				st.ReserveLockPending = false
+				if werr := writeGatedState(cfg.stateDir, &st); werr != nil {
+					fmt.Printf("resume %s: warning: clearing ReserveLockPending: %v\n", st.Placed.Txid, werr)
+				}
+			}
+		}
 		pp := &restricted.Party{
 			Node:   party.Node,
 			Policy: party.Policy,
@@ -237,6 +362,8 @@ func resumeGated(cfg gatedMakerConfig, party *restricted.Party) int {
 		}
 		txid, err := pp.RefundGatedAt(st.Placed, cfg.rfaPerVb)
 		switch {
+		case errors.Is(err, restricted.ErrGatedNeverLanded):
+			st.Ended = "placement never landed on chain"
 		case err != nil:
 			fmt.Printf("resume %s: still owed: %v\n", st.Placed.Txid, err)
 			owed++

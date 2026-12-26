@@ -146,7 +146,16 @@ func writeRestrictedStateErr(dir, sid string, r *client.RestrictedResult) error 
 		return err
 	}
 	cleanup = false
-	return nil
+	df, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	serr := df.Sync()
+	cerr := df.Close()
+	if serr != nil {
+		return serr
+	}
+	return cerr
 }
 
 // writeRestrictedState persists a lift's state; the BTC key and the secret in
@@ -303,8 +312,9 @@ func runRestrictedMaker(cfg restrictedMakerConfig) {
 				r := &client.RestrictedSwap{Party: party, Crypter: cr, BtcMedianTime: btcMTP,
 					Value: c.assetAmt, BtcAmount: c.btcAmt, PotAsset: cfg.potAsset, PotAmount: cfg.potAmount,
 					RfaPerVb: cfg.rfaPerVb, BtcFee: c.spendFee, MinBTCConf: c.minBTCConf,
-					Log:      func(f string, a ...interface{}) { fmt.Printf("lift "+sid+": "+f+"\n", a...) },
-					OnUpdate: func(res *client.RestrictedResult) { writeRestrictedState(c.stateDir, sid, res) }}
+					Log:         func(f string, a ...interface{}) { fmt.Printf("lift "+sid+": "+f+"\n", a...) },
+					OnUpdate:    func(res *client.RestrictedResult) { writeRestrictedState(c.stateDir, sid, res) },
+					OnUpdateErr: func(res *client.RestrictedResult) error { return writeRestrictedStateErr(c.stateDir, sid, res) }}
 				var res *client.RestrictedResult
 				var err error
 				if side == "sell" {
@@ -390,9 +400,10 @@ func resumeRestricted(cfg restrictedMakerConfig, party *restricted.Party, btcMTP
 				return
 			}
 			r := &client.RestrictedSwap{Party: party, BtcMedianTime: btcMTP, RfaPerVb: cfg.rfaPerVb, BtcFee: c.spendFee,
-				MinBTCConf: c.minBTCConf,
-				Log:        func(f string, a ...interface{}) { fmt.Printf("resume "+sid+": "+f+"\n", a...) },
-				OnUpdate:   func(x *client.RestrictedResult) { writeRestrictedState(c.stateDir, sid, x) }}
+				MinBTCConf:  c.minBTCConf,
+				Log:         func(f string, a ...interface{}) { fmt.Printf("resume "+sid+": "+f+"\n", a...) },
+				OnUpdate:    func(x *client.RestrictedResult) { writeRestrictedState(c.stateDir, sid, x) },
+				OnUpdateErr: func(x *client.RestrictedResult) error { return writeRestrictedStateErr(c.stateDir, sid, x) }}
 			out, err := client.ResumeRestricted(r, &res, newOps)
 			var writeErr error
 			if out != nil {

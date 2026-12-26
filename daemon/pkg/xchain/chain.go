@@ -96,6 +96,12 @@ func (c *Chain) P2SHAddress(redeemScript []byte) (string, error) {
 	return res.P2SH, nil
 }
 
+// Outpoint identifies a transaction input or output.
+type Outpoint struct {
+	TxID string `json:"txid"`
+	Vout uint32 `json:"vout"`
+}
+
 // FundedHTLC is the outpoint + value + asset of a funded HTLC output.
 type FundedHTLC struct {
 	TxID    string
@@ -297,6 +303,14 @@ func (c *Chain) resolveLockAssetHex(assetLabel string) (string, error) {
 // sendrawtransaction so the emitted lock is verified final (locktime 0,
 // non-RBF, explicit P2SH output) before broadcast.
 func (c *Chain) LockHTLC(redeemScript []byte, amountCoins, assetLabel string) (*FundedHTLC, error) {
+	return c.LockHTLCWithHook(redeemScript, amountCoins, assetLabel, nil)
+}
+
+// LockHTLCWithHook is LockHTLC with an optional beforeBroadcast hook invoked
+// after the funding transaction is built, signed, and verified, immediately
+// before sendrawtransaction. If beforeBroadcast returns an error, the
+// transaction is not broadcast and the error is returned.
+func (c *Chain) LockHTLCWithHook(redeemScript []byte, amountCoins, assetLabel string, beforeBroadcast func(*FundedHTLC, []Outpoint) error) (*FundedHTLC, error) {
 	c.lockMu.Lock()
 	defer c.lockMu.Unlock()
 
@@ -364,6 +378,11 @@ func (c *Chain) LockHTLC(redeemScript []byte, amountCoins, assetLabel string) (*
 		for i, in := range priorTx.Vin {
 			if in.Sequence < 0xfffffffe {
 				return nil, fmt.Errorf("lock HTLC: prior lock %s vin[%d] sequence 0x%08x signals RBF", prior.TxID, i, in.Sequence)
+			}
+		}
+		if beforeBroadcast != nil {
+			if err := beforeBroadcast(prior, nil); err != nil {
+				return nil, err
 			}
 		}
 		delete(c.pendingLocks, p2sh)
@@ -513,6 +532,16 @@ func (c *Chain) LockHTLC(redeemScript []byte, amountCoins, assetLabel string) (*
 		return nil, fmt.Errorf("signed HTLC lock missing output for %s; refusing to broadcast", p2sh)
 	}
 
+	if beforeBroadcast != nil {
+		inputs := make([]Outpoint, 0, len(decoded.Vin))
+		for _, in := range decoded.Vin {
+			inputs = append(inputs, Outpoint{TxID: in.Txid, Vout: in.Vout})
+		}
+		if err := beforeBroadcast(matchedOut, inputs); err != nil {
+			return nil, err
+		}
+	}
+
 	if c.pendingLocks == nil {
 		c.pendingLocks = make(map[string]string)
 	}
@@ -577,17 +606,44 @@ func (c *Chain) Broadcast(rawHex string) (string, error) {
 	return txid, c.rpc.Call(&txid, "sendrawtransaction", rawHex)
 }
 
+// DefiniteBroadcastRejectionError wraps a sendrawtransaction error that was
+// verified once to be a definite local rejection (tx absent from mempool,
+// chain, and wallet, with its funding inputs consistent with non-confirmation)
+// after any local coin locks were released.
+type DefiniteBroadcastRejectionError struct {
+	TxID string
+	Err  error
+}
+
+func (e *DefiniteBroadcastRejectionError) Error() string { return e.Err.Error() }
+func (e *DefiniteBroadcastRejectionError) Unwrap() error { return e.Err }
+
+// isDefiniteRejectionCode reports whether code is a genuine Bitcoin/Elements
+// sendrawtransaction rejection code (TX decode error, verification error, or
+// policy/mempool rejection), excluding internal/warmup/already-in-chain codes.
+func isDefiniteRejectionCode(code int) bool {
+	return code == -22 || code == -25 || code == -26
+}
+
 // IsDefiniteBroadcastRejection reports whether err is a definite JSON-RPC
 // rejection from sendrawtransaction AND probing the node confirms txid is
 // absent from the mempool, txindex/chain (-5), and wallet active chain.
 // Returns false on transport/timeout errors or if txid may already be present,
 // so callers retain recovery material whenever exposure cannot be ruled out.
 func (c *Chain) IsDefiniteBroadcastRejection(txid string, err error) bool {
+	return c.IsDefiniteBroadcastRejectionWithInputs(txid, nil, err)
+}
+
+// IsDefiniteBroadcastRejectionWithInputs is IsDefiniteBroadcastRejection that,
+// when inputs are provided, also requires consensus evidence via gettxout on
+// the funding inputs (at least one input still unspent in the UTXO set) so a
+// txindex=0 node cannot misclassify an already-mined transaction as rejected.
+func (c *Chain) IsDefiniteBroadcastRejectionWithInputs(txid string, inputs []Outpoint, err error) bool {
 	if txid == "" || err == nil {
 		return false
 	}
 	var re *rpcErr
-	if !errors.As(err, &re) {
+	if !errors.As(err, &re) || !isDefiniteRejectionCode(re.Code) {
 		return false
 	}
 	var mpEntry json.RawMessage
@@ -605,8 +661,55 @@ func (c *Chain) IsDefiniteBroadcastRejection(txid string, err error) bool {
 	var wtx struct {
 		Confirmations int64 `json:"confirmations"`
 	}
-	if werr := c.rpc.Call(&wtx, "gettransaction", txid); werr == nil && wtx.Confirmations > 0 {
-		return false
+	werr := c.rpc.Call(&wtx, "gettransaction", txid)
+	if werr == nil {
+		if wtx.Confirmations >= 0 {
+			return false
+		}
+	} else {
+		var wre *rpcErr
+		if !errors.As(werr, &wre) || wre.Code != -5 {
+			return false
+		}
+	}
+	if len(inputs) > 0 {
+		anyUnspent := false
+		for _, in := range inputs {
+			if in.TxID == "" {
+				continue
+			}
+			var utxo *struct {
+				Confirmations int `json:"confirmations"`
+			}
+			if gerr := c.rpc.Call(&utxo, "gettxout", in.TxID, in.Vout, true); gerr != nil {
+				return false
+			}
+			if utxo != nil {
+				anyUnspent = true
+				break
+			}
+		}
+		if !anyUnspent {
+			// All inputs are spent; verify at least one was spent by a different tx.
+			anyOtherSpender := false
+			for _, in := range inputs {
+				if in.TxID == "" {
+					continue
+				}
+				info, serr := c.SpenderInfo(in.TxID, in.Vout)
+				if serr != nil || info == nil || info.TxID == "" {
+					continue
+				}
+				if strings.EqualFold(info.TxID, txid) {
+					return false
+				}
+				anyOtherSpender = true
+				break
+			}
+			if !anyOtherSpender {
+				return false
+			}
+		}
 	}
 	return true
 }
