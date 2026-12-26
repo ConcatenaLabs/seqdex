@@ -816,3 +816,80 @@ func TestOfflineCrashBeyondPeriodicCheckpointRetractsOrphanedCoin(t *testing.T) 
 	}, "orphaned post-checkpoint coin retracted on startup")
 	assertBadgerBalanceMatchesFullScan(t, rm2.UtxoRepository(), acctName)
 }
+
+// End-to-end #170 regression test: a 1,200-block live reorg (fork at height 50,
+// old tip at 1250) with an orphaned coin at height 150 (1,100 blocks back) and a
+// new-branch payment at height 150 (1,100 blocks back). The scanner must walk past
+// 1,000 blocks to fork height 50, retract the orphaned coin/tx at 150 from BadgerDB,
+// and scan/credit the new-branch payment at height 150.
+func TestLiveDeepReorg1200BlocksRetractsOrphanedAndCreditsNewBranchPayment(t *testing.T) {
+	node := newTestReorgRPC(49, nil)
+	srv := httptest.NewServer(http.HandlerFunc(node.handler))
+	defer srv.Close()
+
+	rm, acctSvc, sc, acctName, script := setupReorgAccount(t, t.TempDir(), filepath.Join(t.TempDir(), "ckpt.json"), srv.URL, true)
+	defer func() {
+		sc.Stop()
+		_ = acctSvc.DrainListeners(context.Background())
+		rm.Close()
+	}()
+
+	// Mine block 50 (the future fork point), then blocks 51..149, then orphaned coin at 150,
+	// then blocks 151..1250 (so height 150 is 1,100 blocks below tip 1250).
+	orphanedTx := explicitReceiveTx(t, script, 71, 44444)
+	node.mu.Lock()
+	prev := node.activeByHeight[node.tip].hash
+	for h := uint32(50); h <= 1250; h++ {
+		var txs []*transaction.Transaction
+		if h == 150 {
+			txs = []*transaction.Transaction{orphanedTx}
+		}
+		blk := makeTestReorgBlock(fmt.Sprintf("orig-%d", h), prev, h, true, txs)
+		node.activeByHeight[h] = blk
+		node.byHash[blk.hash] = blk
+		for _, tx := range txs {
+			node.txIndex[tx.TxHash().String()] = blk
+		}
+		prev = blk.hash
+	}
+	node.tip = 1250
+	node.mu.Unlock()
+
+	// Wait until scanner has scanned all the way to tip 1250 and persisted orphanedTx.
+	waitEventually(t, 20*time.Second, func() bool {
+		bal, err := rm.UtxoRepository().GetBalanceForAccount(context.Background(), acctName)
+		if err != nil || bal[testAssetHex] == nil || bal[testAssetHex].Confirmed != 44444 {
+			return false
+		}
+		rh, err := sc.(interface {
+			RecoveryHeight(context.Context, []string) (uint64, error)
+		}).RecoveryHeight(context.Background(), []string{acctName})
+		return err == nil && rh >= 1250
+	}, "initial scan to tip 1250 with orphaned coin 44444")
+	assertBadgerBalanceMatchesFullScan(t, rm.UtxoRepository(), acctName)
+
+	// Trigger a 1,200-block deep reorg (fork at height 50, new tip at 1255) with a new
+	// payment at height 150 (1,100 blocks below old tip 1250) on the replacement branch.
+	newBranchTx := explicitReceiveTx(t, script, 72, 77777)
+	node.reorgTo(50, 1255, "deep-reorg-branch", map[uint32][]*transaction.Transaction{
+		150: {newBranchTx},
+	}, nil, true)
+
+	// Wait for orphaned coin (44444) to be retracted and new-branch coin (77777) to be credited.
+	waitEventually(t, 30*time.Second, func() bool {
+		bal, err := rm.UtxoRepository().GetBalanceForAccount(context.Background(), acctName)
+		if err != nil || bal[testAssetHex] == nil || bal[testAssetHex].Confirmed != 77777 {
+			return false
+		}
+		_, oldErr := rm.TransactionRepository().GetTransaction(context.Background(), orphanedTx.TxHash().String())
+		_, newErr := rm.TransactionRepository().GetTransaction(context.Background(), newBranchTx.TxHash().String())
+		return oldErr != nil && newErr == nil
+	}, "deep 1,200-block reorg retracted 44444 and credited 77777 at depth 1,100")
+
+	assertBadgerBalanceMatchesFullScan(t, rm.UtxoRepository(), acctName)
+	all, err := rm.UtxoRepository().GetAllUtxosForAccount(context.Background(), acctName)
+	require.NoError(t, err)
+	require.Len(t, all, 1)
+	require.Equal(t, newBranchTx.TxHash().String(), all[0].TxID)
+	require.Equal(t, uint64(150), all[0].ConfirmedStatus.BlockHeight)
+}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -91,11 +92,13 @@ type scannerService struct {
 	ctx           context.Context
 	cancel        context.CancelFunc
 	doneCh        chan struct{}
-	onReport      func(uint32)
-	onReorg       func(orphanedHeight uint32, orphanedHash *chainhash.Hash)
+	onReport      func(uint32, *chainhash.Hash)
+	onReorg       func(orphanedHeight uint32, orphanedHash *chainhash.Hash, rollbackHeight uint32)
 
 	scannedHashes    map[uint32]chainhash.Hash
 	maxScannedHeight uint32
+	lastPruneLen     int
+	birthdayHeight   uint32
 
 	retryBase     time.Duration
 	retryMax      time.Duration
@@ -111,16 +114,16 @@ var _ Service = (*scannerService)(nil)
 // SetName names the scanner in its log lines (the account it scans for).
 func (s *scannerService) SetName(name string) { s.name = name }
 
-// SetReportHook registers a callback invoked before a matched report is sent on
-// the report channel, while LowestUnscanned is still at or below the report's
-// block height.
-func (s *scannerService) SetReportHook(fn func(blockHeight uint32)) {
+// SetReportHook registers a callback invoked before a matched or reorg report is
+// sent on the report channel, while LowestUnscanned is still at or below the
+// report's block height. prevHash is the observed hash of blockHeight-1 when known.
+func (s *scannerService) SetReportHook(fn func(blockHeight uint32, prevHash *chainhash.Hash)) {
 	s.mu.Lock()
 	s.onReport = fn
 	s.mu.Unlock()
 }
 
-func (s *scannerService) reportHook() func(uint32) {
+func (s *scannerService) reportHook() func(uint32, *chainhash.Hash) {
 	s.mu.Lock()
 	fn := s.onReport
 	s.mu.Unlock()
@@ -128,22 +131,117 @@ func (s *scannerService) reportHook() func(uint32) {
 }
 
 // SetReorgHook registers a callback invoked before a reorg report is sent on
-// the report channel so checkpoint persistence keeps the orphaned tip until
+// the report channel and before the queue rolls back, so checkpoint persistence
+// keeps the orphaned tip and concurrent watches clamp to rollbackHeight until
 // the consumer finishes rolling back.
-func (s *scannerService) SetReorgHook(fn func(orphanedHeight uint32, orphanedHash *chainhash.Hash)) {
+func (s *scannerService) SetReorgHook(fn func(orphanedHeight uint32, orphanedHash *chainhash.Hash, rollbackHeight uint32)) {
 	s.mu.Lock()
 	s.onReorg = fn
 	s.mu.Unlock()
 }
 
-func (s *scannerService) reorgHook() func(uint32, *chainhash.Hash) {
+func (s *scannerService) reorgHook() func(uint32, *chainhash.Hash, uint32) {
 	s.mu.Lock()
 	fn := s.onReorg
 	s.mu.Unlock()
 	return fn
 }
 
-const scannedHashWindow = 512
+const (
+	scannedHashWindow         = 512
+	scannedHashPruneThreshold = scannedHashWindow + 256
+	scannedHashPruneStep      = 128
+	persistedDenseAnchorCount = 8
+	maxUnthinnedAnchors       = 64
+)
+
+// BlockAnchor pairs a block height with the block hash observed at that height.
+type BlockAnchor struct {
+	Height uint32
+	Hash   chainhash.Hash
+}
+
+// SetBirthday records the account's birthday height so a deep reorg or unknown
+// orphaned branch clamps at the account's birth rather than scanning below it.
+func (s *scannerService) SetBirthday(height uint32) {
+	s.mu.Lock()
+	s.birthdayHeight = height
+	s.mu.Unlock()
+}
+
+func (s *scannerService) birthday() uint32 {
+	s.mu.Lock()
+	b := s.birthdayHeight
+	s.mu.Unlock()
+	return b
+}
+
+// SeedAnchors pre-populates kept block anchors (e.g. from persisted checkpoints
+// on startup) so a reorg whose orphaned branch is unknown to the node can still
+// locate the highest still-active anchor.
+func (s *scannerService) SeedAnchors(anchors []BlockAnchor) {
+	if len(anchors) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.scannedHashes == nil {
+		s.scannedHashes = make(map[uint32]chainhash.Hash, len(anchors))
+	}
+	for _, a := range anchors {
+		s.scannedHashes[a.Height] = a.Hash
+		if a.Height > s.maxScannedHeight {
+			s.maxScannedHeight = a.Height
+		}
+	}
+	s.lastPruneLen = len(s.scannedHashes)
+}
+
+// keepScannedHeight reports whether height h is retained in the scanner's
+// in-memory anchor map when the highest scanned height is maxHeight. Blocks
+// within scannedHashWindow of maxHeight are kept densely; older blocks are
+// thinned geometrically along power-of-2 heights (stride <= d/8, min 64) so
+// every anchor needed at a larger distance was always retained at every
+// smaller distance. The account's birthday and genesis are always kept.
+func keepScannedHeight(h, maxHeight, birthday uint32) bool {
+	if h == birthday || h == 0 || h >= maxHeight || maxHeight-h <= scannedHashWindow {
+		return true
+	}
+	d := maxHeight - h
+	stride := uint32(64)
+	for stride <= d/16 {
+		if stride >= 1<<30 {
+			break
+		}
+		stride <<= 1
+	}
+	return h%stride == 0
+}
+
+// keepPersistedAnchor selects a compact logarithmic subset of anchors below
+// upperBound for checkpoint persistence. For distances beyond
+// scannedHashWindow its stride is a multiple of keepScannedHeight's stride so
+// persisted anchors stay preserved across restarts and prunes.
+func keepPersistedAnchor(h, upperBound, birthday uint32) bool {
+	if upperBound == 0 || h >= upperBound {
+		return false
+	}
+	if h == birthday || h == 0 {
+		return true
+	}
+	d := upperBound - h
+	if d <= persistedDenseAnchorCount {
+		return true
+	}
+	stride := uint32(1)
+	for stride <= d/8 {
+		if stride >= 1<<30 {
+			break
+		}
+		stride <<= 1
+	}
+	return h%stride == 0
+}
 
 func (s *scannerService) recordScannedHash(height uint32, hash chainhash.Hash) {
 	s.mu.Lock()
@@ -151,33 +249,95 @@ func (s *scannerService) recordScannedHash(height uint32, hash chainhash.Hash) {
 	if s.scannedHashes == nil {
 		s.scannedHashes = make(map[uint32]chainhash.Hash)
 	}
+	// If height already has a different hash, discard everything at or above
+	// height so scannedHashes never mixes anchors from two branches.
+	if existing, ok := s.scannedHashes[height]; ok && !existing.IsEqual(&hash) {
+		for h := range s.scannedHashes {
+			if h >= height {
+				delete(s.scannedHashes, h)
+			}
+		}
+		s.maxScannedHeight = height
+	}
 	s.scannedHashes[height] = hash
 	if height > s.maxScannedHeight {
 		s.maxScannedHeight = height
 	}
-	if len(s.scannedHashes) > scannedHashWindow && s.maxScannedHeight >= scannedHashWindow {
-		cutoff := s.maxScannedHeight - scannedHashWindow
+	if len(s.scannedHashes) >= scannedHashPruneThreshold &&
+		len(s.scannedHashes) >= s.lastPruneLen+scannedHashPruneStep {
 		for h := range s.scannedHashes {
-			if h < cutoff {
+			if !keepScannedHeight(h, s.maxScannedHeight, s.birthdayHeight) {
 				delete(s.scannedHashes, h)
 			}
 		}
+		s.lastPruneLen = len(s.scannedHashes)
 	}
 }
 
 func (s *scannerService) discardScannedHashesFrom(height uint32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var maxRemaining uint32
 	for h := range s.scannedHashes {
 		if h >= height {
 			delete(s.scannedHashes, h)
+		} else if h > maxRemaining {
+			maxRemaining = h
 		}
 	}
-	if height == 0 {
-		s.maxScannedHeight = 0
-	} else if s.maxScannedHeight >= height {
-		s.maxScannedHeight = height - 1
+	s.maxScannedHeight = maxRemaining
+	s.lastPruneLen = len(s.scannedHashes)
+}
+
+// AnchorsBelow returns a compact, height-ascending slice of kept block anchors
+// strictly below height, suitable for persisting in checkpoints.json. When a
+// higher watch sits above height, scannedHashes belongs to that higher frontier
+// rather than height's branch, so nil is returned to avoid cross-branch mixing.
+func (s *scannerService) AnchorsBelow(height uint32) []BlockAnchor {
+	if height == 0 || s.requestsQueue.hasRequestAbove(height) {
+		return nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.scannedHashes) == 0 {
+		return nil
+	}
+	candidates := make([]BlockAnchor, 0, len(s.scannedHashes))
+	for h, hash := range s.scannedHashes {
+		if h < height {
+			candidates = append(candidates, BlockAnchor{Height: h, Hash: hash})
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].Height < candidates[j].Height })
+	if len(candidates) <= maxUnthinnedAnchors {
+		return candidates
+	}
+	out := make([]BlockAnchor, 0, maxUnthinnedAnchors)
+	for _, a := range candidates {
+		if keepPersistedAnchor(a.Height, height, s.birthdayHeight) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func (s *scannerService) anchorsInRange(minHeight, upperBound uint32) []BlockAnchor {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.scannedHashes) == 0 || upperBound == 0 {
+		return nil
+	}
+	out := make([]BlockAnchor, 0, len(s.scannedHashes))
+	for h, hash := range s.scannedHashes {
+		if h >= minHeight && h < upperBound {
+			out = append(out, BlockAnchor{Height: h, Hash: hash})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Height < out[j].Height })
+	return out
 }
 
 // HashAtHeight returns the block hash this scanner most recently scanned at
@@ -522,10 +682,6 @@ func (s *scannerService) requestsManager(ch chan<- Report, quitCh <-chan struct{
 	}
 }
 
-// reorgRollbackHorizon bounds how far back a reorg's fork point is looked for, and is how far a
-// scan rolls back when the node no longer knows the orphaned branch.
-const reorgRollbackHorizon = 1000
-
 // activeChainReader answers from the node itself, never a cache, whether a block is on its active
 // chain (the production headers repository does; elements/header_repo.go).
 type activeChainReader interface {
@@ -545,10 +701,12 @@ func (s *scannerService) forgetHeights() {
 
 // resumeAfterReorg is the first height to scan again after the block `last`, scanned at
 // nextHeight-1, left the node's chain: the height after the newest ancestor of `last` that is
-// on the node's active chain. Whether a block is on it is asked of the node itself: the cached
-// height-to-hash answers every scanner shares can still name an orphaned block for a few seconds
-// after a reorg, and taking such a block for the fork point would leave the new branch's blocks
-// below it unscanned. A reorg also clears those answers for every scanner.
+// on the node's active chain (or, when the node cannot name the orphaned branch, the height
+// after the highest still-active kept block anchor, falling back to the account's birthday).
+// Whether a block is on the active chain is asked of the node itself: the cached height-to-hash
+// answers every scanner shares can still name an orphaned block for a few seconds after a reorg,
+// and taking such a block for the fork point would leave the new branch's blocks below it
+// unscanned. A reorg also clears those answers for every scanner.
 func (s *scannerService) resumeAfterReorg(last *chainhash.Hash, nextHeight uint32) uint32 {
 	return s.resumeAfterReorgWithContext(s.context(), last, nextHeight)
 }
@@ -556,117 +714,219 @@ func (s *scannerService) resumeAfterReorg(last *chainhash.Hash, nextHeight uint3
 func (s *scannerService) resumeAfterReorgWithContext(ctx context.Context, last *chainhash.Hash, nextHeight uint32) uint32 {
 	rollback, _, _, _, err := s.walkBackReorg(ctx, last, nextHeight)
 	if err != nil {
-		if nextHeight > reorgRollbackHorizon {
-			return nextHeight - reorgRollbackHorizon
-		}
-		return 0
+		// Fail closed on transient errors: do not guess a fixed rollback depth.
+		return nextHeight
 	}
 	return rollback
 }
 
+func (s *scannerService) isAnchorOnActiveChain(ctx context.Context, anchor BlockAnchor) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if ac, ok := s.headerDB.(activeChainReader); ok {
+		height, _, onChain, err := ac.BlockOnActiveChain(ctx, anchor.Hash)
+		if err != nil {
+			if errors.Is(err, repository.ErrBlockNotFound) {
+				return false, nil
+			}
+			return false, err
+		}
+		return onChain && height == anchor.Height, nil
+	}
+	activeHash, err := s.headerDB.GetBlockHashByHeight(ctx, anchor.Height)
+	if err != nil {
+		if errors.Is(err, repository.ErrBlockNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return activeHash != nil && activeHash.IsEqual(&anchor.Hash), nil
+}
+
+// fallbackFromAnchors finds the highest kept anchor strictly below upperBound
+// that is still on the active chain. When no kept anchor is active, it falls
+// back to birthdayFloor unless birthdayFloor itself has been proven orphaned
+// (either by the header walk reaching <= birthdayFloor or by an orphaned kept
+// anchor at or below birthdayFloor), in which case it falls back to genesis (0).
+// Never falls back to a fixed depth. Transient RPC or context errors fail closed
+// and are returned directly.
+func (s *scannerService) fallbackFromAnchors(
+	ctx context.Context, upperBound, birthdayFloor uint32, useAnchors bool,
+) (uint32, uint32, *chainhash.Hash, bool, error) {
+	var anchors []BlockAnchor
+	if useAnchors {
+		anchors = s.anchorsInRange(0, upperBound)
+	}
+	lo, hi := 0, len(anchors)-1
+	best := -1
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		onChain, err := s.isAnchorOnActiveChain(ctx, anchors[mid])
+		if err != nil {
+			return 0, 0, nil, false, err
+		}
+		if onChain {
+			best = mid
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if best >= 0 {
+		a := anchors[best]
+		cp := a.Hash
+		return a.Height + 1, a.Height, &cp, true, nil
+	}
+	if birthdayFloor > 0 && upperBound > birthdayFloor &&
+		(len(anchors) == 0 || anchors[0].Height > birthdayFloor) {
+		return birthdayFloor, birthdayFloor - 1, nil, true, nil
+	}
+	return 0, 0, nil, true, nil
+}
+
 // walkBackReorg checks whether `last` (the block scanned at nextHeight-1) is still
-// on the node's active chain, and if orphaned walks back along parent headers to
-// locate the fork point. Returns:
+// on the node's active chain, and if orphaned walks back along parent headers with
+// no fixed depth cutoff until the true active-chain ancestor (or genesis) is found,
+// even if the fork lies below the account's birthday (transactions for a recently
+// created account can be re-mined below its birthday on the replacement branch).
+// When the node cannot name the orphaned branch or returns a malformed/cyclic header,
+// it falls back to the highest still-active kept block anchor, or the account's
+// birthday (or genesis if birthday itself is proven orphaned).
+// Returns:
 //   - rollback: first height to rescan (forkHeight+1, or 0 at genesis)
-//   - forkHeight: highest common ancestor height still on the active chain
-//   - forkHash: hash of forkHeight on the active chain (nil on horizon fallback)
+//   - forkHeight: highest common ancestor height still on the active chain (or birthday-1 / 0)
+//   - forkHash: hash of forkHeight on the active chain (nil on birthday/genesis fallback)
 //   - isReorg: true when `last` is confirmed off the active chain
 //   - err: non-nil only on transient RPC/context errors (never ErrBlockNotFound)
 func (s *scannerService) walkBackReorg(
 	ctx context.Context, last *chainhash.Hash, nextHeight uint32,
 ) (rollback uint32, forkHeight uint32, forkHash *chainhash.Hash, isReorg bool, err error) {
 	s.forgetHeights()
-	fallback := uint32(0) // unsigned: a chain shorter than the horizon rolls back to genesis
-	if nextHeight > reorgRollbackHorizon {
-		fallback = nextHeight - reorgRollbackHorizon
+	if nextHeight == 0 {
+		return 0, 0, nil, false, nil
+	}
+	// scannedHashes belongs to the established highest frontier. When a higher
+	// watch sits above nextHeight, this walk is for a lower catch-up watch that
+	// may be on a different branch, so do not consult the frontier's anchors.
+	useAnchors := !s.requestsQueue.hasRequestAbove(nextHeight)
+	birthdayFloor := s.birthday()
+	if birthdayFloor > nextHeight {
+		birthdayFloor = nextHeight
+	}
+	if last == nil {
+		return s.fallbackFromAnchors(ctx, nextHeight-1, birthdayFloor, useAnchors)
 	}
 
+	var zeroHash chainhash.Hash
 	h := *last
 	var prevHeight uint32
 	hasPrevHeight := false
 	lowestProvenOrphan := nextHeight
-	fallbackFrom := func(bound uint32) (uint32, uint32) {
-		fb := fallback
-		if bound < nextHeight {
-			if bound > reorgRollbackHorizon {
-				if cand := bound - reorgRollbackHorizon; cand < fb {
-					fb = cand
-				}
-			} else {
-				fb = 0
-			}
+	markFirstOrphan := func() {
+		if nextHeight-1 < lowestProvenOrphan {
+			lowestProvenOrphan = nextHeight - 1
 		}
-		fbFork := uint32(0)
-		if fb > 0 {
-			fbFork = fb - 1
-		}
-		return fb, fbFork
 	}
+
 	if ac, ok := s.headerDB.(activeChainReader); ok {
-		for i := 0; i <= reorgRollbackHorizon; i++ {
+		for step := uint32(0); ; step++ {
+			if cerr := ctx.Err(); cerr != nil {
+				return 0, 0, nil, false, cerr
+			}
 			height, prev, onChain, aerr := ac.BlockOnActiveChain(ctx, h)
 			if aerr != nil {
 				if errors.Is(aerr, repository.ErrBlockNotFound) {
-					fb, fbFork := fallbackFrom(lowestProvenOrphan)
-					return fb, fbFork, nil, true, nil
+					if step == 0 {
+						markFirstOrphan()
+					}
+					return s.fallbackFromAnchors(ctx, lowestProvenOrphan, birthdayFloor, useAnchors)
 				}
 				return 0, 0, nil, false, aerr
 			}
 			if hasPrevHeight && height >= prevHeight {
-				fb, fbFork := fallbackFrom(lowestProvenOrphan)
-				return fb, fbFork, nil, true, nil
+				return s.fallbackFromAnchors(ctx, lowestProvenOrphan, birthdayFloor, useAnchors)
 			}
-			prevHeight, hasPrevHeight = height, true
 			if onChain {
-				if i == 0 && height+1 >= nextHeight {
+				if step == 0 && height == nextHeight-1 {
 					cp := h
-					return height + 1, height, &cp, false, nil
+					return nextHeight, height, &cp, false, nil
+				}
+				if height >= nextHeight {
+					if step == 0 {
+						markFirstOrphan()
+					}
+					return s.fallbackFromAnchors(ctx, lowestProvenOrphan, birthdayFloor, useAnchors)
 				}
 				cp := h
 				return height + 1, height, &cp, true, nil
 			}
+			if step == 0 && height >= nextHeight {
+				markFirstOrphan()
+				return s.fallbackFromAnchors(ctx, lowestProvenOrphan, birthdayFloor, useAnchors)
+			}
+			prevHeight, hasPrevHeight = height, true
 			if height < lowestProvenOrphan {
 				lowestProvenOrphan = height
 			}
-			if prev == nil || height == 0 {
+			if height == 0 {
 				return 0, 0, nil, true, nil
+			}
+			if prev == nil || prev.IsEqual(&zeroHash) || prev.IsEqual(&h) {
+				return s.fallbackFromAnchors(ctx, lowestProvenOrphan, birthdayFloor, useAnchors)
 			}
 			h = *prev
 		}
-		fb, fbFork := fallbackFrom(lowestProvenOrphan)
-		return fb, fbFork, nil, true, nil
 	}
-	// a headers repository that cannot say: the walk compares with its height lookup
-	for i := 0; i <= reorgRollbackHorizon; i++ {
+
+	// A headers repository that cannot report active-chain membership directly:
+	// walk parent headers and compare each height with GetBlockHashByHeight.
+	for step := uint32(0); ; step++ {
+		if cerr := ctx.Err(); cerr != nil {
+			return 0, 0, nil, false, cerr
+		}
 		hdr, herr := s.headerDB.GetBlockHeader(ctx, h)
 		if herr != nil {
 			if errors.Is(herr, repository.ErrBlockNotFound) {
-				fb, fbFork := fallbackFrom(lowestProvenOrphan)
-				return fb, fbFork, nil, true, nil
+				if step == 0 {
+					markFirstOrphan()
+				}
+				return s.fallbackFromAnchors(ctx, lowestProvenOrphan, birthdayFloor, useAnchors)
 			}
 			return 0, 0, nil, false, herr
 		}
 		if hdr == nil {
-			fb, fbFork := fallbackFrom(lowestProvenOrphan)
-			return fb, fbFork, nil, true, nil
+			if step == 0 {
+				markFirstOrphan()
+			}
+			return s.fallbackFromAnchors(ctx, lowestProvenOrphan, birthdayFloor, useAnchors)
 		}
 		if hasPrevHeight && hdr.Height >= prevHeight {
-			fb, fbFork := fallbackFrom(lowestProvenOrphan)
-			return fb, fbFork, nil, true, nil
+			return s.fallbackFromAnchors(ctx, lowestProvenOrphan, birthdayFloor, useAnchors)
 		}
-		prevHeight, hasPrevHeight = hdr.Height, true
 		onChain, cerr := s.headerDB.GetBlockHashByHeight(ctx, hdr.Height)
 		if cerr != nil && !errors.Is(cerr, repository.ErrBlockNotFound) {
 			return 0, 0, nil, false, cerr
 		}
-		if cerr == nil && onChain.IsEqual(&h) {
-			if i == 0 && hdr.Height+1 >= nextHeight {
+		if cerr == nil && onChain != nil && onChain.IsEqual(&h) {
+			if step == 0 && hdr.Height == nextHeight-1 {
 				cp := h
-				return hdr.Height + 1, hdr.Height, &cp, false, nil
+				return nextHeight, hdr.Height, &cp, false, nil
+			}
+			if hdr.Height >= nextHeight {
+				if step == 0 {
+					markFirstOrphan()
+				}
+				return s.fallbackFromAnchors(ctx, lowestProvenOrphan, birthdayFloor, useAnchors)
 			}
 			cp := h
 			return hdr.Height + 1, hdr.Height, &cp, true, nil
 		}
+		if step == 0 && hdr.Height >= nextHeight {
+			markFirstOrphan()
+			return s.fallbackFromAnchors(ctx, lowestProvenOrphan, birthdayFloor, useAnchors)
+		}
+		prevHeight, hasPrevHeight = hdr.Height, true
 		if hdr.Height < lowestProvenOrphan {
 			lowestProvenOrphan = hdr.Height
 		}
@@ -674,14 +934,38 @@ func (s *scannerService) walkBackReorg(
 			return 0, 0, nil, true, nil
 		}
 		prev, perr := chainhash.NewHash(hdr.PrevBlockHash)
-		if perr != nil {
-			fb, fbFork := fallbackFrom(lowestProvenOrphan)
-			return fb, fbFork, nil, true, nil
+		if perr != nil || prev.IsEqual(&zeroHash) || prev.IsEqual(&h) {
+			return s.fallbackFromAnchors(ctx, lowestProvenOrphan, birthdayFloor, useAnchors)
 		}
 		h = *prev
 	}
-	fb, fbFork := fallbackFrom(lowestProvenOrphan)
-	return fb, fbFork, nil, true, nil
+}
+
+// expandReorgForHigherWatches walks back any higher queued watches carrying an
+// unresolved LastBlockHash strictly above rollback so a reorg detected on a
+// lower catch-up pass (e.g. branch B -> C) never overwrites a higher watch's
+// older branch identity (e.g. branch A forked much deeper) without first
+// resolving its true fork point.
+func (s *scannerService) expandReorgForHigherWatches(
+	ctx context.Context,
+	rollback, forkHeight uint32, forkHash *chainhash.Hash,
+	orphanedHeight uint32, orphanedHash *chainhash.Hash,
+) (uint32, uint32, *chainhash.Hash, uint32, *chainhash.Hash, error) {
+	tips := s.requestsQueue.higherAnchoredTips(rollback)
+	for _, tip := range tips {
+		rb, fh, fHash, isReorg, err := s.walkBackReorg(ctx, tip.lastHash, tip.startHeight)
+		if err != nil {
+			return 0, 0, nil, 0, nil, err
+		}
+		if isReorg && rb < rollback {
+			rollback = rb
+			forkHeight = fh
+			forkHash = fHash
+			orphanedHeight = tip.startHeight
+			orphanedHash = tip.lastHash
+		}
+	}
+	return rollback, forkHeight, forkHash, orphanedHeight, orphanedHash, nil
 }
 
 // catchUp bounds how many scanners read blocks at once while they are more than catchUpLag
@@ -762,13 +1046,12 @@ func (s *scannerService) requestWorkerWithContext(
 			// linked to the one before it
 			lastHash = req.LastBlockHash
 		case herr == nil || errors.Is(herr, repository.ErrBlockNotFound):
-			// the remembered block was orphaned (hash differs) or the chain shrank past it: a
+			// The remembered block was orphaned (hash differs) or the chain shrank past it: a
 			// reorg (anchoring supremacy: a Bitcoin reorg always wins, and this chain follows it).
 			// The scan resumes at the block after the last one the orphaned branch shares with
-			// the node's chain, found by walking that branch's headers back. A fixed rollback of
-			// reorgRollbackHorizon blocks made each one-block reorg cost every account a thousand
-			// blocks; that horizon stays only as the bound of the walk, and as the fallback when
-			// the node no longer knows the orphaned branch.
+			// the node's chain, found by walking that branch's headers back with no fixed depth
+			// cutoff; when the node no longer knows the orphaned branch, it resumes from the
+			// highest still-active kept block anchor or the account's birthday.
 			orphanedHeight := nextHeight
 			orphanedHash := req.LastBlockHash
 			rollback, forkHeight, forkHash, isReorg, walkErr := s.walkBackReorg(ctx, orphanedHash, orphanedHeight)
@@ -779,20 +1062,27 @@ func (s *scannerService) requestWorkerWithContext(
 				lastHash = req.LastBlockHash
 				break
 			}
+			rollback, forkHeight, forkHash, orphanedHeight, orphanedHash, walkErr = s.expandReorgForHigherWatches(
+				ctx, rollback, forkHeight, forkHash, orphanedHeight, orphanedHash,
+			)
+			if walkErr != nil {
+				return walkErr
+			}
 			log.Warnf("scanner %s: block %d it last scanned is no longer on the chain (a reorg, fork height %d): scanning again from %d",
 				s.name, orphanedHeight-1, forkHeight, rollback)
 			reorgHook := s.reorgHook()
 			if reorgHook != nil {
 				// Register pending rollback BEFORE rewinding the queue so a concurrent
-				// checkpoint save cannot observe the rewound active fork hash first.
-				reorgHook(orphanedHeight, orphanedHash)
+				// checkpoint save cannot observe the rewound active fork hash first and
+				// concurrent watches clamp to rollback immediately.
+				reorgHook(orphanedHeight, orphanedHash, rollback)
 			}
 			s.discardScannedHashesFrom(rollback)
 			s.requestsQueue.rollbackTo(rollback, forkHash)
 			nextHeight = rollback
 			lastHash = forkHash
 			if hook := s.reportHook(); hook != nil {
-				hook(rollback)
+				hook(rollback, forkHash)
 			}
 			var reorgDone chan struct{}
 			if reorgHook != nil {
@@ -823,12 +1113,33 @@ func (s *scannerService) requestWorkerWithContext(
 	}
 
 	// Nothing to scan yet: this request is ahead of the node's live tip (e.g. the
-	// chain shrank below it after a reorg). Wait for the tip to advance instead of
-	// busy-looping on a request that cannot make progress.
+	// chain shrank below it after a reorg, or we are caught up at chainTip+1).
+	// Before sleeping, validate any queued anchored watch at StartHeight > chainTip.Height
+	// (including equal-tip watches at chainTip.Height+1 whose hash disagrees with our
+	// verified tip) so a shrunk-tip or equal-tip reorg is detected immediately rather
+	// than waiting for the chain to regrow.
 	if nextHeight > chainTip.Height {
-		s.markHealthy()
-		s.sleep(quitCh, s.caughtUpDelay())
-		return nil
+		var verifiedTipHash *chainhash.Hash
+		if nextHeight == chainTip.Height+1 && lastHash != nil {
+			verifiedTipHash = lastHash
+		}
+		rolledBack, stopped, herr := s.checkHigherAnchoredWatchesAtTip(
+			ctx, quitCh, chainTip, verifiedTipHash, &nextHeight, &lastHash, &nextBatch, reportsChan,
+		)
+		if herr != nil {
+			return herr
+		}
+		if stopped {
+			return nil
+		}
+		if rolledBack {
+			startHeight = nextHeight
+		}
+		if nextHeight > chainTip.Height {
+			s.markHealthy()
+			s.sleep(quitCh, s.caughtUpDelay())
+			return nil
+		}
 	}
 
 	// a pass is linked from the block below its start: the one the request remembers, or else
@@ -894,7 +1205,112 @@ func (s *scannerService) requestWorkerWithContext(
 		}
 	}
 
+	// If this pass reached the current chain tip while a higher or equal-tip
+	// anchored watch still waits at StartHeight > chainTip.Height (e.g. the
+	// chain shrank or reorganized at the same height while a lower watch was
+	// catching up), validate those watches now so the reorg is detected
+	// immediately rather than waiting for the chain to regrow.
+	if nextHeight > chainTip.Height {
+		var verifiedTipHash *chainhash.Hash
+		if nextHeight == chainTip.Height+1 && lastHash != nil {
+			verifiedTipHash = lastHash
+		}
+		_, _, herr := s.checkHigherAnchoredWatchesAtTip(
+			ctx, quitCh, chainTip, verifiedTipHash, &nextHeight, &lastHash, &nextBatch, reportsChan,
+		)
+		if herr != nil {
+			return herr
+		}
+	}
+
 	return nil
+}
+
+// checkHigherAnchoredWatchesAtTip validates queued anchored watches with
+// StartHeight > chainTip.Height, skipping any watch at chainTip.Height+1 whose
+// LastBlockHash already matches verifiedTipHash. When any watch is orphaned, it
+// triggers a coordinated rollback, emits IsReorg, and updates *nextHeight and
+// *lastHash to the rollback point.
+func (s *scannerService) checkHigherAnchoredWatchesAtTip(
+	ctx context.Context, quitCh <-chan struct{},
+	chainTip *block.Header, verifiedTipHash *chainhash.Hash,
+	nextHeight *uint32, lastHash **chainhash.Hash, nextBatch *[]*ScanRequest,
+	reportsChan chan<- Report,
+) (rolledBack bool, stopped bool, err error) {
+	tips := s.requestsQueue.higherAnchoredTips(chainTip.Height)
+	if len(tips) == 0 {
+		return false, false, nil
+	}
+	var hasReorg bool
+	var rollback, forkHeight, orphanedHeight uint32
+	var forkHash, orphanedHash *chainhash.Hash
+	for _, tip := range tips {
+		if tip.startHeight == chainTip.Height+1 && verifiedTipHash != nil && tip.lastHash.IsEqual(verifiedTipHash) {
+			continue
+		}
+		rb, fh, fHash, isReorg, werr := s.walkBackReorg(ctx, tip.lastHash, tip.startHeight)
+		if werr != nil {
+			return false, false, werr
+		}
+		if isReorg && (!hasReorg || rb < rollback) {
+			hasReorg = true
+			rollback = rb
+			forkHeight = fh
+			forkHash = fHash
+			orphanedHeight = tip.startHeight
+			orphanedHash = tip.lastHash
+		}
+	}
+	if !hasReorg {
+		return false, false, nil
+	}
+	rollback, forkHeight, forkHash, orphanedHeight, orphanedHash, err = s.expandReorgForHigherWatches(
+		ctx, rollback, forkHeight, forkHash, orphanedHeight, orphanedHash,
+	)
+	if err != nil {
+		return false, false, err
+	}
+	log.Warnf("scanner %s: higher watch block %d is no longer on chain at tip %d (a reorg, fork height %d): scanning again from %d",
+		s.name, orphanedHeight-1, chainTip.Height, forkHeight, rollback)
+	reorgHook := s.reorgHook()
+	if reorgHook != nil {
+		reorgHook(orphanedHeight, orphanedHash, rollback)
+	}
+	s.discardScannedHashesFrom(rollback)
+	for _, b := range *nextBatch {
+		b.StartHeight = rollback
+		b.LastBlockHash = forkHash
+	}
+	s.requestsQueue.rollbackTo(rollback, forkHash)
+	*nextHeight = rollback
+	*lastHash = forkHash
+	if hook := s.reportHook(); hook != nil {
+		hook(rollback, forkHash)
+	}
+	var reorgDone chan struct{}
+	if reorgHook != nil {
+		reorgDone = make(chan struct{})
+	}
+	select {
+	case reportsChan <- Report{
+		IsReorg:         true,
+		ReorgForkHeight: forkHeight,
+		RollbackHeight:  rollback,
+		OrphanedHeight:  orphanedHeight,
+		OrphanedHash:    orphanedHash,
+		ReorgDone:       reorgDone,
+	}:
+	case <-quitCh:
+		return true, true, nil
+	}
+	if reorgDone != nil {
+		select {
+		case <-reorgDone:
+		case <-quitCh:
+			return true, true, nil
+		}
+	}
+	return true, false, nil
 }
 
 // errStopPass ends a pass without an error: the chain shrank below the next height.
@@ -914,17 +1330,17 @@ func (s *scannerService) scanOne(
 	var hasReorg bool
 	var reorgRollback, reorgFork uint32
 	var reorgForkHash, reorgOrphanedHash *chainhash.Hash
-	dequeued := s.requestsQueue.dequeueAtHeight(*nextHeight)
-	for idx, r := range dequeued {
+	dequeued, hasConflict := s.requestsQueue.dequeueAtHeightForReconcile(*nextHeight, *lastHash)
+	var reorgReqs []*ScanRequest
+	var regularReqs []*ScanRequest
+	for _, r := range dequeued {
 		if r.LastBlockHash != nil && *lastHash != nil && !r.LastBlockHash.IsEqual(*lastHash) {
 			rb, fh, fHash, isReorg, werr := s.walkBackReorg(ctx, r.LastBlockHash, *nextHeight)
 			if werr != nil {
-				for _, rem := range dequeued[idx:] {
-					s.requestsQueue.enqueue(rem)
-				}
+				s.requestsQueue.restoreReconciled(dequeued)
 				return werr
 			}
-			if isReorg && rb < *nextHeight {
+			if isReorg && rb <= *nextHeight {
 				if !hasReorg || rb < reorgRollback {
 					hasReorg = true
 					reorgRollback = rb
@@ -932,30 +1348,45 @@ func (s *scannerService) scanOne(
 					reorgForkHash = fHash
 					reorgOrphanedHash = r.LastBlockHash
 				}
-				r.StartHeight = rb
-				r.LastBlockHash = fHash
-				s.requestsQueue.enqueue(r)
+				reorgReqs = append(reorgReqs, r)
 				continue
 			}
 		}
-		*nextBatch = append(*nextBatch, r)
+		regularReqs = append(regularReqs, r)
 	}
 	if hasReorg {
 		orphanedHeight := *nextHeight
+		var expandErr error
+		reorgRollback, reorgFork, reorgForkHash, orphanedHeight, reorgOrphanedHash, expandErr = s.expandReorgForHigherWatches(
+			ctx, reorgRollback, reorgFork, reorgForkHash, orphanedHeight, reorgOrphanedHash,
+		)
+		if expandErr != nil {
+			s.requestsQueue.restoreReconciled(dequeued)
+			return expandErr
+		}
 		reorgHook := s.reorgHook()
 		if reorgHook != nil {
-			reorgHook(orphanedHeight, reorgOrphanedHash)
+			reorgHook(orphanedHeight, reorgOrphanedHash, reorgRollback)
 		}
+		for _, r := range reorgReqs {
+			r.StartHeight = reorgRollback
+			r.LastBlockHash = reorgForkHash
+			s.requestsQueue.enqueue(r)
+		}
+		*nextBatch = append(*nextBatch, regularReqs...)
 		s.discardScannedHashesFrom(reorgRollback)
 		for _, b := range *nextBatch {
 			b.StartHeight = reorgRollback
 			b.LastBlockHash = reorgForkHash
 		}
 		s.requestsQueue.rollbackTo(reorgRollback, reorgForkHash)
+		if hasConflict {
+			s.requestsQueue.clearReconciling()
+		}
 		*nextHeight = reorgRollback
 		*lastHash = reorgForkHash
 		if hook := s.reportHook(); hook != nil {
-			hook(reorgRollback)
+			hook(reorgRollback, reorgForkHash)
 		}
 		var reorgDone chan struct{}
 		if reorgHook != nil {
@@ -982,6 +1413,15 @@ func (s *scannerService) scanOne(
 		}
 		return errStopPass
 	}
+	if hasConflict {
+		s.requestsQueue.clearReconciling()
+	}
+	*nextBatch = append(*nextBatch, regularReqs...)
+	// Check whether any higher watch is still waiting ahead of this pass BEFORE
+	// matching/rewatching adds requests at *nextHeight+1. A behind-the-frontier
+	// catch-up pass must not overwrite the frontier's anchor history in
+	// scannedHashes until it reaches and reconciles with those higher watches.
+	behindFrontier := s.requestsQueue.hasRequestAbove(*nextHeight)
 
 	itemsBytes := make([][]byte, len(*nextBatch))
 	for i, req := range *nextBatch {
@@ -1044,7 +1484,7 @@ func (s *scannerService) scanOne(
 		hook := s.reportHook()
 		for _, report := range reports {
 			if hook != nil {
-				hook(report.BlockHeight)
+				hook(report.BlockHeight, *lastHash)
 			}
 			// send the report to the output channel; keep matched requests in
 			// *nextBatch until every report for the block has been handed off so
@@ -1078,7 +1518,9 @@ func (s *scannerService) scanOne(
 	}
 
 	// the block is scanned for every request in the batch
-	s.recordScannedHash(*nextHeight, *blockHash)
+	if !behindFrontier {
+		s.recordScannedHash(*nextHeight, *blockHash)
+	}
 	*lastHash = blockHash
 	*nextHeight++
 	s.requestsQueue.setInFlightWithHash(*nextHeight+1, blockHash)

@@ -51,6 +51,11 @@ type reorgEvent struct {
 	orphanedHash   string
 }
 
+type reportWatermark struct {
+	height   uint32
+	prevHash string
+}
+
 type scannerService struct {
 	recoveryBarrier     chan chan bool
 	recoveryAck         chan bool
@@ -61,10 +66,12 @@ type scannerService struct {
 	startingBlockHeight uint32
 	// resumeFrom is where every watch starts after a restart: the account's saved height
 	// less the margin (or its birth when it has none), or forkHeight+1 after an offline reorg.
-	resumeFrom       uint32
-	resumeLastHash   *chainhash.Hash
-	hasStartupReorg  bool
-	reorgChecked     bool
+	resumeFrom          uint32
+	resumeLastHash      *chainhash.Hash
+	hasStartupReorg     bool
+	deferredReorgCheck  bool
+	belowBirthdayRescan bool
+	reorgChecked        bool
 	startupReorg     *reorgEvent
 	reorgHandler     func() func(context.Context, string, uint64) error
 	reconcileHandler func() func(context.Context, string, uint64) error
@@ -81,12 +88,12 @@ type scannerService struct {
 	// this account so checkpoints never advance past an unpersisted coin report
 	// or overwrite an orphaned checkpoint before rollback commits.
 	ackMu                sync.Mutex
-	queuedReports        []uint32
+	queuedReports        []reportWatermark
 	hasActiveReport      bool
-	activeReportHeight   uint32
-	pendingUtxos         []uint32
+	activeReport         reportWatermark
+	pendingUtxos         []reportWatermark
 	hasFailedHeight      bool
-	failedHeight         uint32
+	failedReport         reportWatermark
 	pendingReorg         bool
 	pendingReorgOrphaned checkpoint
 	reorgGen             uint64
@@ -125,6 +132,8 @@ func newScannerSvc(
 		resumeFrom:          plan.resumeHeight,
 		resumeLastHash:      plan.lastBlockHash,
 		hasStartupReorg:     plan.hasStartupReorg,
+		deferredReorgCheck:  plan.deferred,
+		belowBirthdayRescan: plan.belowBirthday || (plan.hasStartupReorg && (startingBlockHeight == 0 || plan.resumeHeight < startingBlockHeight)),
 		reorgChecked:        plan.reorgChecked,
 		reorgHandler:        reorgHandler,
 		reconcileHandler:    reconcileHandler,
@@ -146,8 +155,10 @@ func newScannerSvc(
 		scannerSvc.pendingReorg = true
 		scannerSvc.reorgGen = 1
 		scannerSvc.pendingReorgOrphaned = checkpoint{
-			Height: plan.orphanedHeight,
-			Hash:   plan.orphanedHash,
+			Height:        plan.orphanedHeight,
+			Hash:          plan.orphanedHash,
+			Anchors:       plan.orphanedAnchors,
+			BelowBirthday: plan.orphanedBelowBirthday,
 		}
 	} else if hasReconcile {
 		// Hold checkpoint persistence and recovery watermarks until startup orphan
@@ -159,11 +170,19 @@ func newScannerSvc(
 	if n, ok := scannerSvc.svc.(interface{ SetName(string) }); ok {
 		n.SetName(accountName)
 	}
-	if h, ok := scannerSvc.svc.(interface{ SetReportHook(func(uint32)) }); ok {
+	if b, ok := scannerSvc.svc.(interface{ SetBirthday(uint32) }); ok && startingBlockHeight > 0 {
+		b.SetBirthday(startingBlockHeight)
+	}
+	if sa, ok := scannerSvc.svc.(interface{ SeedAnchors([]scanner.BlockAnchor) }); ok && len(plan.seedAnchors) > 0 {
+		sa.SeedAnchors(plan.seedAnchors)
+	}
+	if h, ok := scannerSvc.svc.(interface {
+		SetReportHook(func(uint32, *chainhash.Hash))
+	}); ok {
 		h.SetReportHook(scannerSvc.recordQueuedReport)
 	}
 	if rh, ok := scannerSvc.svc.(interface {
-		SetReorgHook(func(uint32, *chainhash.Hash))
+		SetReorgHook(func(uint32, *chainhash.Hash, uint32))
 	}); ok {
 		rh.SetReorgHook(scannerSvc.recordPendingReorg)
 	}
@@ -233,22 +252,38 @@ func (s *scannerService) isStopped() bool {
 	}
 }
 
-func (s *scannerService) recordQueuedReport(blockHeight uint32) {
+func (s *scannerService) recordQueuedReport(blockHeight uint32, prevHash *chainhash.Hash) {
+	var hashStr string
+	if blockHeight > 0 && prevHash != nil {
+		hashStr = prevHash.String()
+	}
 	s.ackMu.Lock()
-	s.queuedReports = append(s.queuedReports, blockHeight)
+	s.queuedReports = append(s.queuedReports, reportWatermark{height: blockHeight, prevHash: hashStr})
 	s.ackMu.Unlock()
 }
 
-func (s *scannerService) recordPendingReorg(orphanedHeight uint32, orphanedHash *chainhash.Hash) {
+func (s *scannerService) recordPendingReorg(orphanedHeight uint32, orphanedHash *chainhash.Hash, rollbackHeight uint32) {
+	var anchors []checkpointAnchor
+	if orphanedHeight > 0 {
+		anchors = s.anchorsBelow(orphanedHeight)
+	}
+	belowBirth := s.isBelowBirthday(orphanedHeight)
 	s.ackMu.Lock()
 	s.pendingReorg = true
 	s.reorgGen++
 	if orphanedHeight > 0 && orphanedHash != nil {
 		s.pendingReorgOrphaned = checkpoint{
-			Height: orphanedHeight,
-			Hash:   orphanedHash.String(),
+			Height:        orphanedHeight,
+			Hash:          orphanedHash.String(),
+			Anchors:       anchors,
+			BelowBirthday: belowBirth,
 		}
 	}
+	// Update resumeFrom, resumeLastHash, and belowBirthdayRescan synchronously
+	// BEFORE the scanner rewinds the queue so concurrent WatchNewAddresses /
+	// watchAddresses / watchUtxos calls immediately see the rolled-back floor
+	// and never re-inject a stale orphaned resumeLastHash.
+	s.noteLiveReorgRollback(rollbackHeight)
 	s.ackMu.Unlock()
 }
 
@@ -257,9 +292,9 @@ func (s *scannerService) clearPendingReorg(forkHeight uint32) {
 	s.pendingReorg = false
 	s.pendingReorgOrphaned = checkpoint{}
 	s.reorgGen++
-	if s.hasFailedHeight && s.failedHeight > forkHeight {
+	if s.hasFailedHeight && s.failedReport.height > forkHeight {
 		s.hasFailedHeight = false
-		s.failedHeight = 0
+		s.failedReport = reportWatermark{}
 	}
 	s.ackMu.Unlock()
 }
@@ -285,20 +320,27 @@ func (s *scannerService) hasPendingUtxos() bool {
 	return n > 0
 }
 
-func (s *scannerService) beginReport(blockHeight uint32) {
+func (s *scannerService) beginReport(blockHeight uint32) reportWatermark {
 	s.ackMu.Lock()
+	wm := reportWatermark{height: blockHeight}
 	if len(s.queuedReports) > 0 {
+		q := s.queuedReports[0]
 		copy(s.queuedReports, s.queuedReports[1:])
 		s.queuedReports = s.queuedReports[:len(s.queuedReports)-1]
+		if q.height == blockHeight && q.prevHash != "" {
+			wm.prevHash = q.prevHash
+		}
 	}
 	s.hasActiveReport = true
-	s.activeReportHeight = blockHeight
+	s.activeReport = wm
 	s.ackMu.Unlock()
+	return wm
 }
 
 func (s *scannerService) finishReport() {
 	s.ackMu.Lock()
 	s.hasActiveReport = false
+	s.activeReport = reportWatermark{}
 	s.ackMu.Unlock()
 }
 
@@ -308,39 +350,43 @@ func (s *scannerService) acknowledgeUtxos(err error) {
 	if len(s.pendingUtxos) == 0 {
 		return
 	}
-	h := s.pendingUtxos[0]
+	wm := s.pendingUtxos[0]
 	copy(s.pendingUtxos, s.pendingUtxos[1:])
 	s.pendingUtxos = s.pendingUtxos[:len(s.pendingUtxos)-1]
 	if err != nil {
-		if !s.hasFailedHeight || h < s.failedHeight {
-			s.failedHeight = h
+		if !s.hasFailedHeight || wm.height < s.failedReport.height {
+			s.failedReport = wm
 			s.hasFailedHeight = true
+		} else if wm.height == s.failedReport.height && s.failedReport.prevHash == "" && wm.prevHash != "" {
+			s.failedReport.prevHash = wm.prevHash
 		}
 	}
 }
 
-func (s *scannerService) lowestUnackedHeight() (uint32, bool) {
+func (s *scannerService) lowestUnackedWatermark() (reportWatermark, bool) {
 	s.ackMu.Lock()
 	defer s.ackMu.Unlock()
 
-	var low uint32
+	var low reportWatermark
 	var ok bool
-	consider := func(h uint32) {
-		if !ok || h < low {
-			low, ok = h, true
+	consider := func(wm reportWatermark) {
+		if !ok || wm.height < low.height {
+			low, ok = wm, true
+		} else if wm.height == low.height && low.prevHash == "" && wm.prevHash != "" {
+			low.prevHash = wm.prevHash
 		}
 	}
 	if s.hasFailedHeight {
-		consider(s.failedHeight)
+		consider(s.failedReport)
 	}
 	if s.hasActiveReport {
-		consider(s.activeReportHeight)
+		consider(s.activeReport)
 	}
-	for _, h := range s.queuedReports {
-		consider(h)
+	for _, wm := range s.queuedReports {
+		consider(wm)
 	}
-	for _, h := range s.pendingUtxos {
-		consider(h)
+	for _, wm := range s.pendingUtxos {
+		consider(wm)
 	}
 	return low, ok
 }
@@ -359,14 +405,103 @@ func (s *scannerService) hashStringForHeight(height uint32) string {
 	return ""
 }
 
+func (s *scannerService) anchorsBelow(height uint32) []checkpointAnchor {
+	if height == 0 || s.svc == nil {
+		return nil
+	}
+	ah, ok := s.svc.(interface {
+		AnchorsBelow(uint32) []scanner.BlockAnchor
+	})
+	if !ok {
+		return nil
+	}
+	raw := ah.AnchorsBelow(height)
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]checkpointAnchor, len(raw))
+	for i, a := range raw {
+		out[i] = checkpointAnchor{Height: a.Height, Hash: a.Hash.String()}
+	}
+	return out
+}
+
+func (s *scannerService) noteLiveReorgRollback(rollbackHeight uint32) {
+	if s.lock == nil {
+		return
+	}
+	s.lock.Lock()
+	if s.startingBlockHeight > 0 && rollbackHeight < s.startingBlockHeight {
+		s.belowBirthdayRescan = true
+		if s.resumeFrom == 0 || rollbackHeight <= s.resumeFrom {
+			s.resumeFrom = rollbackHeight
+			s.resumeLastHash = nil
+		}
+	} else {
+		if s.startingBlockHeight == 0 {
+			s.belowBirthdayRescan = true
+		}
+		if rollbackHeight <= s.resumeFrom {
+			s.resumeFrom = rollbackHeight
+			s.resumeLastHash = nil
+		}
+	}
+	s.lock.Unlock()
+}
+
+// isBelowBirthday is a pure read: it reports whether a checkpoint at height is
+// still part of an active below-birthday rescan without mutating state.
+func (s *scannerService) isBelowBirthday(height uint32) bool {
+	if s.lock == nil {
+		return false
+	}
+	s.lock.RLock()
+	defer s.lock.RUnlock()
+	if !s.belowBirthdayRescan {
+		return false
+	}
+	if s.startingBlockHeight > 0 && height >= s.startingBlockHeight {
+		return false
+	}
+	return true
+}
+
+// checkpointBelowBirthday checks and clears belowBirthdayRescan only when called
+// on the non-pending-reorg checkpoint path once the scanner's real progress has
+// reached the account's birthday.
+func (s *scannerService) checkpointBelowBirthday(height uint32) bool {
+	if s.lock == nil {
+		return false
+	}
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if !s.belowBirthdayRescan {
+		return false
+	}
+	if s.startingBlockHeight > 0 && height >= s.startingBlockHeight {
+		s.belowBirthdayRescan = false
+		return false
+	}
+	return true
+}
+
 func (s *scannerService) pendingReorgCheckpointLocked() (checkpoint, bool) {
 	orph := s.pendingReorgOrphaned
 	// Never advance a saved checkpoint past an earlier failed write; on restart,
 	// startup orphan reconciliation still retracts any persisted orphaned blocks
 	// above the failed height.
-	if s.hasFailedHeight && (orph.Height == 0 || s.failedHeight < orph.Height) {
-		h := s.failedHeight
-		return checkpoint{Height: h, Hash: s.hashStringForHeight(h)}, true
+	if s.hasFailedHeight && (orph.Height == 0 || s.failedReport.height < orph.Height) {
+		wm := s.failedReport
+		hashStr := wm.prevHash
+		if hashStr == "" {
+			hashStr = s.hashStringForHeight(wm.height)
+		}
+		return checkpoint{
+			Height:        wm.height,
+			Hash:          hashStr,
+			Anchors:       s.anchorsBelow(wm.height),
+			BelowBirthday: s.isBelowBirthday(wm.height),
+		}, true
 	}
 	if orph.Height > 0 && orph.Hash != "" {
 		return orph, true
@@ -414,10 +549,12 @@ func (s *scannerService) checkpoint() (checkpoint, bool) {
 	}
 	s.ackMu.Unlock()
 
-	if unacked, hasUnacked := s.lowestUnackedHeight(); hasUnacked && unacked < low {
-		low = unacked
+	var unackedPrevHash string
+	if unacked, hasUnacked := s.lowestUnackedWatermark(); hasUnacked && unacked.height < low {
+		low = unacked.height
 		hash = nil
-		if low > 0 {
+		unackedPrevHash = unacked.prevHash
+		if low > 0 && unackedPrevHash == "" {
 			if hh, hasHash := s.svc.(interface {
 				HashAtHeight(uint32) (*chainhash.Hash, bool)
 			}); hasHash {
@@ -429,7 +566,9 @@ func (s *scannerService) checkpoint() (checkpoint, bool) {
 	}
 	var hashStr string
 	if low > 0 {
-		if hash != nil {
+		if unackedPrevHash != "" {
+			hashStr = unackedPrevHash
+		} else if hash != nil {
 			hashStr = hash.String()
 		} else if s.lock != nil {
 			s.lock.RLock()
@@ -439,7 +578,22 @@ func (s *scannerService) checkpoint() (checkpoint, bool) {
 			s.lock.RUnlock()
 		}
 	}
-	return checkpoint{Height: low, Hash: hashStr}, true
+	anchors := s.anchorsBelow(low)
+	s.ackMu.Lock()
+	if s.pendingReorg || s.reorgGen != genBefore {
+		cp, ok := s.pendingReorgCheckpointLocked()
+		s.ackMu.Unlock()
+		return cp, ok
+	}
+	belowBirth := s.checkpointBelowBirthday(low)
+	s.ackMu.Unlock()
+
+	return checkpoint{
+		Height:        low,
+		Hash:          hashStr,
+		Anchors:       anchors,
+		BelowBirthday: belowBirth,
+	}, true
 }
 
 // checkpointHeight returns the highest block height safe to persist as this
@@ -454,6 +608,10 @@ func (s *scannerService) checkpointHeight() (uint32, bool) {
 // never learns it received, or a coin it keeps offering after it was spent. It
 // gives up only when the scanner stops.
 func (s *scannerService) deliverUtxos(utxos []*domain.Utxo, blockHeight uint32) bool {
+	return s.deliverUtxosWithWatermark(utxos, reportWatermark{height: blockHeight})
+}
+
+func (s *scannerService) deliverUtxosWithWatermark(utxos []*domain.Utxo, wm reportWatermark) bool {
 	select {
 	case <-s.done:
 		return false
@@ -461,7 +619,7 @@ func (s *scannerService) deliverUtxos(utxos []*domain.Utxo, blockHeight uint32) 
 	}
 	if len(utxos) > 0 {
 		s.ackMu.Lock()
-		s.pendingUtxos = append(s.pendingUtxos, blockHeight)
+		s.pendingUtxos = append(s.pendingUtxos, wm)
 		s.ackMu.Unlock()
 	}
 	select {
@@ -519,7 +677,10 @@ func (s *scannerService) adoptBirthday(birth, resume uint32) bool {
 		return false
 	}
 	s.startingBlockHeight = birth
-	if s.hasStartupReorg {
+	if b, ok := s.svc.(interface{ SetBirthday(uint32) }); ok && birth > 0 {
+		b.SetBirthday(birth)
+	}
+	if s.hasStartupReorg || s.deferredReorgCheck || s.belowBirthdayRescan {
 		return true
 	}
 	if s.reorgChecked {
@@ -533,18 +694,22 @@ func (s *scannerService) adoptBirthday(birth, resume uint32) bool {
 	return true
 }
 
-func (s *scannerService) startFor() uint32 {
-	if s.lock != nil {
-		s.lock.RLock()
-		defer s.lock.RUnlock()
-	}
-	if s.hasStartupReorg {
+func (s *scannerService) startForLocked() uint32 {
+	if s.hasStartupReorg || s.deferredReorgCheck || s.belowBirthdayRescan {
 		return s.resumeFrom
 	}
 	if s.resumeFrom > s.startingBlockHeight {
 		return s.resumeFrom
 	}
 	return s.startingBlockHeight
+}
+
+func (s *scannerService) startFor() uint32 {
+	if s.lock != nil {
+		s.lock.RLock()
+		defer s.lock.RUnlock()
+	}
+	return s.startForLocked()
 }
 
 func (s *scannerService) initialLastBlockHash(start uint32) *chainhash.Hash {
@@ -557,15 +722,46 @@ func (s *scannerService) initialLastBlockHash(start uint32) *chainhash.Hash {
 }
 
 // watchAddresses watches addresses the account held when the wallet opened, from where the last
-// run had scanned it to (startFor).
+// run had scanned it to (startFor), computed atomically under s.lock so a concurrent live reorg
+// cannot cause a stale pre-reorg start height or orphaned resumeLastHash to be enqueued.
 func (s *scannerService) watchAddresses(addressesInfo []domain.AddressInfo) {
-	s.watchAddressesFrom(addressesInfo, s.startFor())
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.watchAddressesFromLocked(addressesInfo, s.startForLocked())
+}
+
+// watchNewAddresses computes the opening/tip/lowest-unscanned start height under
+// s.lock and watches the newly derived addresses atomically with respect to live
+// reorg rollback updates.
+func (s *scannerService) watchNewAddresses(addressesInfo []domain.AddressInfo, tip uint32, hasTip bool) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	opening := s.startForLocked()
+	start := opening
+	if hasTip && tip > checkpointMargin && tip-checkpointMargin > start {
+		start = tip - checkpointMargin
+	}
+	if s.svc != nil {
+		if p, ok := s.svc.(interface{ LowestUnscanned() (uint32, bool) }); ok {
+			if scanned, ok := p.LowestUnscanned(); ok && scanned < start {
+				start = scanned
+			}
+		}
+	}
+	if start < opening {
+		start = opening
+	}
+	s.watchAddressesFromLocked(addressesInfo, start)
 }
 
 // watchAddressesFrom watches each address not watched yet from block `start`.
 func (s *scannerService) watchAddressesFrom(addressesInfo []domain.AddressInfo, start uint32) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
+	s.watchAddressesFromLocked(addressesInfo, start)
+}
+
+func (s *scannerService) watchAddressesFromLocked(addressesInfo []domain.AddressInfo, start uint32) {
 	if s.svc == nil || s.isStopped() {
 		return
 	}
@@ -600,12 +796,18 @@ func (s *scannerService) watchAddressesFrom(addressesInfo []domain.AddressInfo, 
 
 func (s *scannerService) watchUtxos(utxos []domain.UtxoInfo) {
 	// the coins known as the wallet opens: spent before the resumed height, the last run saw it
-	s.watchUtxosFrom(utxos, s.startFor(), false)
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.watchUtxosFromLocked(utxos, s.startForLocked(), false)
 }
 
 func (s *scannerService) watchUtxosFrom(utxos []domain.UtxoInfo, start uint32, persistent bool) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
+	s.watchUtxosFromLocked(utxos, start, persistent)
+}
+
+func (s *scannerService) watchUtxosFromLocked(utxos []domain.UtxoInfo, start uint32, persistent bool) {
 	if s.svc == nil || s.isStopped() {
 		return
 	}
@@ -687,7 +889,7 @@ func (s *scannerService) handleReorgEvent(forkHeight uint32) bool {
 		// Drain every buffered UTXO batch from before the reorg before retracting
 		// stored state so an in-flight orphaned batch cannot land after rollback.
 		if s.hasPendingUtxos() {
-			if !s.deliverUtxos(nil, 0) {
+			if !s.deliverUtxosWithWatermark(nil, reportWatermark{}) {
 				return false
 			}
 			select {
@@ -758,7 +960,7 @@ func (s *scannerService) listenToReports(chReports <-chan scanner.Report) {
 		select {
 		case result := <-s.recoveryBarrier:
 			// The empty batch is an application persistence barrier, never a coin event.
-			if !s.deliverUtxos(nil, 0) {
+			if !s.deliverUtxosWithWatermark(nil, reportWatermark{}) {
 				result <- false
 				return
 			}
@@ -779,6 +981,7 @@ func (s *scannerService) listenToReports(chReports <-chan scanner.Report) {
 		}
 		if r.IsReorg {
 			s.beginReport(r.RollbackHeight)
+			s.noteLiveReorgRollback(r.RollbackHeight)
 			ok := s.handleReorgEvent(r.ReorgForkHeight)
 			if r.ReorgDone != nil {
 				close(r.ReorgDone)
@@ -790,7 +993,7 @@ func (s *scannerService) listenToReports(chReports <-chan scanner.Report) {
 			continue
 		}
 		reportHeight := r.BlockHeight
-		s.beginReport(reportHeight)
+		reportWM := s.beginReport(reportHeight)
 		time.Sleep(time.Millisecond)
 
 		if r.Transaction == nil {
@@ -835,7 +1038,7 @@ func (s *scannerService) listenToReports(chReports <-chan scanner.Report) {
 				},
 			})
 		}
-		if len(spentUtxos) > 0 && !s.deliverUtxos(spentUtxos, reportHeight) {
+		if len(spentUtxos) > 0 && !s.deliverUtxosWithWatermark(spentUtxos, reportWM) {
 			return
 		}
 
@@ -885,7 +1088,7 @@ func (s *scannerService) listenToReports(chReports <-chan scanner.Report) {
 			})
 		}
 
-		if len(newUtxos) > 0 && !s.deliverUtxos(newUtxos, reportHeight) {
+		if len(newUtxos) > 0 && !s.deliverUtxosWithWatermark(newUtxos, reportWM) {
 			return
 		}
 		s.finishReport()
