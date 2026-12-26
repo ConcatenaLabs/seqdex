@@ -979,20 +979,8 @@ func (s *service) WatchNewAddresses(
 	accountName string, birthday uint32, addressesInfo []domain.AddressInfo,
 ) {
 	scannerSvc := s.getOrCreateScanner(accountName, birthday)
-	opening := scannerSvc.startFor()
-	start := opening
-	if tip, err := s.tipHeight(); err == nil && tip > checkpointMargin && tip-checkpointMargin > start {
-		start = tip - checkpointMargin
-	}
-	if p, ok := scannerSvc.svc.(interface{ LowestUnscanned() (uint32, bool) }); ok {
-		if scanned, ok := p.LowestUnscanned(); ok && scanned < start {
-			start = scanned
-		}
-	}
-	if start < opening {
-		start = opening
-	}
-	scannerSvc.watchAddressesFrom(addressesInfo, start)
+	tip, err := s.tipHeight()
+	scannerSvc.watchNewAddresses(addressesInfo, tip, err == nil)
 }
 
 // tipHeight is the node's tip, as the scanners read it (cached for a second).

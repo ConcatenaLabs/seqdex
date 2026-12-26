@@ -93,7 +93,7 @@ type scannerService struct {
 	cancel        context.CancelFunc
 	doneCh        chan struct{}
 	onReport      func(uint32, *chainhash.Hash)
-	onReorg       func(orphanedHeight uint32, orphanedHash *chainhash.Hash)
+	onReorg       func(orphanedHeight uint32, orphanedHash *chainhash.Hash, rollbackHeight uint32)
 
 	scannedHashes    map[uint32]chainhash.Hash
 	maxScannedHeight uint32
@@ -131,15 +131,16 @@ func (s *scannerService) reportHook() func(uint32, *chainhash.Hash) {
 }
 
 // SetReorgHook registers a callback invoked before a reorg report is sent on
-// the report channel so checkpoint persistence keeps the orphaned tip until
+// the report channel and before the queue rolls back, so checkpoint persistence
+// keeps the orphaned tip and concurrent watches clamp to rollbackHeight until
 // the consumer finishes rolling back.
-func (s *scannerService) SetReorgHook(fn func(orphanedHeight uint32, orphanedHash *chainhash.Hash)) {
+func (s *scannerService) SetReorgHook(fn func(orphanedHeight uint32, orphanedHash *chainhash.Hash, rollbackHeight uint32)) {
 	s.mu.Lock()
 	s.onReorg = fn
 	s.mu.Unlock()
 }
 
-func (s *scannerService) reorgHook() func(uint32, *chainhash.Hash) {
+func (s *scannerService) reorgHook() func(uint32, *chainhash.Hash, uint32) {
 	s.mu.Lock()
 	fn := s.onReorg
 	s.mu.Unlock()
@@ -1072,8 +1073,9 @@ func (s *scannerService) requestWorkerWithContext(
 			reorgHook := s.reorgHook()
 			if reorgHook != nil {
 				// Register pending rollback BEFORE rewinding the queue so a concurrent
-				// checkpoint save cannot observe the rewound active fork hash first.
-				reorgHook(orphanedHeight, orphanedHash)
+				// checkpoint save cannot observe the rewound active fork hash first and
+				// concurrent watches clamp to rollback immediately.
+				reorgHook(orphanedHeight, orphanedHash, rollback)
 			}
 			s.discardScannedHashesFrom(rollback)
 			s.requestsQueue.rollbackTo(rollback, forkHash)
@@ -1111,12 +1113,33 @@ func (s *scannerService) requestWorkerWithContext(
 	}
 
 	// Nothing to scan yet: this request is ahead of the node's live tip (e.g. the
-	// chain shrank below it after a reorg). Wait for the tip to advance instead of
-	// busy-looping on a request that cannot make progress.
+	// chain shrank below it after a reorg, or we are caught up at chainTip+1).
+	// Before sleeping, validate any queued anchored watch at StartHeight > chainTip.Height
+	// (including equal-tip watches at chainTip.Height+1 whose hash disagrees with our
+	// verified tip) so a shrunk-tip or equal-tip reorg is detected immediately rather
+	// than waiting for the chain to regrow.
 	if nextHeight > chainTip.Height {
-		s.markHealthy()
-		s.sleep(quitCh, s.caughtUpDelay())
-		return nil
+		var verifiedTipHash *chainhash.Hash
+		if nextHeight == chainTip.Height+1 && lastHash != nil {
+			verifiedTipHash = lastHash
+		}
+		rolledBack, stopped, herr := s.checkHigherAnchoredWatchesAtTip(
+			ctx, quitCh, chainTip, verifiedTipHash, &nextHeight, &lastHash, &nextBatch, reportsChan,
+		)
+		if herr != nil {
+			return herr
+		}
+		if stopped {
+			return nil
+		}
+		if rolledBack {
+			startHeight = nextHeight
+		}
+		if nextHeight > chainTip.Height {
+			s.markHealthy()
+			s.sleep(quitCh, s.caughtUpDelay())
+			return nil
+		}
 	}
 
 	// a pass is linked from the block below its start: the one the request remembers, or else
@@ -1182,75 +1205,112 @@ func (s *scannerService) requestWorkerWithContext(
 		}
 	}
 
-	// If this pass reached the current chain tip while a higher anchored watch
-	// still waits above chainTip+1 (e.g. the chain shrank on a deep reorg while
-	// a lower watch was catching up), validate those higher watches now so the
-	// reorg is detected immediately rather than waiting for the chain to regrow.
+	// If this pass reached the current chain tip while a higher or equal-tip
+	// anchored watch still waits at StartHeight > chainTip.Height (e.g. the
+	// chain shrank or reorganized at the same height while a lower watch was
+	// catching up), validate those watches now so the reorg is detected
+	// immediately rather than waiting for the chain to regrow.
 	if nextHeight > chainTip.Height {
-		if tips := s.requestsQueue.higherAnchoredTips(chainTip.Height + 1); len(tips) > 0 {
-			var hasReorg bool
-			var rollback, forkHeight, orphanedHeight uint32
-			var forkHash, orphanedHash *chainhash.Hash
-			for _, tip := range tips {
-				rb, fh, fHash, isReorg, werr := s.walkBackReorg(ctx, tip.lastHash, tip.startHeight)
-				if werr != nil {
-					return werr
-				}
-				if isReorg && (!hasReorg || rb < rollback) {
-					hasReorg = true
-					rollback = rb
-					forkHeight = fh
-					forkHash = fHash
-					orphanedHeight = tip.startHeight
-					orphanedHash = tip.lastHash
-				}
-			}
-			if hasReorg {
-				log.Warnf("scanner %s: higher watch block %d is above shrunk chain tip %d (a reorg, fork height %d): scanning again from %d",
-					s.name, orphanedHeight-1, chainTip.Height, forkHeight, rollback)
-				reorgHook := s.reorgHook()
-				if reorgHook != nil {
-					reorgHook(orphanedHeight, orphanedHash)
-				}
-				s.discardScannedHashesFrom(rollback)
-				for _, b := range nextBatch {
-					b.StartHeight = rollback
-					b.LastBlockHash = forkHash
-				}
-				s.requestsQueue.rollbackTo(rollback, forkHash)
-				nextHeight = rollback
-				lastHash = forkHash
-				if hook := s.reportHook(); hook != nil {
-					hook(rollback, forkHash)
-				}
-				var reorgDone chan struct{}
-				if reorgHook != nil {
-					reorgDone = make(chan struct{})
-				}
-				select {
-				case reportsChan <- Report{
-					IsReorg:         true,
-					ReorgForkHeight: forkHeight,
-					RollbackHeight:  rollback,
-					OrphanedHeight:  orphanedHeight,
-					OrphanedHash:    orphanedHash,
-					ReorgDone:       reorgDone,
-				}:
-				case <-quitCh:
-					return nil
-				}
-				if reorgDone != nil {
-					select {
-					case <-reorgDone:
-					case <-quitCh:
-						return nil
-					}
-				}
-			}
+		var verifiedTipHash *chainhash.Hash
+		if nextHeight == chainTip.Height+1 && lastHash != nil {
+			verifiedTipHash = lastHash
+		}
+		_, _, herr := s.checkHigherAnchoredWatchesAtTip(
+			ctx, quitCh, chainTip, verifiedTipHash, &nextHeight, &lastHash, &nextBatch, reportsChan,
+		)
+		if herr != nil {
+			return herr
 		}
 	}
 
 	return nil
+}
+
+// checkHigherAnchoredWatchesAtTip validates queued anchored watches with
+// StartHeight > chainTip.Height, skipping any watch at chainTip.Height+1 whose
+// LastBlockHash already matches verifiedTipHash. When any watch is orphaned, it
+// triggers a coordinated rollback, emits IsReorg, and updates *nextHeight and
+// *lastHash to the rollback point.
+func (s *scannerService) checkHigherAnchoredWatchesAtTip(
+	ctx context.Context, quitCh <-chan struct{},
+	chainTip *block.Header, verifiedTipHash *chainhash.Hash,
+	nextHeight *uint32, lastHash **chainhash.Hash, nextBatch *[]*ScanRequest,
+	reportsChan chan<- Report,
+) (rolledBack bool, stopped bool, err error) {
+	tips := s.requestsQueue.higherAnchoredTips(chainTip.Height)
+	if len(tips) == 0 {
+		return false, false, nil
+	}
+	var hasReorg bool
+	var rollback, forkHeight, orphanedHeight uint32
+	var forkHash, orphanedHash *chainhash.Hash
+	for _, tip := range tips {
+		if tip.startHeight == chainTip.Height+1 && verifiedTipHash != nil && tip.lastHash.IsEqual(verifiedTipHash) {
+			continue
+		}
+		rb, fh, fHash, isReorg, werr := s.walkBackReorg(ctx, tip.lastHash, tip.startHeight)
+		if werr != nil {
+			return false, false, werr
+		}
+		if isReorg && (!hasReorg || rb < rollback) {
+			hasReorg = true
+			rollback = rb
+			forkHeight = fh
+			forkHash = fHash
+			orphanedHeight = tip.startHeight
+			orphanedHash = tip.lastHash
+		}
+	}
+	if !hasReorg {
+		return false, false, nil
+	}
+	rollback, forkHeight, forkHash, orphanedHeight, orphanedHash, err = s.expandReorgForHigherWatches(
+		ctx, rollback, forkHeight, forkHash, orphanedHeight, orphanedHash,
+	)
+	if err != nil {
+		return false, false, err
+	}
+	log.Warnf("scanner %s: higher watch block %d is no longer on chain at tip %d (a reorg, fork height %d): scanning again from %d",
+		s.name, orphanedHeight-1, chainTip.Height, forkHeight, rollback)
+	reorgHook := s.reorgHook()
+	if reorgHook != nil {
+		reorgHook(orphanedHeight, orphanedHash, rollback)
+	}
+	s.discardScannedHashesFrom(rollback)
+	for _, b := range *nextBatch {
+		b.StartHeight = rollback
+		b.LastBlockHash = forkHash
+	}
+	s.requestsQueue.rollbackTo(rollback, forkHash)
+	*nextHeight = rollback
+	*lastHash = forkHash
+	if hook := s.reportHook(); hook != nil {
+		hook(rollback, forkHash)
+	}
+	var reorgDone chan struct{}
+	if reorgHook != nil {
+		reorgDone = make(chan struct{})
+	}
+	select {
+	case reportsChan <- Report{
+		IsReorg:         true,
+		ReorgForkHeight: forkHeight,
+		RollbackHeight:  rollback,
+		OrphanedHeight:  orphanedHeight,
+		OrphanedHash:    orphanedHash,
+		ReorgDone:       reorgDone,
+	}:
+	case <-quitCh:
+		return true, true, nil
+	}
+	if reorgDone != nil {
+		select {
+		case <-reorgDone:
+		case <-quitCh:
+			return true, true, nil
+		}
+	}
+	return true, false, nil
 }
 
 // errStopPass ends a pass without an error: the chain shrank below the next height.
@@ -1306,7 +1366,7 @@ func (s *scannerService) scanOne(
 		}
 		reorgHook := s.reorgHook()
 		if reorgHook != nil {
-			reorgHook(orphanedHeight, reorgOrphanedHash)
+			reorgHook(orphanedHeight, reorgOrphanedHash, reorgRollback)
 		}
 		for _, r := range reorgReqs {
 			r.StartHeight = reorgRollback

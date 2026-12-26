@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
+	"github.com/aejkcs50/seqdex/wallet/internal/infrastructure/blockchain-scanner/scanner"
 	"github.com/btcsuite/btcd/btcutil/gcs"
 	"github.com/btcsuite/btcd/btcutil/gcs/builder"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
@@ -936,5 +937,70 @@ func TestBelowBirthdayRescanPreservedAcrossRestart(t *testing.T) {
 	planStartup := svc.resolveResume(birthday, savedMid, true)
 	if !planStartup.hasStartupReorg || !planStartup.orphanedBelowBirthday {
 		t.Fatalf("startup reorg from BelowBirthday checkpoint lost orphanedBelowBirthday: %+v", planStartup)
+	}
+}
+
+type captureWatchSvc struct {
+	fakeSvc
+	reqs []*scanner.ScanRequest
+}
+
+func (c *captureWatchSvc) Watch(opts ...scanner.ScanRequestOption) {
+	r := &scanner.ScanRequest{}
+	for _, o := range opts {
+		o(r)
+	}
+	c.reqs = append(c.reqs, r)
+	c.starts = append(c.starts, r.StartHeight)
+}
+
+// Right after the live reorg hook (recordPendingReorg) fires — even BEFORE
+// listenToReports drains r.IsReorg from chReports — concurrent WatchNewAddresses
+// and WatchForAccount calls must clamp to the rolled-back height with
+// LastBlockHash == nil instead of starting at stale pre-reorg resumeFrom or
+// re-injecting the stale orphaned resumeLastHash.
+func TestConcurrentWatchDuringPendingReorgUsesRolledBackFloorWithoutStaleHash(t *testing.T) {
+	staleHash := chainhash.DoubleHashH([]byte("stale-4987"))
+	orphanedTip := chainhash.DoubleHashH([]byte("stale-4999"))
+	capSvc := &captureWatchSvc{fakeSvc: fakeSvc{low: 3800}}
+	sc := &scannerService{
+		accountName:         "acct",
+		svc:                 capSvc,
+		blindingKeys:        make(map[string][]byte),
+		startingBlockHeight: 4000, // rollback 3800 is below birthday 4000!
+		resumeFrom:          4988,
+		resumeLastHash:      &staleHash,
+		lock:                &sync.RWMutex{},
+		log:                 func(string, ...interface{}) {},
+		warn:                func(error, string, ...interface{}) {},
+	}
+	svc := &service{
+		lock:     &sync.RWMutex{},
+		scanners: map[string]*scannerService{"acct": sc},
+		tip:      func() (uint32, error) { return 5000, nil },
+	}
+
+	// Simulate scanner invoking SetReorgHook synchronously before chReports is drained.
+	sc.recordPendingReorg(5000, &orphanedTip, 3800)
+
+	// Concurrent WatchNewAddresses while r.IsReorg has NOT been consumed yet.
+	svc.WatchNewAddresses("acct", 4000, []domain.AddressInfo{
+		{Script: "0014" + "11111111111111111111111111111111111111aa"},
+	})
+	// Concurrent WatchForAccount while r.IsReorg has NOT been consumed yet.
+	svc.WatchForAccount("acct", 4000, []domain.AddressInfo{
+		{Script: "0014" + "22222222222222222222222222222222222222bb"},
+	})
+
+	if len(capSvc.reqs) != 2 {
+		t.Fatalf("expected 2 watched requests, got %d", len(capSvc.reqs))
+	}
+	for i, r := range capSvc.reqs {
+		if r.StartHeight != 3800 {
+			t.Fatalf("request %d StartHeight = %d, want rolled-back 3800 (not stale 4988 or birthday 4000)", i, r.StartHeight)
+		}
+		if r.LastBlockHash != nil {
+			t.Fatalf("request %d attached stale LastBlockHash %s after live reorg rollback", i, r.LastBlockHash)
+		}
 	}
 }

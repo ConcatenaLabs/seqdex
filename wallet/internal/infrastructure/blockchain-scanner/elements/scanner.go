@@ -182,7 +182,7 @@ func newScannerSvc(
 		h.SetReportHook(scannerSvc.recordQueuedReport)
 	}
 	if rh, ok := scannerSvc.svc.(interface {
-		SetReorgHook(func(uint32, *chainhash.Hash))
+		SetReorgHook(func(uint32, *chainhash.Hash, uint32))
 	}); ok {
 		rh.SetReorgHook(scannerSvc.recordPendingReorg)
 	}
@@ -262,7 +262,7 @@ func (s *scannerService) recordQueuedReport(blockHeight uint32, prevHash *chainh
 	s.ackMu.Unlock()
 }
 
-func (s *scannerService) recordPendingReorg(orphanedHeight uint32, orphanedHash *chainhash.Hash) {
+func (s *scannerService) recordPendingReorg(orphanedHeight uint32, orphanedHash *chainhash.Hash, rollbackHeight uint32) {
 	var anchors []checkpointAnchor
 	if orphanedHeight > 0 {
 		anchors = s.anchorsBelow(orphanedHeight)
@@ -279,6 +279,11 @@ func (s *scannerService) recordPendingReorg(orphanedHeight uint32, orphanedHash 
 			BelowBirthday: belowBirth,
 		}
 	}
+	// Update resumeFrom, resumeLastHash, and belowBirthdayRescan synchronously
+	// BEFORE the scanner rewinds the queue so concurrent WatchNewAddresses /
+	// watchAddresses / watchUtxos calls immediately see the rolled-back floor
+	// and never re-inject a stale orphaned resumeLastHash.
+	s.noteLiveReorgRollback(rollbackHeight)
 	s.ackMu.Unlock()
 }
 
@@ -426,12 +431,20 @@ func (s *scannerService) noteLiveReorgRollback(rollbackHeight uint32) {
 		return
 	}
 	s.lock.Lock()
-	if s.startingBlockHeight == 0 || rollbackHeight < s.startingBlockHeight {
+	if s.startingBlockHeight > 0 && rollbackHeight < s.startingBlockHeight {
 		s.belowBirthdayRescan = true
-	}
-	if rollbackHeight <= s.resumeFrom {
-		s.resumeFrom = rollbackHeight
-		s.resumeLastHash = nil
+		if s.resumeFrom == 0 || rollbackHeight <= s.resumeFrom {
+			s.resumeFrom = rollbackHeight
+			s.resumeLastHash = nil
+		}
+	} else {
+		if s.startingBlockHeight == 0 {
+			s.belowBirthdayRescan = true
+		}
+		if rollbackHeight <= s.resumeFrom {
+			s.resumeFrom = rollbackHeight
+			s.resumeLastHash = nil
+		}
 	}
 	s.lock.Unlock()
 }
@@ -681,11 +694,7 @@ func (s *scannerService) adoptBirthday(birth, resume uint32) bool {
 	return true
 }
 
-func (s *scannerService) startFor() uint32 {
-	if s.lock != nil {
-		s.lock.RLock()
-		defer s.lock.RUnlock()
-	}
+func (s *scannerService) startForLocked() uint32 {
 	if s.hasStartupReorg || s.deferredReorgCheck || s.belowBirthdayRescan {
 		return s.resumeFrom
 	}
@@ -693,6 +702,14 @@ func (s *scannerService) startFor() uint32 {
 		return s.resumeFrom
 	}
 	return s.startingBlockHeight
+}
+
+func (s *scannerService) startFor() uint32 {
+	if s.lock != nil {
+		s.lock.RLock()
+		defer s.lock.RUnlock()
+	}
+	return s.startForLocked()
 }
 
 func (s *scannerService) initialLastBlockHash(start uint32) *chainhash.Hash {
@@ -705,15 +722,46 @@ func (s *scannerService) initialLastBlockHash(start uint32) *chainhash.Hash {
 }
 
 // watchAddresses watches addresses the account held when the wallet opened, from where the last
-// run had scanned it to (startFor).
+// run had scanned it to (startFor), computed atomically under s.lock so a concurrent live reorg
+// cannot cause a stale pre-reorg start height or orphaned resumeLastHash to be enqueued.
 func (s *scannerService) watchAddresses(addressesInfo []domain.AddressInfo) {
-	s.watchAddressesFrom(addressesInfo, s.startFor())
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.watchAddressesFromLocked(addressesInfo, s.startForLocked())
+}
+
+// watchNewAddresses computes the opening/tip/lowest-unscanned start height under
+// s.lock and watches the newly derived addresses atomically with respect to live
+// reorg rollback updates.
+func (s *scannerService) watchNewAddresses(addressesInfo []domain.AddressInfo, tip uint32, hasTip bool) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	opening := s.startForLocked()
+	start := opening
+	if hasTip && tip > checkpointMargin && tip-checkpointMargin > start {
+		start = tip - checkpointMargin
+	}
+	if s.svc != nil {
+		if p, ok := s.svc.(interface{ LowestUnscanned() (uint32, bool) }); ok {
+			if scanned, ok := p.LowestUnscanned(); ok && scanned < start {
+				start = scanned
+			}
+		}
+	}
+	if start < opening {
+		start = opening
+	}
+	s.watchAddressesFromLocked(addressesInfo, start)
 }
 
 // watchAddressesFrom watches each address not watched yet from block `start`.
 func (s *scannerService) watchAddressesFrom(addressesInfo []domain.AddressInfo, start uint32) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
+	s.watchAddressesFromLocked(addressesInfo, start)
+}
+
+func (s *scannerService) watchAddressesFromLocked(addressesInfo []domain.AddressInfo, start uint32) {
 	if s.svc == nil || s.isStopped() {
 		return
 	}
@@ -748,12 +796,18 @@ func (s *scannerService) watchAddressesFrom(addressesInfo []domain.AddressInfo, 
 
 func (s *scannerService) watchUtxos(utxos []domain.UtxoInfo) {
 	// the coins known as the wallet opens: spent before the resumed height, the last run saw it
-	s.watchUtxosFrom(utxos, s.startFor(), false)
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.watchUtxosFromLocked(utxos, s.startForLocked(), false)
 }
 
 func (s *scannerService) watchUtxosFrom(utxos []domain.UtxoInfo, start uint32, persistent bool) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
+	s.watchUtxosFromLocked(utxos, start, persistent)
+}
+
+func (s *scannerService) watchUtxosFromLocked(utxos []domain.UtxoInfo, start uint32, persistent bool) {
 	if s.svc == nil || s.isStopped() {
 		return
 	}

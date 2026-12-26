@@ -192,20 +192,20 @@ func (queue *scanRequestQueue) lowestHeight() (uint32, bool) {
 // requests and any active in-flight pass, along with the hash of block height-1
 // when known from a request or the active pass at that height. When a higher
 // queued watch still holds an unreconciled LastBlockHash strictly above the
-// lowest height (a lower catch-up pass is still behind an established frontier),
-// it returns ok=false so checkpoint persistence never overwrites the frontier's
-// branch identity before the branches are reconciled.
+// lowest height, or when two watches/in-flight markers at the lowest height
+// carry conflicting non-nil LastBlockHash values, it returns ok=false so
+// checkpoint persistence never overwrites a branch identity before reconciliation.
 func (queue *scanRequestQueue) lowestCheckpoint() (uint32, *chainhash.Hash, bool) {
 	queue.mu.Lock()
 	defer queue.mu.Unlock()
-	h, hash, ok, hasHigherAnchored := queue.lowestLocked()
-	if !ok || hasHigherAnchored || queue.reconciling {
+	h, hash, ok, suppress := queue.lowestLocked()
+	if !ok || suppress || queue.reconciling {
 		return 0, nil, false
 	}
 	return h, hash, true
 }
 
-func (queue *scanRequestQueue) lowestLocked() (lowest uint32, hash *chainhash.Hash, ok bool, hasHigherAnchored bool) {
+func (queue *scanRequestQueue) lowestLocked() (lowest uint32, hash *chainhash.Hash, ok bool, suppressCheckpoint bool) {
 	for _, r := range queue.requests {
 		if !ok || r.StartHeight < lowest {
 			lowest, hash, ok = r.StartHeight, r.LastBlockHash, true
@@ -224,12 +224,20 @@ func (queue *scanRequestQueue) lowestLocked() (lowest uint32, hash *chainhash.Ha
 	if ok {
 		for _, r := range queue.requests {
 			if r.StartHeight > lowest && r.LastBlockHash != nil {
-				hasHigherAnchored = true
+				suppressCheckpoint = true
+				break
+			}
+			if r.StartHeight == lowest && r.LastBlockHash != nil && hash != nil && !r.LastBlockHash.IsEqual(hash) {
+				suppressCheckpoint = true
 				break
 			}
 		}
+		if !suppressCheckpoint && queue.inFlight > 0 && queue.inFlight-1 == lowest &&
+			queue.inFlightHash != nil && hash != nil && !queue.inFlightHash.IsEqual(hash) {
+			suppressCheckpoint = true
+		}
 	}
-	return lowest, hash, ok, hasHigherAnchored
+	return lowest, hash, ok, suppressCheckpoint
 }
 
 func (queue *scanRequestQueue) setInFlight(heightPlusOne uint32) {

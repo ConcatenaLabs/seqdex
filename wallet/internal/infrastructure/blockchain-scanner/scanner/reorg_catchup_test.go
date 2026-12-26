@@ -1196,6 +1196,177 @@ func TestLowerWatchReachingShrunkTipDetectsHigherWatchReorg(t *testing.T) {
 	}
 }
 
+// When an unanchored watch sits above a shrunk chainTip (e.g. WatchNewAddresses
+// queued at 4800 while tip shrank to 4700) and a higher anchored watch sits at
+// 5000 on an orphaned branch, the pre-loop tip check must detect the reorg,
+// roll back immediately, and scan the replacement branch in the same pass.
+func TestUnanchoredWatchAboveShrunkTipDetectsHigherWatchReorgImmediately(t *testing.T) {
+	const (
+		shrunkTip = uint32(4700)
+		payHeight = uint32(3900)
+	)
+	main := &fakeChain{
+		tip: shrunkTip,
+		txs: map[uint32][]*transaction.Transaction{
+			payHeight: {payment(script(1))},
+		},
+	}
+	fc := &forkChain{fakeChain: main, staleFrom: 3800, staleTo: 4999}
+	s := New(fc, fc, fc, hashAt(0)).(*scannerService)
+	s.caughtUpWait = 5 * time.Millisecond
+	// Higher anchored watch on orphaned branch at 5000.
+	s.Watch(
+		WithStartBlock(5000),
+		WithWatchItem(&UnspentWatchItem{outputScript: script(1)}),
+		WithPersistentWatch(),
+		WithLastBlockHash(staleAt(4999)),
+	)
+	// Lower unanchored watch at 4800 (> shrunkTip 4700): peek() selects this one first!
+	s.Watch(
+		WithStartBlock(4800),
+		WithWatchItem(&UnspentWatchItem{outputScript: script(2)}),
+		WithPersistentWatch(),
+	)
+
+	rs := pass(t, s)
+	if len(rs) < 2 || !rs[0].IsReorg || rs[0].ReorgForkHeight != 3799 || rs[0].RollbackHeight != 3800 {
+		t.Fatalf("expected immediate pre-loop rollback to 3800 (fork 3799) and scan, got %+v", rs)
+	}
+	if !reportedAt(rs[1:], payHeight) {
+		t.Fatalf("payment at %d missed in immediate replacement-branch scan", payHeight)
+	}
+	if low, ok := s.LowestUnscanned(); !ok || low != shrunkTip+1 {
+		t.Fatalf("expected scanner to finish at shrunkTip+1=%d, got (%d, %v)", shrunkTip+1, low, ok)
+	}
+}
+
+// Equal-tip reorg (higher anchored watch at StartHeight == chainTip.Height + 1)
+// must be detected immediately on both the pre-loop path (unanchored watch at
+// chainTip+1) and the post-loop path (lower watch catching up to chainTip).
+func TestEqualTipReorgDetectedOnPreLoopAndPostLoopPaths(t *testing.T) {
+	const (
+		tip       = uint32(5000)
+		payHeight = uint32(3900)
+	)
+	t.Run("pre_loop_unanchored_watch_at_tip_plus_one", func(t *testing.T) {
+		main := &fakeChain{
+			tip: tip,
+			txs: map[uint32][]*transaction.Transaction{
+				payHeight: {payment(script(1))},
+			},
+		}
+		fc := &forkChain{fakeChain: main, staleFrom: 3800, staleTo: tip}
+		s := New(fc, fc, fc, hashAt(0)).(*scannerService)
+		s.caughtUpWait = 5 * time.Millisecond
+		// Enqueue unanchored watch first so peek() selects it at tip+1 (5001).
+		s.Watch(
+			WithStartBlock(tip+1),
+			WithWatchItem(&UnspentWatchItem{outputScript: script(2)}),
+			WithPersistentWatch(),
+		)
+		s.Watch(
+			WithStartBlock(tip+1),
+			WithWatchItem(&UnspentWatchItem{outputScript: script(1)}),
+			WithPersistentWatch(),
+			WithLastBlockHash(staleAt(tip)),
+		)
+
+		rs := pass(t, s)
+		if len(rs) < 2 || !rs[0].IsReorg || rs[0].ReorgForkHeight != 3799 || rs[0].RollbackHeight != 3800 {
+			t.Fatalf("pre-loop equal-tip reorg expected fork=3799 rollback=3800, got %+v", rs)
+		}
+		if !reportedAt(rs[1:], payHeight) {
+			t.Fatalf("payment at %d missed after pre-loop equal-tip reorg", payHeight)
+		}
+	})
+
+	t.Run("post_loop_lower_watch_catches_up_to_tip", func(t *testing.T) {
+		main := &fakeChain{
+			tip: tip,
+			txs: map[uint32][]*transaction.Transaction{
+				payHeight: {payment(script(1))},
+			},
+		}
+		fc := &forkChain{fakeChain: main, staleFrom: 3800, staleTo: tip}
+		s := New(fc, fc, fc, hashAt(0)).(*scannerService)
+		// Higher watch waits at tip+1 (5001) on orphaned branch.
+		s.Watch(
+			WithStartBlock(tip+1),
+			WithWatchItem(&UnspentWatchItem{outputScript: script(1)}),
+			WithPersistentWatch(),
+			WithLastBlockHash(staleAt(tip)),
+		)
+		// Lower watch scans 4990..5000 on replacement branch.
+		s.Watch(
+			WithStartBlock(4990),
+			WithWatchItem(&UnspentWatchItem{outputScript: script(2)}),
+			WithPersistentWatch(),
+		)
+
+		rs1 := pass(t, s)
+		if len(rs1) == 0 || !rs1[len(rs1)-1].IsReorg || rs1[len(rs1)-1].ReorgForkHeight != 3799 || rs1[len(rs1)-1].RollbackHeight != 3800 {
+			t.Fatalf("post-loop equal-tip reorg expected fork=3799 rollback=3800, got %+v", rs1)
+		}
+		rs2 := pass(t, s)
+		if !reportedAt(rs2, payHeight) {
+			t.Fatalf("payment at %d missed after post-loop equal-tip reorg", payHeight)
+		}
+	})
+}
+
+// lowestCheckpoint() must suppress checkpoint persistence when two requests (or
+// a queued request and the in-flight pass) at the SAME lowest height carry
+// conflicting non-nil LastBlockHash values.
+func TestLowestCheckpointSuppressesSameHeightHashConflict(t *testing.T) {
+	q := newScanRequestQueue()
+	q.enqueue(newScanRequest(
+		WithStartBlock(5000),
+		WithWatchItem(&UnspentWatchItem{outputScript: script(1)}),
+		WithPersistentWatch(),
+		WithLastBlockHash(staleAt(4999)),
+	))
+	q.enqueue(newScanRequest(
+		WithStartBlock(5000),
+		WithWatchItem(&UnspentWatchItem{outputScript: script(2)}),
+		WithPersistentWatch(),
+		WithLastBlockHash(hashAt(4999)),
+	))
+	if _, _, ok := q.lowestCheckpoint(); ok {
+		t.Fatal("lowestCheckpoint() returned ok=true with conflicting LastBlockHash at same height 5000")
+	}
+	// lowestHeight() must still report 5000 for progress/recovery callers.
+	if h, ok := q.lowestHeight(); !ok || h != 5000 {
+		t.Fatalf("lowestHeight() = (%d, %v), want (5000, true)", h, ok)
+	}
+
+	// Also verify conflict between a queued request and inFlightHash at the same lowest height.
+	q2 := newScanRequestQueue()
+	q2.enqueue(newScanRequest(
+		WithStartBlock(5000),
+		WithWatchItem(&UnspentWatchItem{outputScript: script(1)}),
+		WithPersistentWatch(),
+		WithLastBlockHash(staleAt(4999)),
+	))
+	q2.setInFlightWithHash(5001, hashAt(4999))
+	if _, _, ok := q2.lowestCheckpoint(); ok {
+		t.Fatal("lowestCheckpoint() returned ok=true when inFlightHash disagrees with queued request at same height 5000")
+	}
+
+	// Agreeing hashes at the same height must still allow checkpoints.
+	q3 := newScanRequestQueue()
+	q3.enqueue(newScanRequest(
+		WithStartBlock(5000),
+		WithWatchItem(&UnspentWatchItem{outputScript: script(1)}),
+		WithPersistentWatch(),
+		WithLastBlockHash(hashAt(4999)),
+	))
+	q3.setInFlightWithHash(5001, hashAt(4999))
+	h, bh, ok := q3.lowestCheckpoint()
+	if !ok || h != 5000 || bh == nil || !bh.IsEqual(hashAt(4999)) {
+		t.Fatalf("agreeing hashes at height 5000: got (%d, %v, %v), want (5000, hashAt(4999), true)", h, bh, ok)
+	}
+}
+
 // Scanners far behind the tip read blocks at most SetCatchUpParallel at a time; a scanner
 // following the tip never waits for a slot.
 func TestCatchingUpIsBounded(t *testing.T) {
