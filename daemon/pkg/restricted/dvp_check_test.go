@@ -1,11 +1,16 @@
 package restricted
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"strings"
 	"testing"
 
+	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
+	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/txscript"
 	"github.com/vulpemventures/go-elements/transaction"
 
 	"github.com/aejkcs50/seqdex/daemon/pkg/covenant"
@@ -374,7 +379,9 @@ func TestCheckTradeRefusesAllCovenantPairings(t *testing.T) {
 			t.Fatalf("CheckStandardWalletWitness refused valid P2TR key-path witness: %v", err)
 		}
 		p2wpkhSPK := append([]byte{0x00, 0x14}, make([]byte, 20)...)
-		if err := CheckStandardWalletWitness(p2wpkhSPK, [][]byte{make([]byte, 71), make([]byte, 33)}); err != nil {
+		validSig := append(make([]byte, 70), byte(txscript.SigHashAll))
+		validPub := append([]byte{0x02}, make([]byte, 32)...)
+		if err := CheckStandardWalletWitness(p2wpkhSPK, [][]byte{validSig, validPub}); err != nil {
 			t.Fatalf("CheckStandardWalletWitness refused valid P2WPKH witness: %v", err)
 		}
 	})
@@ -492,4 +499,166 @@ func TestCheckTradeRefusesMalformedElementsFieldsAndDuplicates(t *testing.T) {
 		wantRefused(t, CheckTrade(u, sellerSide()), "unexpected asset")
 		wantRefused(t, CheckTrade(u, buyerSide()), "unexpected asset")
 	})
+
+	t.Run("ReturnScripts blocks routing unrestricted change into enclave", func(t *testing.T) {
+		// Hostile taker routes buying maker's 990 AssetB wallet change into
+		// buyerEnc instead of buyerChange!
+		u := build(t, []Coin{sellerCoin, buyerCoin, buyerFeeCoin}, []Out{
+			{tA, 100, buyerEnc}, {tB, 10, sellerRecv}, {tA, 300, sellerEnc},
+			{tB, 990, buyerEnc}, // redirected into enclave!
+			{tF, 4700, feeChange}, {tF, 300, nil},
+		})
+		side := TradeSide{
+			Offered: []Coin{buyerCoin},
+			WalletOwns: map[string]bool{
+				outpointKey(buyerCoin.Txid, 0): true,
+			},
+			Ours:          [][]byte{buyerEnc, buyerChange},
+			ReturnScripts: map[[32]byte][][]byte{tA: {buyerEnc}, tB: {buyerChange}},
+			Gives:         map[[32]byte]uint64{tB: 10},
+			Gets:          []Out{{Asset: tA, Value: 100, Script: buyerEnc}},
+		}
+		wantRefused(t, CheckTrade(u, side), "takes")
+
+		// Hostile taker routes selling maker's restricted AssetA change into
+		// sellerRecv (wallet) instead of sellerEnc!
+		u2 := build(t, []Coin{sellerCoin, buyerCoin, buyerFeeCoin}, []Out{
+			{tA, 100, buyerEnc}, {tB, 10, sellerRecv},
+			{tA, 300, sellerRecv}, // redirected out of enclave!
+			{tB, 990, buyerChange}, {tF, 4700, feeChange}, {tF, 300, nil},
+		})
+		sSide := sellerSide()
+		sSide.ReturnScripts = map[[32]byte][][]byte{tA: {sellerEnc}, tB: {sellerRecv}}
+		wantRefused(t, CheckTrade(u2, sSide), "takes")
+	})
+
+	t.Run("DisallowCounterpartyAsset rejects unoffered AssetB input when fee is separate", func(t *testing.T) {
+		extraB := Coin{Txid: tid(34), Vout: 0, Asset: tB, Value: 500, Script: sellerRecv}
+		u := build(t, []Coin{sellerCoin, buyerCoin, extraB, buyerFeeCoin}, []Out{
+			{tA, 100, buyerEnc}, {tB, 510, sellerRecv}, {tA, 300, sellerEnc}, {tB, 990, buyerChange}, {tF, 4700, feeChange}, {tF, 300, nil},
+		})
+		side := TradeSide{
+			Offered:                   []Coin{buyerCoin},
+			Ours:                      [][]byte{buyerEnc, buyerChange},
+			ReturnScripts:             map[[32]byte][][]byte{tA: {buyerEnc}, tB: {buyerChange}},
+			DisallowCounterpartyAsset: map[[32]byte]bool{tB: true},
+			Gives:                     map[[32]byte]uint64{tB: 10},
+			Gets:                      []Out{{Asset: tA, Value: 100, Script: buyerEnc}},
+		}
+		wantRefused(t, CheckTrade(u, side), "disallowed counterparty asset")
+	})
+}
+
+func TestVerifyStandardWalletWitnessCrypto(t *testing.T) {
+	var genesis [32]byte
+	genesis[0] = 0x42
+	p2wpkhKey, err := btcec.NewPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2trKey, err := btcec.NewPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherKey, err := btcec.NewPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2wpkhSPK := append([]byte{0x00, 0x14}, btcutil.Hash160(p2wpkhKey.PubKey().SerializeCompressed())...)
+	p2trSPK := append([]byte{0x51, 0x20}, schnorr.SerializePubKey(p2trKey.PubKey())...)
+
+	// A permissionless covenant.Order locked under NUMS internal key.
+	orderTree, err := covenant.DefaultOrder(tB, tA, 1, 10, 10, make([]byte, 32), 1_800_000_000, [32]byte{7}).Derive()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cP2WPKH := Coin{Txid: tid(41), Vout: 0, Asset: tB, Value: 1000, Script: p2wpkhSPK}
+	cP2TR := Coin{Txid: tid(42), Vout: 0, Asset: tF, Value: 5000, Script: p2trSPK}
+	cCov := Coin{Txid: tid(43), Vout: 0, Asset: tB, Value: 1000, Script: orderTree.ScriptPubKey}
+
+	u := build(t, []Coin{sellerCoin, cP2WPKH, cP2TR, cCov}, []Out{
+		{tA, 100, buyerEnc}, {tB, 2000, sellerRecv}, {tA, 300, sellerEnc}, {tF, 4700, p2trSPK}, {tF, 300, nil},
+	})
+
+	// 1. Genuine P2WPKH SIGHASH_ALL passes.
+	w0, err := SignStandardWalletInput(u, 1, p2wpkhKey, genesis, txscript.SigHashAll)
+	if err != nil {
+		t.Fatalf("sign P2WPKH: %v", err)
+	}
+	if err := VerifyStandardWalletWitness(u, 1, w0, genesis); err != nil {
+		t.Fatalf("valid P2WPKH rejected: %v", err)
+	}
+
+	// 2. Genuine P2TR SIGHASH_DEFAULT (64-byte) and SIGHASH_ALL (65-byte 0x01) pass.
+	w1Def, err := SignStandardWalletInput(u, 2, p2trKey, genesis, txscript.SigHashDefault)
+	if err != nil {
+		t.Fatalf("sign P2TR default: %v", err)
+	}
+	if err := VerifyStandardWalletWitness(u, 2, w1Def, genesis); err != nil {
+		t.Fatalf("valid P2TR SIGHASH_DEFAULT rejected: %v", err)
+	}
+	w1All, err := SignStandardWalletInput(u, 2, p2trKey, genesis, txscript.SigHashAll)
+	if err != nil {
+		t.Fatalf("sign P2TR all: %v", err)
+	}
+	if err := VerifyStandardWalletWitness(u, 2, w1All, genesis); err != nil {
+		t.Fatalf("valid P2TR SIGHASH_ALL rejected: %v", err)
+	}
+
+	// 3. Forged 64-byte Schnorr signature on NUMS covenant.Order is REJECTED.
+	forged := [][]byte{bytes.Repeat([]byte{0x11}, 64)}
+	if err := VerifyStandardWalletWitness(u, 3, forged, genesis); err == nil {
+		t.Fatal("forged 64-byte dummy signature on covenant.Order must be rejected")
+	}
+	// Real Schnorr signature from another key on covenant.Order is REJECTED.
+	wrongCov, err := SignStandardWalletInput(u, 3, otherKey, genesis, txscript.SigHashDefault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyStandardWalletWitness(u, 3, wrongCov, genesis); err == nil {
+		t.Fatal("wrong-key Schnorr signature on covenant.Order must be rejected")
+	}
+	// Script-path [FillLeaf, ControlBlock] witness on covenant.Order is REJECTED.
+	if err := VerifyStandardWalletWitness(u, 3, [][]byte{orderTree.FillLeaf, orderTree.ControlBlock(covenant.NUMS)}, genesis); err == nil {
+		t.Fatal("script-path witness on covenant.Order must be rejected")
+	}
+
+	// 4. Non-SIGHASH_ALL / non-SIGHASH_DEFAULT sighash types are REJECTED.
+	for _, ht := range []txscript.SigHashType{txscript.SigHashNone, txscript.SigHashSingle, txscript.SigHashAll | txscript.SigHashAnyOneCanPay} {
+		wBadV0, err := SignStandardWalletInput(u, 1, p2wpkhKey, genesis, ht)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyStandardWalletWitness(u, 1, wBadV0, genesis); err == nil {
+			t.Fatalf("P2WPKH with sighash %#x must be rejected", ht)
+		}
+		wBadV1, err := SignStandardWalletInput(u, 2, p2trKey, genesis, ht)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyStandardWalletWitness(u, 2, wBadV1, genesis); err == nil {
+			t.Fatalf("P2TR with sighash %#x must be rejected", ht)
+		}
+	}
+	// 65-byte P2TR signature with trailing 0x00 (invalid per BIP341) is REJECTED.
+	bad65 := append(append([]byte(nil), w1Def[0]...), 0x00)
+	if err := VerifyStandardWalletWitness(u, 2, [][]byte{bad65}, genesis); err == nil {
+		t.Fatal("65-byte P2TR witness with trailing 0x00 must be rejected")
+	}
+
+	// 5. Wrong genesis hash causes P2TR verification to fail.
+	var wrongGenesis [32]byte
+	wrongGenesis[0] = 0x99
+	if err := VerifyStandardWalletWitness(u, 2, w1Def, wrongGenesis); err == nil {
+		t.Fatal("P2TR verification must commit to genesis hash")
+	}
+	// 6. Wrong pubkey for P2WPKH is REJECTED.
+	wWrongV0, err := SignStandardWalletInput(u, 1, otherKey, genesis, txscript.SigHashAll)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyStandardWalletWitness(u, 1, wWrongV0, genesis); err == nil {
+		t.Fatal("P2WPKH signed by wrong pubkey must be rejected")
+	}
 }

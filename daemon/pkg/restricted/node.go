@@ -110,16 +110,43 @@ func (n *Node) EnclaveCoins(spk []byte, asset string) ([]Coin, error) {
 	}
 	var out []Coin
 	for _, u := range res.Unspents {
-		if u.Asset != asset {
+		if !strings.EqualFold(u.Asset, asset) {
 			continue // a blinded coin, or another asset
 		}
-		v, err := atoms(u.Amount)
+		v, err := atomsExact(u.Amount)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, Coin{Txid: u.Txid, Vout: u.Vout, Asset: a, Value: v, Script: spk})
+		if v == 0 {
+			continue
+		}
+		// Filter out coins already spent in the mempool (scantxoutset reads
+		// only the confirmed UTXO set) and confirm exact explicit asset/value.
+		live, cerr := n.CoinAt(u.Txid, u.Vout)
+		if cerr != nil {
+			return nil, cerr
+		}
+		if live == nil {
+			continue
+		}
+		if live.Asset != a || live.Value != v || !bytes.Equal(live.Script, spk) {
+			continue
+		}
+		out = append(out, Coin{Txid: strings.ToLower(u.Txid), Vout: u.Vout, Asset: a, Value: v, Script: spk})
 	}
 	return out, nil
+}
+
+// SumCoins sums the values of coins with uint64 overflow protection.
+func SumCoins(cs []Coin) (uint64, error) {
+	var total uint64
+	for _, c := range cs {
+		var err error
+		if total, err = addUint64(total, c.Value); err != nil {
+			return 0, err
+		}
+	}
+	return total, nil
 }
 
 func (n *Node) isReserved(txid string, vout uint32) bool {

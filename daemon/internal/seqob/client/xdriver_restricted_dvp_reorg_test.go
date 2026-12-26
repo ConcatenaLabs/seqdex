@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/txscript"
 	"github.com/vulpemventures/go-elements/transaction"
 
 	"github.com/aejkcs50/seqdex/daemon/pkg/covenant"
@@ -196,6 +198,9 @@ func newDvPMockEnv(t *testing.T) (*dvpMockEnv, *restricted.Party) {
 		switch req.Method {
 		case "getblockhash":
 			reply(strings.Repeat("01", 32), "")
+
+		case "getblockcount":
+			reply(int64(100), "")
 
 		case "getbestblockhash":
 			reply("tip-100", "")
@@ -559,7 +564,8 @@ func (e *dvpMockEnv) runPayerMakerHandshake(
 	paySPK := append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x55}, 20)...)
 	feeSPK := append([]byte{0x51, 0x20}, bytes.Repeat([]byte{0x66}, 32)...)
 	takerRecv := append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x77}, 20)...)
-	takerFeeSPK := append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x88}, 20)...)
+	takerFeeKey, _ := btcec.NewPrivateKey()
+	takerFeeSPK := append([]byte{0x00, 0x14}, btcutil.Hash160(takerFeeKey.PubKey().SerializeCompressed())...)
 
 	e.mu.Lock()
 	// Maker's payment coin (Asset B).
@@ -668,6 +674,19 @@ func (e *dvpMockEnv) runPayerMakerHandshake(
 	if err != nil {
 		t.Fatalf("BuildDvP: %v", err)
 	}
+	gen, err := party.Node.Genesis()
+	if err != nil {
+		t.Fatalf("Genesis: %v", err)
+	}
+	for i, c := range u.Coins {
+		if bytes.Equal(c.Script, takerFeeSPK) {
+			w, werr := restricted.SignStandardWalletInput(u, i, takerFeeKey, gen, txscript.SigHashAll)
+			if werr != nil {
+				t.Fatalf("sign taker fee input: %v", werr)
+			}
+			u.Tx.Inputs[i].Witness = w
+		}
+	}
 	raw, err := u.Hex()
 	if err != nil {
 		t.Fatal(err)
@@ -705,8 +724,10 @@ func (e *dvpMockEnv) runSellerMakerHandshake(
 	takerPayTxid := strings.Repeat("60", 32)
 	takerFeeTxid := strings.Repeat("70", 32)
 	makerRecv := append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x91}, 20)...)
-	takerPaySPK := append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x92}, 20)...)
-	takerFeeSPK := append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x93}, 20)...)
+	takerPayKey, _ := btcec.NewPrivateKey()
+	takerFeeKey, _ := btcec.NewPrivateKey()
+	takerPaySPK := append([]byte{0x00, 0x14}, btcutil.Hash160(takerPayKey.PubKey().SerializeCompressed())...)
+	takerFeeSPK := append([]byte{0x00, 0x14}, btcutil.Hash160(takerFeeKey.PubKey().SerializeCompressed())...)
 
 	e.mu.Lock()
 	e.chainUTXOs[sellTxid+":0"] = &dvpUTXO{
@@ -793,6 +814,25 @@ func (e *dvpMockEnv) runSellerMakerHandshake(
 	})
 	if err != nil {
 		t.Fatalf("BuildDvP: %v", err)
+	}
+	gen, err := party.Node.Genesis()
+	if err != nil {
+		t.Fatalf("Genesis: %v", err)
+	}
+	for i, c := range u.Coins {
+		var k *btcec.PrivateKey
+		if bytes.Equal(c.Script, takerPaySPK) {
+			k = takerPayKey
+		} else if bytes.Equal(c.Script, takerFeeSPK) {
+			k = takerFeeKey
+		}
+		if k != nil {
+			w, werr := restricted.SignStandardWalletInput(u, i, k, gen, txscript.SigHashAll)
+			if werr != nil {
+				t.Fatalf("sign taker input %d: %v", i, werr)
+			}
+			u.Tx.Inputs[i].Witness = w
+		}
 	}
 	raw, err := u.Hex()
 	if err != nil {

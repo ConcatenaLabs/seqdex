@@ -17,8 +17,13 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/txscript"
+	"github.com/vulpemventures/go-elements/elementsutil"
 
 	"github.com/aejkcs50/seqdex/daemon/pkg/covenant"
 )
@@ -171,6 +176,17 @@ type TradeSide struct {
 	// (the seller's enclave), excluding any covenant input (CLTV or non-CLTV)
 	// holding that asset even when its witness is not yet populated.
 	AssetInputScript map[[32]byte][]byte
+	// ReturnScripts, when non-nil, binds which scripts of ours may credit
+	// back[asset] (delivery or change) for each asset. When populated, an
+	// output of asset A credits back[A] only if its script is listed under
+	// ReturnScripts[A], preventing unrestricted wallet change from being
+	// routed into an enclave script (or restricted outputs into a wallet
+	// script). Ours still governs unoffered-input rejection across all scripts.
+	ReturnScripts map[[32]byte][][]byte
+	// DisallowCounterpartyAsset, when an asset key is true, rejects any
+	// non-offered input carrying that asset (for example, a buying maker's
+	// quote asset when the fee is paid in a separate asset).
+	DisallowCounterpartyAsset map[[32]byte]bool
 	// RequireStandardCounterpartyScripts, when true, requires every non-offered
 	// input not governed by AssetInputScript to use a standard native-segwit
 	// wallet script (P2WPKH or P2TR), rejecting P2WSH, P2SH, bare scripts, and
@@ -215,6 +231,24 @@ func CheckTrade(u *Unsigned, s TradeSide) error {
 	}
 	isOurs := func(spk []byte) bool {
 		for _, o := range s.Ours {
+			if len(o) > 0 && bytes.Equal(o, spk) {
+				return true
+			}
+		}
+		for _, list := range s.ReturnScripts {
+			for _, o := range list {
+				if len(o) > 0 && bytes.Equal(o, spk) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	isReturnFor := func(asset [32]byte, spk []byte) bool {
+		if s.ReturnScripts == nil {
+			return isOurs(spk)
+		}
+		for _, o := range s.ReturnScripts[asset] {
 			if len(o) > 0 && bytes.Equal(o, spk) {
 				return true
 			}
@@ -295,6 +329,9 @@ func CheckTrade(u *Unsigned, s TradeSide) error {
 		if isOurs(u.Coins[i].Script) {
 			return fmt.Errorf("the trade spends %s at a script of ours, not offered", k)
 		}
+		if s.DisallowCounterpartyAsset[u.Coins[i].Asset] {
+			return fmt.Errorf("input %d (%s) carries disallowed counterparty asset %s", i, k, Display(u.Coins[i].Asset))
+		}
 	}
 	if len(offered) != 0 {
 		return fmt.Errorf("the trade leaves out coins we offered")
@@ -326,7 +363,7 @@ func CheckTrade(u *Unsigned, s TradeSide) error {
 			if fee[assets[i]], err = addUint64(fee[assets[i]], v); err != nil {
 				return fmt.Errorf("fee output sum for %s: %w", Display(assets[i]), err)
 			}
-		case isOurs(o.Script):
+		case isReturnFor(assets[i], o.Script):
 			var err error
 			if back[assets[i]], err = addUint64(back[assets[i]], v); err != nil {
 				return fmt.Errorf("output sum for %s: %w", Display(assets[i]), err)
@@ -335,8 +372,8 @@ func CheckTrade(u *Unsigned, s TradeSide) error {
 	}
 	owed := map[[32]byte]uint64{}
 	for _, g := range s.Gets {
-		if !isOurs(g.Script) {
-			return fmt.Errorf("we are to be paid at %x, a script not ours", g.Script)
+		if !isReturnFor(g.Asset, g.Script) {
+			return fmt.Errorf("we are to be paid %s at %x, a script not allowed for that asset", Display(g.Asset), g.Script)
 		}
 		found := false
 		for i, o := range u.Tx.Outputs {
@@ -433,27 +470,169 @@ func isStandardWalletScript(spk []byte) bool {
 		(len(spk) == 34 && spk[0] == 0x51 && spk[1] == 0x20)
 }
 
-// CheckStandardWalletWitness verifies that a counterparty payment input's
-// witness matches an ordinary wallet spend (P2WPKH [sig, pubkey] or P2TR
-// single-item key-path Schnorr signature). Every Taproot/Simplicity covenant
-// spends via a script-path witness (>= 2 items) under a NUMS internal key, so
-// refusing script-path witnesses excludes all covenant inputs at signing time.
+// CheckStandardWalletWitness verifies the structure and sighash flags of a
+// counterparty payment input's witness: P2WPKH [DER sig + SIGHASH_ALL, 33-byte
+// compressed pubkey] or P2TR single-item key-path Schnorr signature
+// (64-byte SIGHASH_DEFAULT or 65-byte SIGHASH_ALL). Every Taproot/Simplicity
+// covenant spends via a script-path witness (>= 2 items) under a NUMS internal
+// key, so refusing script-path witnesses excludes all covenant spends.
 func CheckStandardWalletWitness(spk []byte, witness [][]byte) error {
 	switch {
 	case len(spk) == 22 && spk[0] == 0x00 && spk[1] == 0x14:
-		// P2WPKH: <DER sig + sighash byte> <33-byte compressed pubkey>
-		if len(witness) != 2 || len(witness[0]) < 8 || len(witness[0]) > 73 || len(witness[1]) != 33 {
+		// P2WPKH: <DER sig + SIGHASH_ALL (0x01)> <33-byte compressed pubkey>
+		if len(witness) != 2 || len(witness[0]) < 9 || len(witness[0]) > 73 || len(witness[1]) != 33 {
 			return fmt.Errorf("P2WPKH payment input has non-standard witness (%d items)", len(witness))
+		}
+		if witness[0][len(witness[0])-1] != byte(txscript.SigHashAll) {
+			return fmt.Errorf("P2WPKH payment input must use SIGHASH_ALL (0x01), got %#x", witness[0][len(witness[0])-1])
+		}
+		if witness[1][0] != 0x02 && witness[1][0] != 0x03 {
+			return fmt.Errorf("P2WPKH payment input pubkey is not compressed")
 		}
 		return nil
 	case len(spk) == 34 && spk[0] == 0x51 && spk[1] == 0x20:
-		// P2TR key-path only: single 64-byte (SIGHASH_DEFAULT) or 65-byte Schnorr signature.
-		if len(witness) != 1 || (len(witness[0]) != 64 && len(witness[0]) != 65) {
+		// P2TR key-path only: 64-byte SIGHASH_DEFAULT or 65-byte SIGHASH_ALL (0x01).
+		if len(witness) != 1 {
 			return fmt.Errorf("P2TR payment input must use a key-path witness, got %d items", len(witness))
+		}
+		sig := witness[0]
+		if len(sig) == 64 {
+			return nil
+		}
+		if len(sig) == 65 && sig[64] == byte(txscript.SigHashAll) {
+			return nil
+		}
+		return fmt.Errorf("P2TR payment input must use 64-byte SIGHASH_DEFAULT or 65-byte SIGHASH_ALL signature")
+	default:
+		return fmt.Errorf("payment input script %x is not a standard P2WPKH or P2TR wallet script", spk)
+	}
+}
+
+// VerifyStandardWalletWitness cryptographically verifies that witness is a
+// valid standard wallet signature (P2WPKH ECDSA SIGHASH_ALL or P2TR key-path
+// BIP340 Schnorr SIGHASH_DEFAULT/SIGHASH_ALL) committing to u's Elements
+// sighash for inputIdx. Because permissionless covenants (covenant.Order,
+// SimOrder, SimPool, gated orders, HTLCs, fee pots) lock funds under an
+// unspendable NUMS internal key, no attacker can forge a valid key-path
+// Schnorr signature for a covenant UTXO.
+func VerifyStandardWalletWitness(u *Unsigned, inputIdx int, witness [][]byte, genesis [32]byte) error {
+	if u == nil || u.Tx == nil {
+		return fmt.Errorf("empty transaction")
+	}
+	if inputIdx < 0 || inputIdx >= len(u.Tx.Inputs) || inputIdx >= len(u.Coins) {
+		return fmt.Errorf("input index %d out of range", inputIdx)
+	}
+	spk := u.Coins[inputIdx].Script
+	if err := CheckStandardWalletWitness(spk, witness); err != nil {
+		return err
+	}
+	switch {
+	case len(spk) == 22 && spk[0] == 0x00 && spk[1] == 0x14:
+		sigRaw, pubRaw := witness[0], witness[1]
+		pub, err := btcec.ParsePubKey(pubRaw)
+		if err != nil {
+			return fmt.Errorf("P2WPKH input %d invalid pubkey: %w", inputIdx, err)
+		}
+		if !bytes.Equal(btcutil.Hash160(pubRaw), spk[2:22]) {
+			return fmt.Errorf("P2WPKH input %d pubkey hash does not match scriptPubKey", inputIdx)
+		}
+		sig, err := ecdsa.ParseDERSignature(sigRaw[:len(sigRaw)-1])
+		if err != nil {
+			return fmt.Errorf("P2WPKH input %d invalid DER signature: %w", inputIdx, err)
+		}
+		scriptCode := make([]byte, 25)
+		scriptCode[0], scriptCode[1], scriptCode[2] = 0x76, 0xa9, 0x14
+		copy(scriptCode[3:23], spk[2:22])
+		scriptCode[23], scriptCode[24] = 0x88, 0xac
+		valBytes, err := elementsutil.ValueToBytes(u.Coins[inputIdx].Value)
+		if err != nil {
+			return fmt.Errorf("P2WPKH input %d value encoding: %w", inputIdx, err)
+		}
+		digest := u.Tx.HashForWitnessV0(inputIdx, scriptCode, valBytes, txscript.SigHashAll)
+		if !sig.Verify(digest[:], pub) {
+			return fmt.Errorf("P2WPKH input %d ECDSA signature verification failed", inputIdx)
+		}
+		return nil
+	case len(spk) == 34 && spk[0] == 0x51 && spk[1] == 0x20:
+		sigRaw := witness[0]
+		hashType := txscript.SigHashDefault
+		sigBytes := sigRaw
+		if len(sigRaw) == 65 {
+			hashType = txscript.SigHashAll
+			sigBytes = sigRaw[:64]
+		}
+		pub, err := schnorr.ParsePubKey(spk[2:34])
+		if err != nil {
+			return fmt.Errorf("P2TR input %d invalid x-only pubkey: %w", inputIdx, err)
+		}
+		sig, err := schnorr.ParseSignature(sigBytes)
+		if err != nil {
+			return fmt.Errorf("P2TR input %d invalid Schnorr signature: %w", inputIdx, err)
+		}
+		scripts := make([][]byte, len(u.Coins))
+		assets := make([][]byte, len(u.Coins))
+		values := make([][]byte, len(u.Coins))
+		for k, c := range u.Coins {
+			sc := c.spent()
+			scripts[k], assets[k], values[k] = sc.Script, sc.Asset, sc.Value
+		}
+		g := chainhash.Hash(genesis)
+		digest := u.Tx.HashForWitnessV1(inputIdx, scripts, assets, values, hashType, &g, nil, nil)
+		if !sig.Verify(digest[:], pub) {
+			return fmt.Errorf("P2TR input %d key-path Schnorr signature verification failed", inputIdx)
 		}
 		return nil
 	default:
-		return fmt.Errorf("payment input script %x is not a standard P2WPKH or P2TR wallet script", spk)
+		return fmt.Errorf("input %d script %x is not a standard P2WPKH or P2TR wallet script", inputIdx, spk)
+	}
+}
+
+// SignStandardWalletInput creates a valid Elements P2WPKH ECDSA (SIGHASH_ALL)
+// or P2TR key-path BIP340 Schnorr witness for inputIdx using key. For P2TR, key
+// is the tweaked output private key whose x-only pubkey sits in spk[2:34].
+func SignStandardWalletInput(u *Unsigned, inputIdx int, key *btcec.PrivateKey, genesis [32]byte, hashType txscript.SigHashType) ([][]byte, error) {
+	if u == nil || u.Tx == nil || inputIdx < 0 || inputIdx >= len(u.Coins) {
+		return nil, fmt.Errorf("invalid input index %d", inputIdx)
+	}
+	spk := u.Coins[inputIdx].Script
+	switch {
+	case len(spk) == 22 && spk[0] == 0x00 && spk[1] == 0x14:
+		if hashType == txscript.SigHashDefault {
+			hashType = txscript.SigHashAll
+		}
+		scriptCode := make([]byte, 25)
+		scriptCode[0], scriptCode[1], scriptCode[2] = 0x76, 0xa9, 0x14
+		copy(scriptCode[3:23], spk[2:22])
+		scriptCode[23], scriptCode[24] = 0x88, 0xac
+		valBytes, err := elementsutil.ValueToBytes(u.Coins[inputIdx].Value)
+		if err != nil {
+			return nil, err
+		}
+		digest := u.Tx.HashForWitnessV0(inputIdx, scriptCode, valBytes, hashType)
+		sig := ecdsa.Sign(clonePrivKey(key), digest[:])
+		sigBytes := append(sig.Serialize(), byte(hashType))
+		return [][]byte{sigBytes, key.PubKey().SerializeCompressed()}, nil
+	case len(spk) == 34 && spk[0] == 0x51 && spk[1] == 0x20:
+		scripts := make([][]byte, len(u.Coins))
+		assets := make([][]byte, len(u.Coins))
+		values := make([][]byte, len(u.Coins))
+		for k, c := range u.Coins {
+			sc := c.spent()
+			scripts[k], assets[k], values[k] = sc.Script, sc.Asset, sc.Value
+		}
+		g := chainhash.Hash(genesis)
+		digest := u.Tx.HashForWitnessV1(inputIdx, scripts, assets, values, hashType, &g, nil, nil)
+		sig, err := schnorr.Sign(clonePrivKey(key), digest[:])
+		if err != nil {
+			return nil, err
+		}
+		sigBytes := sig.Serialize()
+		if hashType != txscript.SigHashDefault {
+			sigBytes = append(sigBytes, byte(hashType))
+		}
+		return [][]byte{sigBytes}, nil
+	default:
+		return nil, fmt.Errorf("script %x is not P2WPKH or P2TR", spk)
 	}
 }
 

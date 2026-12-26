@@ -17,6 +17,9 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
+	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/txscript"
 	"github.com/vulpemventures/go-elements/transaction"
 
 	"github.com/aejkcs50/seqdex/daemon/pkg/covenant"
@@ -61,6 +64,9 @@ type dvpHardeningEnv struct {
 
 	nextAddr        int
 	signAllTouchIdx int // >=0 forces signrawtransactionwithwallet to also touch this input (defense-in-depth test)
+	bestBlockErr    string
+	blockCountErr   string
+	walletKeys      map[string]*btcec.PrivateKey // spkHex -> privkey for real Elements signing
 	broadcastCalls  []string
 	broadcastTxMap  map[string]*transaction.Transaction
 	policyBroadcast int
@@ -106,6 +112,7 @@ func newDvPHardeningEnv(t *testing.T) (*dvpHardeningEnv, *restricted.Party, *res
 		blockHashByH:    map[int64]string{},
 		blockTxs:        map[string][]map[string]interface{}{},
 		mempoolRaw:      map[string]map[string]interface{}{},
+		walletKeys:      map[string]*btcec.PrivateKey{},
 		signAllTouchIdx: -1,
 		broadcastTxMap:  map[string]*transaction.Transaction{},
 	}
@@ -168,8 +175,16 @@ func newDvPHardeningEnv(t *testing.T) (*dvpHardeningEnv, *restricted.Party, *res
 
 		switch req.Method {
 		case "getblockcount":
+			if e.blockCountErr != "" {
+				reply(nil, -1, e.blockCountErr)
+				return
+			}
 			reply(e.tipHeight, 0, "")
 		case "getbestblockhash":
+			if e.bestBlockErr != "" {
+				reply(nil, -1, e.bestBlockErr)
+				return
+			}
 			if bh, ok := e.blockHashByH[e.tipHeight]; ok {
 				reply(bh, 0, "")
 				return
@@ -395,11 +410,30 @@ func newDvPHardeningEnv(t *testing.T) (*dvpHardeningEnv, *restricted.Party, *res
 				reply(nil, -22, err.Error())
 				return
 			}
+			u.Coins = make([]restricted.Coin, len(u.Tx.Inputs))
 			for i, in := range u.Tx.Inputs {
 				op := restricted.InputOutpoint(in)
 				k := restricted.OutpointKey(op.Txid, op.Vout)
-				if _, owned := e.walletUTXOs[k]; owned || i == e.signAllTouchIdx {
-					u.Tx.Inputs[i].Witness = [][]byte{bytes.Repeat([]byte{0xaa}, 64), bytes.Repeat([]byte{0x02}, 33)}
+				if cu := e.chainUTXOs[k]; cu != nil {
+					spk, _ := hex.DecodeString(cu.spkHex)
+					a, _ := restricted.ReverseHex(cu.asset)
+					u.Coins[i] = restricted.Coin{Txid: cu.txid, Vout: cu.vout, Asset: a, Value: cu.value, Script: spk}
+				}
+			}
+			gen, _ := restricted.ReverseHex(strings.Repeat("01", 32))
+			for i, in := range u.Tx.Inputs {
+				op := restricted.InputOutpoint(in)
+				k := restricted.OutpointKey(op.Txid, op.Vout)
+				if wu, owned := e.walletUTXOs[k]; owned || i == e.signAllTouchIdx {
+					if wu != nil {
+						if key := e.walletKeys[strings.ToLower(wu.spkHex)]; key != nil {
+							if w, werr := restricted.SignStandardWalletInput(u, i, key, gen, txscript.SigHashAll); werr == nil {
+								u.Tx.Inputs[i].Witness = w
+								continue
+							}
+						}
+					}
+					u.Tx.Inputs[i].Witness = [][]byte{append(bytes.Repeat([]byte{0xaa}, 64), 0x01), bytes.Repeat([]byte{0x02}, 33)}
 				}
 			}
 			outHex, _ := u.Hex()
@@ -593,6 +627,14 @@ func TestTakerRestrictedDvPHardening138(t *testing.T) {
 				return
 			}
 			raw := m.DvpTx
+			// Strip taker's pre-signed witnesses just as RunMakerRestrictedDvP does
+			// before attaching maker's own witnesses in XcDvpSigned.
+			if parsed, perr := restricted.ParseTx(raw); perr == nil {
+				for _, in := range parsed.Tx.Inputs {
+					in.Witness = nil
+				}
+				raw, _ = parsed.Hex()
+			}
 			if signMaker != nil {
 				raw = signMaker(raw)
 			}
@@ -614,7 +656,7 @@ func TestTakerRestrictedDvPHardening138(t *testing.T) {
 		return txid, err
 	}
 
-	setupTakerBase := func(e *dvpHardeningEnv) (takerOwnTx, hiddenOwnTx, makerValidTx, makerUnconfTx, makerBlindTx string) {
+	setupTakerBase := func(e *dvpHardeningEnv) (takerOwnTx, hiddenOwnTx, makerValidTx, makerUnconfTx, makerBlindTx string, makerPayKey *btcec.PrivateKey) {
 		takerSellTx := strings.Repeat("a1", 32)
 		takerFeeTx := strings.Repeat("a2", 32)
 		takerOwnTx = strings.Repeat("a3", 32)
@@ -623,10 +665,13 @@ func TestTakerRestrictedDvPHardening138(t *testing.T) {
 		makerUnconfTx = strings.Repeat("a6", 32)
 		makerBlindTx = strings.Repeat("a7", 32)
 
-		feeSPK := hex.EncodeToString(append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x21}, 20)...))
+		feeKey, _ := btcec.NewPrivateKey()
+		makerPayKey, _ = btcec.NewPrivateKey()
+		feeSPK := hex.EncodeToString(append([]byte{0x00, 0x14}, btcutil.Hash160(feeKey.PubKey().SerializeCompressed())...))
 		ownSPK := hex.EncodeToString(append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x22}, 20)...))
 		hiddenSPK := hex.EncodeToString(append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x23}, 20)...))
-		makerSPK := hex.EncodeToString(append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x99}, 20)...))
+		makerSPK := hex.EncodeToString(append([]byte{0x00, 0x14}, btcutil.Hash160(makerPayKey.PubKey().SerializeCompressed())...))
+		e.walletKeys[feeSPK] = feeKey
 
 		e.chainUTXOs[takerSellTx+":0"] = &dvpUTXO{txid: takerSellTx, vout: 0, asset: e.assetHex, value: 200, spkHex: hex.EncodeToString(e.takerEnc), confirmations: 6}
 		feeU := &dvpUTXO{txid: takerFeeTx, vout: 0, asset: e.feeHex, value: 5_000_000, spkHex: feeSPK, confirmations: 6, spendable: true}
@@ -649,12 +694,34 @@ func TestTakerRestrictedDvPHardening138(t *testing.T) {
 		return
 	}
 
+	signMakerInput := func(e *dvpHardeningEnv, raw string, inIdx int, key *btcec.PrivateKey) string {
+		u, _ := restricted.ParseTx(raw)
+		u.Coins = make([]restricted.Coin, len(u.Tx.Inputs))
+		for i, in := range u.Tx.Inputs {
+			op := restricted.InputOutpoint(in)
+			k := restricted.OutpointKey(op.Txid, op.Vout)
+			if cu := e.chainUTXOs[k]; cu != nil {
+				spk, _ := hex.DecodeString(cu.spkHex)
+				a, _ := restricted.ReverseHex(cu.asset)
+				u.Coins[i] = restricted.Coin{Txid: cu.txid, Vout: cu.vout, Asset: a, Value: cu.value, Script: spk}
+			}
+		}
+		gen, _ := restricted.ReverseHex(strings.Repeat("01", 32))
+		w, err := restricted.SignStandardWalletInput(u, inIdx, key, gen, txscript.SigHashAll)
+		if err != nil {
+			t.Fatalf("signMakerInput: %v", err)
+		}
+		u.Tx.Inputs[inIdx].Witness = w
+		h, _ := u.Hex()
+		return h
+	}
+
 	makerChange := append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x88}, 20)...)
 
 	t.Run("refuses_taker_wallet_coin_lowercase_and_uppercase", func(t *testing.T) {
 		for _, upper := range []bool{false, true} {
 			e, _, taker := newDvPHardeningEnv(t)
-			ownTx, _, _, _, _ := setupTakerBase(e)
+			ownTx, _, _, _, _, _ := setupTakerBase(e)
 			txid := ownTx
 			if upper {
 				txid = strings.ToUpper(ownTx)
@@ -671,7 +738,7 @@ func TestTakerRestrictedDvPHardening138(t *testing.T) {
 
 	t.Run("refuses_hidden_wallet_coin_detected_via_getaddressinfo_ismine", func(t *testing.T) {
 		e, _, taker := newDvPHardeningEnv(t)
-		_, hiddenTx, _, _, _ := setupTakerBase(e)
+		_, hiddenTx, _, _, _, _ := setupTakerBase(e)
 		_, err := runHostileMaker(t, e, taker, []restricted.Outpoint{{Txid: hiddenTx, Vout: 0}}, makerChange, nil)
 		if err == nil || !strings.Contains(err.Error(), "a coin of ours") {
 			t.Fatalf("want refusal via getaddressinfo ismine, got %v", err)
@@ -689,7 +756,7 @@ func TestTakerRestrictedDvPHardening138(t *testing.T) {
 
 	t.Run("refuses_duplicate_outpoints", func(t *testing.T) {
 		e, _, taker := newDvPHardeningEnv(t)
-		_, _, validTx, _, _ := setupTakerBase(e)
+		_, _, validTx, _, _, _ := setupTakerBase(e)
 		_, err := runHostileMaker(t, e, taker, []restricted.Outpoint{{Txid: validTx, Vout: 0}, {Txid: strings.ToUpper(validTx), Vout: 0}}, makerChange, nil)
 		if err == nil || !strings.Contains(err.Error(), "duplicate") {
 			t.Fatalf("want duplicate coin refusal, got %v", err)
@@ -698,7 +765,7 @@ func TestTakerRestrictedDvPHardening138(t *testing.T) {
 
 	t.Run("refuses_unconfirmed_and_blinded_coins", func(t *testing.T) {
 		e, _, taker := newDvPHardeningEnv(t)
-		_, _, _, unconfTx, blindTx := setupTakerBase(e)
+		_, _, _, unconfTx, blindTx, _ := setupTakerBase(e)
 		if _, err := runHostileMaker(t, e, taker, []restricted.Outpoint{{Txid: unconfTx, Vout: 0}}, makerChange, nil); err == nil || !strings.Contains(err.Error(), "unconfirmed") {
 			t.Fatalf("want unconfirmed refusal, got %v", err)
 		}
@@ -709,7 +776,7 @@ func TestTakerRestrictedDvPHardening138(t *testing.T) {
 
 	t.Run("refuses_unsigned_maker_response_and_defense_in_depth_SignOffered", func(t *testing.T) {
 		e, _, taker := newDvPHardeningEnv(t)
-		_, _, validTx, _, _ := setupTakerBase(e)
+		_, _, validTx, _, _, _ := setupTakerBase(e)
 		// Hostile maker returns unsigned tx in XcDvpSigned.
 		if _, err := runHostileMaker(t, e, taker, []restricted.Outpoint{{Txid: validTx, Vout: 0}}, makerChange, func(raw string) string {
 			return raw // leaves maker input unsigned
@@ -717,15 +784,12 @@ func TestTakerRestrictedDvPHardening138(t *testing.T) {
 			t.Fatalf("want unsigned maker refusal, got %v", err)
 		}
 
-		// Defense-in-depth: maker signs its input, but wallet unexpectedly signs non-offered input 1 (maker's coin).
+		// Defense-in-depth: wallet unexpectedly signs non-offered input 1 (maker's coin) before XcDvpTx.
 		e2, _, taker2 := newDvPHardeningEnv(t)
-		_, _, validTx2, _, _ := setupTakerBase(e2)
+		_, _, validTx2, _, _, makerKey2 := setupTakerBase(e2)
 		e2.signAllTouchIdx = 1
 		_, err := runHostileMaker(t, e2, taker2, []restricted.Outpoint{{Txid: validTx2, Vout: 0}}, makerChange, func(raw string) string {
-			u, _ := restricted.ParseTx(raw)
-			u.Tx.Inputs[1].Witness = [][]byte{bytes.Repeat([]byte{0xbb}, 64), bytes.Repeat([]byte{0x03}, 33)}
-			h, _ := u.Hex()
-			return h
+			return signMakerInput(e2, raw, 1, makerKey2)
 		})
 		if err == nil || !strings.Contains(err.Error(), "a coin of ours not offered") {
 			t.Fatalf("want SignOffered defense-in-depth refusal, got %v", err)
@@ -737,26 +801,44 @@ func TestTakerRestrictedDvPHardening138(t *testing.T) {
 
 	t.Run("honest_taker_sell_succeeds", func(t *testing.T) {
 		e, _, taker := newDvPHardeningEnv(t)
-		_, _, validTx, _, _ := setupTakerBase(e)
+		_, _, validTx, _, _, makerKey := setupTakerBase(e)
 		txid, err := runHostileMaker(t, e, taker, []restricted.Outpoint{{Txid: validTx, Vout: 0}}, makerChange, func(raw string) string {
-			u, _ := restricted.ParseTx(raw)
-			u.Tx.Inputs[1].Witness = [][]byte{bytes.Repeat([]byte{0xbb}, 64), bytes.Repeat([]byte{0x03}, 33)}
-			h, _ := u.Hex()
-			return h
+			return signMakerInput(e, raw, 1, makerKey)
 		})
 		if err != nil || txid == "" || e.policyBroadcast != 1 {
 			t.Fatalf("honest taker sell failed: txid=%q err=%v broadcasts=%d", txid, err, e.policyBroadcast)
 		}
 	})
 
-	t.Run("refuses_taproot_script_path_covenant_witness_and_addressless_p2pk_script", func(t *testing.T) {
+	t.Run("refuses_forged_maker_signature_and_taproot_script_path_covenant_witness_and_addressless_p2pk_script", func(t *testing.T) {
+		// Forged dummy signature on P2TR payment coin must fail cryptographic verification.
+		e0, _, taker0 := newDvPHardeningEnv(t)
+		setupTakerBase(e0)
+		a, _ := restricted.ReverseHex(e0.assetHex)
+		b, _ := restricted.ReverseHex(e0.assetBHex)
+		covTree, err := covenant.DefaultOrder(b, a, 1, 10, 10, make([]byte, 32), 1_800_000_000, [32]byte{9}).Derive()
+		if err != nil {
+			t.Fatal(err)
+		}
+		covTx := strings.Repeat("b7", 32)
+		e0.chainUTXOs[covTx+":0"] = &dvpUTXO{txid: covTx, vout: 0, asset: e0.assetBHex, value: 50_000_000, spkHex: hex.EncodeToString(covTree.ScriptPubKey), confirmations: 3}
+		_, err = runHostileMaker(t, e0, taker0, []restricted.Outpoint{{Txid: covTx, Vout: 0}}, makerChange, func(raw string) string {
+			u, _ := restricted.ParseTx(raw)
+			u.Tx.Inputs[1].Witness = [][]byte{bytes.Repeat([]byte{0x11}, 64)}
+			h, _ := u.Hex()
+			return h
+		})
+		if err == nil || !strings.Contains(err.Error(), "verification failed") {
+			t.Fatalf("want cryptographic Schnorr verification refusal on forged covenant witness, got %v", err)
+		}
+
 		// Taproot script-path witness on a P2TR payment coin must be refused (excludes all covenants).
 		e, _, taker := newDvPHardeningEnv(t)
 		setupTakerBase(e)
 		p2trTx := strings.Repeat("b8", 32)
 		p2trSPK := hex.EncodeToString(append([]byte{0x51, 0x20}, bytes.Repeat([]byte{0x44}, 32)...))
 		e.chainUTXOs[p2trTx+":0"] = &dvpUTXO{txid: p2trTx, vout: 0, asset: e.assetBHex, value: 50_000_000, spkHex: p2trSPK, confirmations: 3}
-		_, err := runHostileMaker(t, e, taker, []restricted.Outpoint{{Txid: p2trTx, Vout: 0}}, makerChange, func(raw string) string {
+		_, err = runHostileMaker(t, e, taker, []restricted.Outpoint{{Txid: p2trTx, Vout: 0}}, makerChange, func(raw string) string {
 			u, _ := restricted.ParseTx(raw)
 			// 2-item script-path covenant witness instead of 1-item key-path Schnorr sig.
 			u.Tx.Inputs[1].Witness = [][]byte{[]byte{0x51}, append([]byte{0xc0}, bytes.Repeat([]byte{0x01}, 32)...)}
@@ -781,7 +863,7 @@ func TestTakerRestrictedDvPHardening138(t *testing.T) {
 
 	t.Run("makerSells_direction_refuses_taker_enclave_and_wallet_coins", func(t *testing.T) {
 		e, _, taker := newDvPHardeningEnv(t)
-		ownTx, _, _, _, _ := setupTakerBase(e)
+		ownTx, _, _, _, _, _ := setupTakerBase(e)
 		mk, _ := btcec.NewPrivateKey()
 		tk, _ := btcec.NewPrivateKey()
 		mc, _ := NewCrypter(mk, tk.PubKey())
@@ -815,7 +897,8 @@ func TestMakerRestrictedDvPPersistBeforeSend(t *testing.T) {
 		paySPK := hex.EncodeToString(append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x51}, 20)...))
 		feeSPK := hex.EncodeToString(append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x52}, 20)...))
 		takerRecv := append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x77}, 20)...)
-		takerFeeSPK := append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x88}, 20)...)
+		takerFeeKey, _ := btcec.NewPrivateKey()
+		takerFeeSPK := append([]byte{0x00, 0x14}, btcutil.Hash160(takerFeeKey.PubKey().SerializeCompressed())...)
 
 		// Two paying coins needed to cover Price=20_000_000 (12M + 12M).
 		u1 := &dvpUTXO{txid: pay1, vout: 0, asset: e.assetBHex, value: 12_000_000, spkHex: paySPK, confirmations: 6, spendable: true}
@@ -886,6 +969,19 @@ func TestMakerRestrictedDvPPersistBeforeSend(t *testing.T) {
 		})
 		if err != nil {
 			t.Fatal(err)
+		}
+		gen, err := maker.Node.Genesis()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, c := range u.Coins {
+			if bytes.Equal(c.Script, takerFeeSPK) {
+				w, werr := restricted.SignStandardWalletInput(u, i, takerFeeKey, gen, txscript.SigHashAll)
+				if werr != nil {
+					t.Fatal(werr)
+				}
+				u.Tx.Inputs[i].Witness = w
+			}
 		}
 		raw, _ := u.Hex()
 		_ = sendXc(&XcMsg{Type: XcDvpTx, DvpTx: raw}, tc, tSend)
@@ -1316,8 +1412,9 @@ func TestResumeRestrictedDvPMatrix(t *testing.T) {
 		conflictTx := strings.Repeat("d3", 32)
 		// Chain advanced to height 120 (>50 blocks past conflict at height 25).
 		// SignedBlockHash "blk-orphaned" was disconnected by a reorg, so
-		// resolveDvPTxStatus must fall back to SignedBlockHeight (20 -> height 14).
+		// resolveDvPTxStatus falls back through SignedBlockHeight (clamped to genesis height 0).
 		e.tipHeight = 120
+		e.blocks[strings.Repeat("01", 32)] = &dvpBlockState{height: 0, confirmations: 121, anchorHeight: 500, certified: true}
 		for h := int64(1); h <= 120; h++ {
 			bh := fmt.Sprintf("blk-%d", h)
 			e.blockHashByH[h] = bh
@@ -1341,6 +1438,364 @@ func TestResumeRestrictedDvPMatrix(t *testing.T) {
 		out, err := ResumeRestrictedDvP(d, st)
 		if err != nil || out.Pending() || !strings.Contains(out.Ended, conflictTx) {
 			t.Fatalf("expected height fallback to find final conflict >50 blocks back after reorg, got (%+v, %v)", out, err)
+		}
+	})
+
+	t.Run("txindex0_selling_maker_15_block_reorg_recovers_via_240_block_lookback", func(t *testing.T) {
+		e, maker, _ := newDvPHardeningEnv(t)
+		e.txIndexDisabled = true
+		tradeTxid := strings.Repeat("e1", 32)
+		enclaveIn := strings.Repeat("e2", 32)
+		conflictTx := strings.Repeat("e3", 32)
+		// Maker signed at height 300 on a branch that reorged 15 blocks deep
+		// (heights 286..300 replaced). A conflicting spend confirmed at height
+		// 290 (10 blocks below SignedBlockHeight, outside a 6-block lookback),
+		// and the tip advanced to 380 (>50 blocks ahead). The 240-block
+		// lookback starts at height 60 and finds the final conflict cleanly.
+		e.tipHeight = 380
+		for h := int64(1); h <= 380; h++ {
+			bh := fmt.Sprintf("blk-%d", h)
+			e.blockHashByH[h] = bh
+			e.blocks[bh] = &dvpBlockState{height: h, confirmations: 381 - h, anchorHeight: 500, certified: true}
+		}
+		e.blocks["blk-reorged-300"] = &dvpBlockState{height: 300, confirmations: -1, anchorHeight: 500}
+		e.blockTxs["blk-290"] = []map[string]interface{}{{"txid": conflictTx, "vin": []map[string]interface{}{{"txid": enclaveIn, "vout": 0}}}}
+		e.anchorHeight = 502
+
+		st := &RestrictedDvPState{
+			Role:              "seller",
+			Txid:              tradeTxid,
+			Inputs:            []restricted.Outpoint{{Txid: enclaveIn, Vout: 0}},
+			SignedBlockHash:   "blk-reorged-300",
+			SignedBlockHeight: 300,
+			SellerExpiresAt:   e.medianTime - 120,
+			WaitDeadline:      e.medianTime - 60,
+			MinAnchorDepth:    2,
+		}
+		d := &RestrictedDvP{Party: maker, RfaPerVb: 2, MinAnchorDepth: 2}
+		out, err := ResumeRestrictedDvP(d, st)
+		if err != nil || out.Pending() || !strings.Contains(out.Ended, conflictTx) {
+			t.Fatalf("15-block reorg on txindex=0 must find final conflict at height 290, got (%+v, %v)", out, err)
+		}
+	})
+
+	t.Run("respend_persist_failure_rolls_back_in_memory_state", func(t *testing.T) {
+		e, maker, _ := newDvPHardeningEnv(t)
+		tradeTxid := strings.Repeat("f1", 32)
+		st, _, _ := makeState(e, tradeTxid, e.medianTime-60)
+		d := &RestrictedDvP{
+			Party:          maker,
+			FeeAsset:       e.feeHex,
+			RfaPerVb:       2,
+			MinAnchorDepth: 2,
+			OnUpdateErr:    func(*RestrictedDvPState) error { return errors.New("disk full on respend persist") },
+		}
+		if _, err := ResumeRestrictedDvP(d, st); !errors.Is(err, ErrDvPPending) {
+			t.Fatalf("want ErrDvPPending when respend persist fails, got %v", err)
+		}
+		if st.RespendTxid != "" || len(st.RespendInputs) != 0 {
+			t.Fatalf("failed persist must roll back in-memory RespendTxid/RespendInputs, got %+v", st)
+		}
+		if len(e.broadcastCalls) != 0 {
+			t.Fatalf("respend must not broadcast when persist fails, got %d broadcasts", len(e.broadcastCalls))
+		}
+	})
+}
+
+// #139 + per-asset ReturnScripts + fail-closed tip reads: Maker end-to-end
+// rejects unsigned or forged P2TR covenant.Order inputs, rejects unrestricted
+// change routed into myEnclave, accepts genuine P2TR key-path & P2WPKH signed
+// counterparty inputs, and fails closed if BestBlockHash/BlockCount fail.
+func TestMakerRestrictedDvPHardening139AndReturnScripts(t *testing.T) {
+	t.Run("buying_maker_refuses_unsigned_and_forged_covenant_order_and_enclave_change_redirect", func(t *testing.T) {
+		runBuyAttack := func(t *testing.T, mode string) error {
+			t.Helper()
+			e, maker, _ := newDvPHardeningEnv(t)
+			pay1 := strings.Repeat("71", 32)
+			takerSell := strings.Repeat("72", 32)
+			takerFee := strings.Repeat("73", 32)
+			covTx := strings.Repeat("74", 32)
+
+			paySPK := append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x71}, 20)...)
+			takerRecv := append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x72}, 20)...)
+			takerFeeKey, _ := btcec.NewPrivateKey()
+			takerFeeSPK := append([]byte{0x51, 0x20}, schnorr.SerializePubKey(takerFeeKey.PubKey())...)
+
+			a, _ := restricted.ReverseHex(e.assetHex)
+			b, _ := restricted.ReverseHex(e.assetBHex)
+			fa, _ := restricted.ReverseHex(e.feeHex)
+			if mode == "covenant_unsigned" || mode == "covenant_forged_sig" {
+				// Use feeAsset == AssetB so covenant.Order holding AssetB is within trade assets.
+				e.feeHex = e.assetBHex
+				e.rates[e.assetBHex] = 100_000_000
+				fa = b
+			}
+			encProg, _ := restricted.ProgramOf(e.makerEnc)
+			covOrder, err := covenant.DefaultOrder(b, a, 1, 10, 10, encProg[:], 1_800_000_000, [32]byte{5}).Derive()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			payU := &dvpUTXO{txid: pay1, vout: 0, asset: e.assetBHex, value: 100_000_000, spkHex: hex.EncodeToString(paySPK), confirmations: 6, spendable: true}
+			e.chainUTXOs[pay1+":0"], e.walletUTXOs[pay1+":0"] = payU, payU
+			e.chainUTXOs[takerSell+":0"] = &dvpUTXO{txid: takerSell, vout: 0, asset: e.assetHex, value: 100, spkHex: hex.EncodeToString(e.takerEnc), confirmations: 6}
+			e.chainUTXOs[takerFee+":0"] = &dvpUTXO{txid: takerFee, vout: 0, asset: e.feeHex, value: 1_000_000, spkHex: hex.EncodeToString(takerFeeSPK), confirmations: 6}
+			e.chainUTXOs[covTx+":0"] = &dvpUTXO{txid: covTx, vout: 0, asset: e.assetBHex, value: 20_000_000, spkHex: hex.EncodeToString(covOrder.ScriptPubKey), confirmations: 6}
+
+			if mode == "best_block_err" {
+				e.bestBlockErr = "rpc down"
+			} else if mode == "block_count_err" {
+				e.blockCountErr = "rpc down"
+			}
+
+			mk, _ := btcec.NewPrivateKey()
+			tk, _ := btcec.NewPrivateKey()
+			mc, _ := NewCrypter(mk, tk.PubKey())
+			tc, _ := NewCrypter(tk, mk.PubKey())
+			toMaker := make(chan []byte, 8)
+			toTaker := make(chan []byte, 8)
+			tSend := func(b []byte) error { toMaker <- b; return nil }
+			tRecv := chanRecv(toTaker)
+			mSend := func(b []byte) error { toTaker <- b; return nil }
+
+			d := &RestrictedDvP{
+				Party:          maker,
+				Crypter:        mc,
+				Value:          100,
+				Price:          20_000_000,
+				AssetB:         e.assetBHex,
+				FeeAsset:       e.feeHex,
+				RfaPerVb:       2,
+				Wait:           50 * time.Millisecond,
+				FinalityWait:   50 * time.Millisecond,
+				MinAnchorDepth: 2,
+				Timing:         XcTiming{Poll: 10 * time.Millisecond, TermsReqWait: 2 * time.Second},
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, merr := RunMakerRestrictedDvP(d, false, nil, toMaker, mSend)
+				done <- merr
+			}()
+
+			_ = sendXc(&XcMsg{Type: XcDvpRequest, TakerAID: e.takerAID, SeqAmount: 100}, tc, tSend)
+			cm, err := recvXcType(tRecv, tc, XcDvpCoins, 2*time.Second)
+			if err != nil {
+				t.Fatalf("recv dvp_coins: %v", err)
+			}
+			mChange, _ := hex.DecodeString(cm.DvpChange)
+
+			var u *restricted.Unsigned
+			gen, _ := maker.Node.Genesis()
+			switch mode {
+			case "covenant_unsigned", "covenant_forged_sig":
+				// Hostile taker inserts Maker's resting NUMS P2TR covenant.Order at input 0!
+				coins := []restricted.Coin{
+					{Txid: covTx, Vout: 0, Asset: b, Value: 20_000_000, Script: covOrder.ScriptPubKey},
+					{Txid: takerSell, Vout: 0, Asset: a, Value: 100, Script: e.takerEnc},
+					{Txid: pay1, Vout: 0, Asset: b, Value: 100_000_000, Script: paySPK},
+					{Txid: takerFee, Vout: 0, Asset: fa, Value: 1_000_000, Script: takerFeeSPK},
+				}
+				outs := []restricted.Out{
+					{Asset: a, Value: 100, Script: e.makerEnc},
+					{Asset: b, Value: 40_000_000, Script: takerRecv},
+					{Asset: b, Value: 80_000_000, Script: mChange},
+					{Asset: fa, Value: 997_000, Script: takerFeeSPK},
+					{Asset: fa, Value: 3000},
+				}
+				u, err = restricted.Build(coins, outs, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wFee, err := restricted.SignStandardWalletInput(u, 3, takerFeeKey, gen, txscript.SigHashDefault)
+				if err != nil {
+					t.Fatal(err)
+				}
+				u.Tx.Inputs[3].Witness = wFee
+				if mode == "covenant_forged_sig" {
+					u.Tx.Inputs[0].Witness = [][]byte{bytes.Repeat([]byte{0x22}, 64)}
+				}
+			case "enclave_change_redirect":
+				// Hostile taker sends Maker's 80M AssetB change into myEnclave instead of mChange!
+				coins := []restricted.Coin{
+					{Txid: takerSell, Vout: 0, Asset: a, Value: 100, Script: e.takerEnc},
+					{Txid: pay1, Vout: 0, Asset: b, Value: 100_000_000, Script: paySPK},
+					{Txid: takerFee, Vout: 0, Asset: fa, Value: 1_000_000, Script: takerFeeSPK},
+				}
+				outs := []restricted.Out{
+					{Asset: a, Value: 100, Script: e.makerEnc},
+					{Asset: b, Value: 20_000_000, Script: takerRecv},
+					{Asset: b, Value: 80_000_000, Script: e.makerEnc}, // redirected into enclave!
+					{Asset: fa, Value: 997_000, Script: takerFeeSPK},
+					{Asset: fa, Value: 3000},
+				}
+				u, err = restricted.Build(coins, outs, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wFee, err := restricted.SignStandardWalletInput(u, 2, takerFeeKey, gen, txscript.SigHashDefault)
+				if err != nil {
+					t.Fatal(err)
+				}
+				u.Tx.Inputs[2].Witness = wFee
+			default:
+				// Honest P2TR key-path signed fee input.
+				u, err = restricted.BuildDvP(restricted.DvP{
+					Asset: a, Value: 100, AssetB: b, Price: 20_000_000,
+					SellerEnclave: e.takerEnc, BuyerEnclave: e.makerEnc, SellerRecv: takerRecv,
+					SellerCoins: []restricted.Coin{{Txid: takerSell, Vout: 0, Asset: a, Value: 100, Script: e.takerEnc}},
+					BuyerCoins:  []restricted.Coin{{Txid: pay1, Vout: 0, Asset: b, Value: 100_000_000, Script: paySPK}},
+					BuyerChange: mChange,
+					FeeCoins:    []restricted.Coin{{Txid: takerFee, Vout: 0, Asset: fa, Value: 1_000_000, Script: takerFeeSPK}},
+					FeeAsset:    fa, Fee: 3000, FeeChange: takerFeeSPK,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i, c := range u.Coins {
+					if bytes.Equal(c.Script, takerFeeSPK) {
+						wFee, werr := restricted.SignStandardWalletInput(u, i, takerFeeKey, gen, txscript.SigHashDefault)
+						if werr != nil {
+							t.Fatal(werr)
+						}
+						u.Tx.Inputs[i].Witness = wFee
+					}
+				}
+			}
+			raw, _ := u.Hex()
+			_ = sendXc(&XcMsg{Type: XcDvpTx, DvpTx: raw}, tc, tSend)
+			if sm, rerr := recvXcType(tRecv, tc, XcDvpSigned, 150*time.Millisecond); rerr == nil && sm.DvpTx != "" && mode != "honest_p2tr" {
+				t.Fatalf("mode %s: maker must NOT send XcDvpSigned!", mode)
+			}
+			return <-done
+		}
+
+		if err := runBuyAttack(t, "covenant_unsigned"); err == nil || !strings.Contains(err.Error(), "missing its standard wallet signature") {
+			t.Fatalf("covenant_unsigned: want unsigned counterparty refusal, got %v", err)
+		}
+		if err := runBuyAttack(t, "covenant_forged_sig"); err == nil || !strings.Contains(err.Error(), "verification failed") {
+			t.Fatalf("covenant_forged_sig: want cryptographic Schnorr verification refusal, got %v", err)
+		}
+		if err := runBuyAttack(t, "enclave_change_redirect"); err == nil || !strings.Contains(err.Error(), "takes") {
+			t.Fatalf("enclave_change_redirect: want per-asset ReturnScripts refusal, got %v", err)
+		}
+		if err := runBuyAttack(t, "best_block_err"); err == nil || !strings.Contains(err.Error(), "chain tip hash") {
+			t.Fatalf("best_block_err: want fail-closed tip hash error, got %v", err)
+		}
+		if err := runBuyAttack(t, "block_count_err"); err == nil || !strings.Contains(err.Error(), "chain tip height") {
+			t.Fatalf("block_count_err: want fail-closed tip height error, got %v", err)
+		}
+		if err := runBuyAttack(t, "honest_p2tr"); !errors.Is(err, ErrDvPPending) {
+			t.Fatalf("honest_p2tr: expected maker to sign and enter awaitTrade (ErrDvPPending on unmined tx), got %v", err)
+		}
+	})
+
+	t.Run("selling_maker_refuses_forged_covenant_order_and_accepts_genuine_p2tr_keypath", func(t *testing.T) {
+		runSell := func(t *testing.T, forgedCov bool) (bool, error) {
+			t.Helper()
+			e, maker, _ := newDvPHardeningEnv(t)
+			sellTx := strings.Repeat("81", 32)
+			takerPay := strings.Repeat("82", 32)
+			takerFee := strings.Repeat("83", 32)
+			makerRecv := append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x81}, 20)...)
+			takerPayKey, _ := btcec.NewPrivateKey()
+			takerFeeKey, _ := btcec.NewPrivateKey()
+			takerPaySPK := append([]byte{0x51, 0x20}, schnorr.SerializePubKey(takerPayKey.PubKey())...)
+			takerFeeSPK := append([]byte{0x00, 0x14}, btcutil.Hash160(takerFeeKey.PubKey().SerializeCompressed())...)
+
+			a, _ := restricted.ReverseHex(e.assetHex)
+			b, _ := restricted.ReverseHex(e.assetBHex)
+			fa, _ := restricted.ReverseHex(e.feeHex)
+			if forgedCov {
+				covTree, err := covenant.DefaultOrder(b, a, 1, 10, 10, make([]byte, 32), 1_800_000_000, [32]byte{8}).Derive()
+				if err != nil {
+					t.Fatal(err)
+				}
+				takerPaySPK = covTree.ScriptPubKey
+			}
+			e.chainUTXOs[sellTx+":0"] = &dvpUTXO{txid: sellTx, vout: 0, asset: e.assetHex, value: 100, spkHex: hex.EncodeToString(e.makerEnc), confirmations: 6}
+			e.chainUTXOs[takerPay+":0"] = &dvpUTXO{txid: takerPay, vout: 0, asset: e.assetBHex, value: 50_000_000, spkHex: hex.EncodeToString(takerPaySPK), confirmations: 6}
+			e.chainUTXOs[takerFee+":0"] = &dvpUTXO{txid: takerFee, vout: 0, asset: e.feeHex, value: 1_000_000, spkHex: hex.EncodeToString(takerFeeSPK), confirmations: 6}
+
+			mk, _ := btcec.NewPrivateKey()
+			tk, _ := btcec.NewPrivateKey()
+			mc, _ := NewCrypter(mk, tk.PubKey())
+			tc, _ := NewCrypter(tk, mk.PubKey())
+			toMaker := make(chan []byte, 8)
+			toTaker := make(chan []byte, 8)
+			tSend := func(b []byte) error { toMaker <- b; return nil }
+			tRecv := chanRecv(toTaker)
+			mSend := func(b []byte) error { toTaker <- b; return nil }
+
+			d := &RestrictedDvP{
+				Party:          maker,
+				Crypter:        mc,
+				Value:          100,
+				Price:          20_000_000,
+				AssetB:         e.assetBHex,
+				FeeAsset:       e.feeHex,
+				RfaPerVb:       2,
+				Expiry:         5 * time.Minute,
+				Wait:           50 * time.Millisecond,
+				FinalityWait:   50 * time.Millisecond,
+				MinAnchorDepth: 2,
+				Timing:         XcTiming{Poll: 10 * time.Millisecond, TermsReqWait: 2 * time.Second},
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, merr := RunMakerRestrictedDvP(d, true, makerRecv, toMaker, mSend)
+				done <- merr
+			}()
+
+			_ = sendXc(&XcMsg{Type: XcDvpRequest, TakerAID: e.takerAID, SeqAmount: 100}, tc, tSend)
+			if _, err := recvXcType(tRecv, tc, XcDvpCoins, 2*time.Second); err != nil {
+				t.Fatalf("recv dvp_coins: %v", err)
+			}
+			u, err := restricted.BuildDvP(restricted.DvP{
+				Asset: a, Value: 100, AssetB: b, Price: 20_000_000,
+				SellerEnclave: e.makerEnc, BuyerEnclave: e.takerEnc, SellerRecv: makerRecv,
+				SellerCoins: []restricted.Coin{{Txid: sellTx, Vout: 0, Asset: a, Value: 100, Script: e.makerEnc}},
+				BuyerCoins:  []restricted.Coin{{Txid: takerPay, Vout: 0, Asset: b, Value: 50_000_000, Script: takerPaySPK}},
+				BuyerChange: takerFeeSPK,
+				FeeCoins:    []restricted.Coin{{Txid: takerFee, Vout: 0, Asset: fa, Value: 1_000_000, Script: takerFeeSPK}},
+				FeeAsset:    fa, Fee: 3000, FeeChange: takerFeeSPK,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			gen, _ := maker.Node.Genesis()
+			for i, c := range u.Coins {
+				if bytes.Equal(c.Script, takerFeeSPK) {
+					w, werr := restricted.SignStandardWalletInput(u, i, takerFeeKey, gen, txscript.SigHashAll)
+					if werr != nil {
+						t.Fatal(werr)
+					}
+					u.Tx.Inputs[i].Witness = w
+				} else if bytes.Equal(c.Script, takerPaySPK) {
+					if forgedCov {
+						u.Tx.Inputs[i].Witness = [][]byte{bytes.Repeat([]byte{0x33}, 64)}
+					} else {
+						w, werr := restricted.SignStandardWalletInput(u, i, takerPayKey, gen, txscript.SigHashAll)
+						if werr != nil {
+							t.Fatal(werr)
+						}
+						u.Tx.Inputs[i].Witness = w
+					}
+				}
+			}
+			raw, _ := u.Hex()
+			_ = sendXc(&XcMsg{Type: XcDvpTx, DvpTx: raw}, tc, tSend)
+			gotSigned := false
+			if sm, rerr := recvXcType(tRecv, tc, XcDvpSigned, 150*time.Millisecond); rerr == nil && len(sm.UserSigs) > 0 {
+				gotSigned = true
+			}
+			return gotSigned, <-done
+		}
+
+		if gotSigned, err := runSell(t, true); gotSigned || err == nil || !strings.Contains(err.Error(), "verification failed") {
+			t.Fatalf("forged covenant on selling maker: gotSigned=%v err=%v", gotSigned, err)
+		}
+		if gotSigned, err := runSell(t, false); !gotSigned || !errors.Is(err, ErrDvPPending) {
+			t.Fatalf("honest P2TR+P2WPKH on selling maker: gotSigned=%v err=%v", gotSigned, err)
 		}
 	})
 }

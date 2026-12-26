@@ -253,9 +253,9 @@ func runRestrictedDvPMaker(cfg restrictedMakerConfig, assetB string) {
 			if err != nil {
 				return nil, fmt.Errorf("the enclave does not read: %v", err)
 			}
-			var have uint64
-			for _, x := range coins {
-				have += x.Value
+			have, err := restricted.SumCoins(coins)
+			if err != nil {
+				return nil, fmt.Errorf("the enclave balance overflows: %v", err)
 			}
 			if have < c.assetAmt {
 				return nil, fmt.Errorf("the enclave holds %d of the %d this offer sells", have, c.assetAmt)

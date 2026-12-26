@@ -340,8 +340,12 @@ func RunMakerRestrictedDvP(d *RestrictedDvP, sell bool, recv []byte, in <-chan [
 			if sum >= d.Value {
 				break
 			}
+			next, serr := restricted.SumCoins([]restricted.Coin{{Value: sum}, c})
+			if serr != nil {
+				return "", fmt.Errorf("enclave coin sum overflow: %w", serr)
+			}
 			mine = append(mine, c)
-			sum += c.Value
+			sum = next
 		}
 		if sum < d.Value {
 			sendXcFail(d.Crypter, send, "unavailable", "the maker no longer holds this amount")
@@ -372,6 +376,21 @@ func RunMakerRestrictedDvP(d *RestrictedDvP, sell bool, recv []byte, in <-chan [
 	if err != nil {
 		sendXcFail(d.Crypter, send, "bad_tx", err.Error())
 		return "", err
+	}
+	// Extract the taker's pre-signed witnesses from XcDvpTx and strip u to a
+	// clean unsigned transaction before CheckTrade, CheckDvPWithServer, and
+	// SignOffered. Every non-offered, non-enclave counterparty input must carry
+	// a cryptographically verified standard wallet signature before we sign.
+	takerWitnesses := make([][][]byte, len(u.Tx.Inputs))
+	for i, in := range u.Tx.Inputs {
+		if len(in.Script) > 0 {
+			sendXcFail(d.Crypter, send, "bad_tx", "non-empty scriptSig")
+			return "", fmt.Errorf("input %d carries a non-empty scriptSig", i)
+		}
+		if len(in.Witness) > 0 {
+			takerWitnesses[i] = in.Witness
+			in.Witness = nil
+		}
 	}
 	owns, err := p.Node.WalletOutpoints()
 	if err != nil {
@@ -408,15 +427,48 @@ func RunMakerRestrictedDvP(d *RestrictedDvP, sell bool, recv []byte, in <-chan [
 		RequireStandardCounterpartyScripts: true,
 	}
 	if sell {
-		side.Ours, side.Gives = [][]byte{myEnclave, recv}, map[[32]byte]uint64{a: d.Value}
+		side.Ours = [][]byte{myEnclave, recv}
+		side.ReturnScripts = map[[32]byte][][]byte{a: {myEnclave}, b: {recv}}
+		side.Gives = map[[32]byte]uint64{a: d.Value}
 		side.Gets = []restricted.Out{{Asset: b, Value: d.Price, Script: recv}}
 	} else {
-		side.Ours, side.Gives = [][]byte{myEnclave, change}, map[[32]byte]uint64{b: d.Price}
+		side.Ours = [][]byte{myEnclave, change}
+		side.ReturnScripts = map[[32]byte][][]byte{a: {myEnclave}, b: {change}}
+		side.Gives = map[[32]byte]uint64{b: d.Price}
 		side.Gets = []restricted.Out{{Asset: a, Value: d.Value, Script: myEnclave}}
+		if d.FeeAsset != "" && !strings.EqualFold(d.FeeAsset, d.AssetB) {
+			side.DisallowCounterpartyAsset = map[[32]byte]bool{b: true}
+		}
 	}
 	if err = restricted.CheckTrade(u, side); err != nil {
 		sendXcFail(d.Crypter, send, "bad_tx", err.Error())
 		return "", err
+	}
+	// Cryptographically verify every counterparty non-enclave input carries a
+	// genuine P2WPKH ECDSA (SIGHASH_ALL) or P2TR key-path BIP340 Schnorr
+	// signature before we sign: NUMS-keyed covenants (covenant.Order, SimOrder,
+	// SimPool, gated orders, HTLCs, fee pots) cannot forge a key-path signature.
+	genesis, err := p.Node.Genesis()
+	if err != nil {
+		return "", fmt.Errorf("reading chain genesis hash before signing: %w", err)
+	}
+	for i, c := range u.Coins {
+		k := restricted.OutpointKey(c.Txid, c.Vout)
+		if offeredSet[k] || c.Asset == a {
+			if len(takerWitnesses[i]) > 0 {
+				sendXcFail(d.Crypter, send, "bad_tx", "unexpected pre-populated witness")
+				return "", fmt.Errorf("input %d carries an unexpected pre-populated witness", i)
+			}
+			continue
+		}
+		if len(takerWitnesses[i]) == 0 {
+			sendXcFail(d.Crypter, send, "bad_tx", "counterparty input is unsigned")
+			return "", fmt.Errorf("counterparty input %d (%s) is missing its standard wallet signature", i, k)
+		}
+		if werr := restricted.VerifyStandardWalletWitness(u, i, takerWitnesses[i], genesis); werr != nil {
+			sendXcFail(d.Crypter, send, "bad_tx", werr.Error())
+			return "", fmt.Errorf("counterparty input %d (%s): %w", i, k, werr)
+		}
 	}
 	// The seller signs the inputs it offered and no other: an input the
 	// taker added at its enclave was refused above.
@@ -430,8 +482,14 @@ func RunMakerRestrictedDvP(d *RestrictedDvP, sell bool, recv []byte, in <-chan [
 	}
 	txid := u.Txid()
 	now := p.Node.Now()
-	signedBlockHash, _ := p.Node.Chain.BestBlockHash()
-	signedBlockHeight, _ := p.Node.Chain.BlockCount()
+	signedBlockHash, err := p.Node.Chain.BestBlockHash()
+	if err != nil || signedBlockHash == "" {
+		return "", fmt.Errorf("reading chain tip hash before signing: %v", err)
+	}
+	signedBlockHeight, err := p.Node.Chain.BlockCount()
+	if err != nil || signedBlockHeight < 0 {
+		return "", fmt.Errorf("reading chain tip height before signing: %v", err)
+	}
 	walletName, walletKnown := d.WalletName, d.WalletName != ""
 	if effWallet, ok, werr := p.Node.EffectiveWalletName(); werr == nil && ok {
 		walletName, walletKnown = effWallet, true
@@ -693,9 +751,14 @@ func (d *RestrictedDvP) awaitTrade(u *restricted.Unsigned, txid string, sell boo
 		var beforeRespend func(rtxid string, ins []restricted.Outpoint) error
 		if st != nil && d.OnUpdateErr != nil {
 			beforeRespend = func(rtxid string, ins []restricted.Outpoint) error {
+				prevRt, prevIns := st.RespendTxid, st.RespendInputs
 				st.RespendTxid = rtxid
 				st.RespendInputs = append([]restricted.Outpoint(nil), ins...)
-				return d.persist(st)
+				if err := d.persist(st); err != nil {
+					st.RespendTxid, st.RespendInputs = prevRt, prevIns
+					return err
+				}
+				return nil
 			}
 		}
 		rt, rerr := p.Node.RespendWithHook(mine[0], d.FeeAsset, d.RfaPerVb, dvpFeeVBytes, beforeRespend)
@@ -936,6 +999,11 @@ func RunTakerRestrictedDvP(d *RestrictedDvP, makerAID string, makerSells bool, m
 		plan.BuyerCoins, plan.BuyerEnclave, plan.BuyerChange = pay, myEnclave, ch
 		side.Offered = append(append([]restricted.Coin{}, pay...), feeCoins...)
 		side.Ours = [][]byte{myEnclave, ch, feeChange}
+		if fa == b {
+			side.ReturnScripts = map[[32]byte][][]byte{a: {myEnclave}, b: {ch, feeChange}}
+		} else {
+			side.ReturnScripts = map[[32]byte][][]byte{a: {myEnclave}, b: {ch}, fa: {feeChange}}
+		}
 		side.Gives = map[[32]byte]uint64{b: d.Price}
 		side.Gives[fa] += fee
 		side.Gets = []restricted.Out{{Asset: a, Value: d.Value, Script: myEnclave}}
@@ -959,8 +1027,12 @@ func RunTakerRestrictedDvP(d *RestrictedDvP, makerAID string, makerSells bool, m
 			if sum >= d.Value {
 				break
 			}
+			next, serr := restricted.SumCoins([]restricted.Coin{{Value: sum}, c})
+			if serr != nil {
+				return "", fmt.Errorf("enclave coin sum overflow: %w", serr)
+			}
 			sell = append(sell, c)
-			sum += c.Value
+			sum = next
 		}
 		for _, c := range sell {
 			if theirSet[restricted.OutpointKey(c.Txid, c.Vout)] {
@@ -976,6 +1048,11 @@ func RunTakerRestrictedDvP(d *RestrictedDvP, makerAID string, makerSells bool, m
 		plan.BuyerCoins, plan.BuyerEnclave, plan.BuyerChange = theirs, makerEnclave, mc
 		side.Offered = append(append([]restricted.Coin{}, sell...), feeCoins...)
 		side.Ours = [][]byte{myEnclave, recvB, feeChange}
+		if fa == b {
+			side.ReturnScripts = map[[32]byte][][]byte{a: {myEnclave}, b: {recvB, feeChange}}
+		} else {
+			side.ReturnScripts = map[[32]byte][][]byte{a: {myEnclave}, b: {recvB}, fa: {feeChange}}
+		}
 		side.Gives = map[[32]byte]uint64{a: d.Value}
 		side.Gives[fa] += fee
 		side.Gets = []restricted.Out{{Asset: b, Value: d.Price, Script: recvB}}
@@ -997,6 +1074,20 @@ func RunTakerRestrictedDvP(d *RestrictedDvP, makerAID string, makerSells bool, m
 		sendXcFail(d.Crypter, send, "refused", err.Error())
 		return "", err
 	}
+	// Sign our non-enclave wallet inputs BEFORE sending XcDvpTx:
+	// (1) SignOffered runs on clean u, independently confirming our wallet
+	// cannot sign any maker input; and
+	// (2) the maker cryptographically verifies our standard wallet signatures
+	// before releasing its own signatures, preventing unsigned P2TR covenant
+	// double-credit attacks.
+	takerWalletCoins := feeCoins
+	if makerSells {
+		takerWalletCoins = side.Offered
+	}
+	if err := p.Node.SignOffered(u, takerWalletCoins); err != nil {
+		sendXcFail(d.Crypter, send, "bad_terms", err.Error())
+		return "", fmt.Errorf("%w: %v", ErrXcBadTerms, err)
+	}
 	raw, _ := u.Hex()
 	if err := sendXc(&XcMsg{Type: XcDvpTx, DvpTx: raw}, d.Crypter, send); err != nil {
 		return "", err
@@ -1010,7 +1101,7 @@ func RunTakerRestrictedDvP(d *RestrictedDvP, makerAID string, makerSells bool, m
 	}
 	var txid string
 	// Re-verify counterparty inputs are still confirmed, unspent, and explicit
-	// right before signing (guards against a reorg during the courier wait).
+	// right before completing/broadcasting (guards against a reorg during wait).
 	for _, c := range theirs {
 		live, cerr := p.Node.ConfirmedCoinAt(c.Txid, c.Vout)
 		if cerr != nil {
@@ -1026,10 +1117,6 @@ func RunTakerRestrictedDvP(d *RestrictedDvP, makerAID string, makerSells bool, m
 		if sm.ExpiresAt <= p.Node.Now().Unix() {
 			return "", fmt.Errorf("%w: the maker's signatures have already expired", ErrXcBadTerms)
 		}
-		if err := p.Node.SignOffered(u, side.Offered); err != nil {
-			sendXcFail(d.Crypter, send, "bad_terms", err.Error())
-			return "", fmt.Errorf("%w: %v", ErrXcBadTerms, err)
-		}
 		txid, err = p.Policy.BroadcastDvP(u, p.Asset, seller, sellerIns, sm.UserSigs, sm.ExpiresAt, sm.ExpirySig)
 	} else {
 		signed, perr := restricted.ParseTx(sm.DvpTx)
@@ -1044,8 +1131,8 @@ func RunTakerRestrictedDvP(d *RestrictedDvP, makerAID string, makerSells bool, m
 		for _, i := range makerIns {
 			makerInSet[i] = true
 		}
-		// Reject any unexpected witness/scriptSig/proofs supplied by the maker
-		// on non-maker inputs.
+		// Reject any unexpected witness/scriptSig supplied by the maker on
+		// non-maker inputs.
 		for i, in := range signed.Tx.Inputs {
 			if len(in.Script) > 0 {
 				return "", fmt.Errorf("%w: the maker supplied a non-empty scriptSig on input %d", ErrXcBadTerms, i)
@@ -1054,22 +1141,21 @@ func RunTakerRestrictedDvP(d *RestrictedDvP, makerAID string, makerSells bool, m
 				return "", fmt.Errorf("%w: the maker supplied a witness on non-maker input %d", ErrXcBadTerms, i)
 			}
 		}
-		// Validate maker's witnesses before signing our own wallet inputs.
+		genesis, gerr := p.Node.Genesis()
+		if gerr != nil {
+			return "", fmt.Errorf("reading chain genesis hash before signing: %w", gerr)
+		}
+		// Cryptographically verify every maker payment witness (P2WPKH ECDSA
+		// SIGHASH_ALL or P2TR key-path BIP340 Schnorr) before signing our
+		// enclave inputs.
 		for _, i := range makerIns {
 			if len(signed.Tx.Inputs[i].Witness) == 0 {
 				return "", fmt.Errorf("%w: the maker did not sign input %d", ErrXcBadTerms, i)
 			}
-			if werr := restricted.CheckStandardWalletWitness(u.Coins[i].Script, signed.Tx.Inputs[i].Witness); werr != nil {
+			if werr := restricted.VerifyStandardWalletWitness(u, i, signed.Tx.Inputs[i].Witness, genesis); werr != nil {
 				sendXcFail(d.Crypter, send, "bad_terms", werr.Error())
 				return "", fmt.Errorf("%w: input %d: %v", ErrXcBadTerms, i, werr)
 			}
-		}
-		// Sign ONLY our wallet fee inputs BEFORE copying maker witnesses so
-		// SignOffered independently verifies the wallet cannot sign any maker
-		// input even if the maker already supplied a witness for it.
-		if err := p.Node.SignOffered(u, feeCoins); err != nil {
-			sendXcFail(d.Crypter, send, "bad_terms", err.Error())
-			return "", fmt.Errorf("%w: %v", ErrXcBadTerms, err)
 		}
 		for _, i := range makerIns {
 			u.Tx.Inputs[i].Witness = signed.Tx.Inputs[i].Witness

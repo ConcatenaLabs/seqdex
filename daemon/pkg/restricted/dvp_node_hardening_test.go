@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -372,4 +373,59 @@ func TestEffectiveWalletName(t *testing.T) {
 			t.Fatalf("want (\"\", false, nil), got (%q, %v, %v)", name, ok, err)
 		}
 	})
+}
+
+func TestEnclaveCoinsExactPrecisionAndMempoolFilter(t *testing.T) {
+	assetHex := strings.Repeat("aa", 32)
+	spk := append([]byte{0x51, 0x20}, bytes.Repeat([]byte{0x55}, 32)...)
+	spkHex := hex.EncodeToString(spk)
+	const (
+		bigTxid   = "1111111111111111111111111111111111111111111111111111111111111111"
+		spentTxid = "2222222222222222222222222222222222222222222222222222222222222222"
+		// 9007199254740993 = 2^53 + 1: float64(amount)*1e8 rounds to 2^53 (loses 1 atom).
+		wantExact uint64 = 9007199254740993
+	)
+	n := newTestRPCNode(t, func(method string, params []json.RawMessage) (interface{}, int, string) {
+		switch method {
+		case "scantxoutset":
+			return map[string]interface{}{
+				"success": true,
+				"unspents": []map[string]interface{}{
+					{"txid": bigTxid, "vout": 0, "asset": assetHex, "amount": json.Number("90071992.54740993")},
+					{"txid": spentTxid, "vout": 0, "asset": assetHex, "amount": json.Number("5.00000000")},
+				},
+			}, 0, ""
+		case "gettxout":
+			var txid string
+			_ = json.Unmarshal(params[0], &txid)
+			if txid == spentTxid {
+				// Spent in mempool -> gettxout(..., true) returns null.
+				return nil, 0, ""
+			}
+			if txid == bigTxid {
+				return map[string]interface{}{
+					"confirmations": 6,
+					"asset":         assetHex,
+					"value":         json.Number("90071992.54740993"),
+					"scriptPubKey":  map[string]interface{}{"hex": spkHex},
+				}, 0, ""
+			}
+			return nil, 0, ""
+		}
+		return nil, -32601, "unexpected " + method
+	})
+
+	cs, err := n.EnclaveCoins(spk, assetHex)
+	if err != nil {
+		t.Fatalf("EnclaveCoins: %v", err)
+	}
+	if len(cs) != 1 {
+		t.Fatalf("expected mempool-spent enclave coin filtered out, got %d coins: %+v", len(cs), cs)
+	}
+	if cs[0].Txid != bigTxid || cs[0].Value != wantExact {
+		t.Fatalf("EnclaveCoins precision loss: got (%s, %d), want (%s, %d)", cs[0].Txid, cs[0].Value, bigTxid, wantExact)
+	}
+	if _, err := SumCoins([]Coin{{Value: math.MaxUint64 - 5}, {Value: 10}}); err == nil {
+		t.Fatal("expected SumCoins overflow error")
+	}
 }

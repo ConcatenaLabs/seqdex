@@ -389,9 +389,14 @@ func ResumeRestrictedDvP(d *RestrictedDvP, st *RestrictedDvPState) (*RestrictedD
 		// Persist RespendTxid + all respend inputs BEFORE sendrawtransaction
 		// so a crash right after broadcast never loses the respend record.
 		rt, rerr := node.RespendWithHook(*target, feeAsset, rfa, dvpFeeVBytes, func(rtxid string, ins []restricted.Outpoint) error {
+			prevRt, prevIns := st.RespendTxid, st.RespendInputs
 			st.RespendTxid = rtxid
 			st.RespendInputs = append([]restricted.Outpoint(nil), ins...)
-			return d.persist(st)
+			if err := d.persist(st); err != nil {
+				st.RespendTxid, st.RespendInputs = prevRt, prevIns
+				return err
+			}
+			return nil
 		})
 		if rerr != nil {
 			var defRej *xchain.DefiniteBroadcastRejectionError
@@ -466,13 +471,18 @@ func dvpAllInputs(st *RestrictedDvPState) []restricted.Outpoint {
 	return out
 }
 
+// dvpReorgLookback is how many blocks before SignedBlockHeight recovery steps
+// back when the persisted SignedBlockHash was disconnected by a reorg.
+const dvpReorgLookback = 240
+
 // resolveDvPTxStatus determines whether txid is in the active chain, in the
 // mempool, or absent — and when absent (or when -txindex is disabled), inspects
-// inputs under a stable chain tip (starting from fromBlock, or fromHeight-6 on
-// the active chain if fromBlock was disconnected by a reorg) to detect txid
-// itself, final or non-final conflicts, and unspent inputs. A scan miss on one
-// input does not abort scanning other inputs so definitive evidence (txid
-// itself, a final conflict, or unspent paying coins) is still found.
+// inputs under a stable chain tip (starting from fromBlock, or
+// fromHeight-dvpReorgLookback on the active chain if fromBlock was disconnected
+// by a reorg) to detect txid itself, final or non-final conflicts, and unspent
+// inputs. A scan miss on one input does not abort scanning other inputs so
+// definitive evidence (txid itself, a final conflict, or unspent paying coins)
+// is still found.
 func resolveDvPTxStatus(node *restricted.Node, txid string, inputs []restricted.Outpoint, payingSet map[string]bool, fromBlock string, fromHeight int64, depth int64) (restricted.TxStatus, *dvpInputScan, error) {
 	ts, err := node.TxStatus(txid)
 	txIndexErr := err != nil && strings.Contains(err.Error(), "txindex")
@@ -490,8 +500,8 @@ func resolveDvPTxStatus(node *restricted.Node, txid string, inputs []restricted.
 	}
 	// Resolve an active-chain scan starting block hash: if the persisted
 	// fromBlock was disconnected by a reorg (or empty) and fromHeight is known,
-	// fall back to an active-chain block slightly before fromHeight so
-	// SpenderInfoSince does not drop to its 50-block fallback window.
+	// fall back to an active-chain block dvpReorgLookback blocks before
+	// fromHeight so SpenderInfoSince does not drop to its 50-block fallback.
 	scanStart := fromBlock
 	if fromHeight > 0 {
 		useHeight := scanStart == ""
@@ -501,7 +511,7 @@ func resolveDvPTxStatus(node *restricted.Node, txid string, inputs []restricted.
 			}
 		}
 		if useHeight {
-			h := fromHeight - 6
+			h := fromHeight - dvpReorgLookback
 			if h < 0 {
 				h = 0
 			}
@@ -542,6 +552,18 @@ func resolveDvPTxStatus(node *restricted.Node, txid string, inputs []restricted.
 			continue
 		}
 		info, serr := node.Chain.SpenderInfoSince(in.Txid, in.Vout, scanStart)
+		if serr != nil && strings.Contains(serr.Error(), "is spent but spender not found") {
+			// On a deep reorg (>dvpReorgLookback) or missing/stale fromBlock,
+			// widen the scan back to height 0 once so recovery never wedges.
+			var genHash string
+			if gerr := node.Chain.RPC().Call(&genHash, "getblockhash", int64(0)); gerr == nil && genHash != "" && genHash != scanStart {
+				if info2, serr2 := node.Chain.SpenderInfoSince(in.Txid, in.Vout, genHash); serr2 == nil {
+					info, serr = info2, nil
+				} else {
+					serr = serr2
+				}
+			}
+		}
 		if serr != nil {
 			if strings.Contains(serr.Error(), "is spent but spender not found") {
 				if scan.scanMissErr == nil {
