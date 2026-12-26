@@ -40,6 +40,7 @@ type restrictedMakerConfig struct {
 	potAsset     string
 	potAmount    uint64
 	rfaPerVb     uint64
+	rfaPerVbSet  bool
 	resume       bool
 }
 
@@ -216,10 +217,91 @@ func runRestrictedMaker(cfg restrictedMakerConfig) {
 		fatal("-rfa-per-vb must be > 0")
 	}
 	if cfg.resume {
-		if c.btcRPCURL == "" || c.seqRPCURL == "" || cfg.policyServer == "" || cfg.aid == "" || cfg.enclaveKey == nil {
-			fatal("-mode restricted -resume requires -btc-rpc, -xseq-rpc, -policy-server, -openamp-aid and -openamp-key")
+		if c.seqRPCURL == "" {
+			fatal("-mode restricted -resume requires -xseq-rpc")
 		}
-	} else if c.btcRPCURL == "" || c.seqRPCURL == "" || cfg.policyServer == "" || cfg.aid == "" || cfg.enclaveKey == nil ||
+		seqRPC, err := rpcFromURL(c.seqRPCURL)
+		if err != nil {
+			fatal("-xseq-rpc: %v", err)
+		}
+		seqChain := xchain.NewChain(seqRPC, c.seqWallet)
+		dvpParty := &restricted.Party{Node: &restricted.Node{Chain: seqChain}, Asset: c.asset}
+
+		// Always check whether any pending BTC-quoted restricted-*.json swaps
+		// exist; DvP recovery needs only -xseq-rpc and must never be blocked by
+		// unrelated BTC/policy configuration or an inherited SEQOB_BTC_RPC.
+		entries, rerr := os.ReadDir(c.stateDir)
+		if rerr != nil {
+			fatal("resume: reading -xstate-dir %s: %v", c.stateDir, rerr)
+		}
+		hasPendingBTCSwap := false
+		hasDvP := false
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+				continue
+			}
+			if strings.HasPrefix(e.Name(), "dvp-") {
+				hasDvP = true
+				continue
+			}
+			if strings.HasPrefix(e.Name(), "restricted-") {
+				b, berr := os.ReadFile(filepath.Join(c.stateDir, e.Name()))
+				if berr != nil {
+					hasPendingBTCSwap = true
+					continue
+				}
+				var res client.RestrictedResult
+				if jerr := json.Unmarshal(b, &res); jerr != nil || res.Pending() {
+					hasPendingBTCSwap = true
+				}
+			}
+		}
+		dvpOwed := 0
+		if hasDvP {
+			dvpOwed = resumeRestrictedDvP(cfg, dvpParty)
+		}
+		if !hasPendingBTCSwap {
+			if dvpOwed > 0 {
+				os.Exit(1)
+			}
+			return
+		}
+		if c.btcRPCURL == "" || cfg.policyServer == "" || cfg.aid == "" || cfg.enclaveKey == nil {
+			fatal("-mode restricted -resume with pending BTC swaps requires -btc-rpc, -xseq-rpc, -policy-server, -openamp-aid and -openamp-key")
+		}
+		btcRPC, err := rpcFromURL(c.btcRPCURL)
+		if err != nil {
+			fatal("-btc-rpc: %v", err)
+		}
+		params, err := xchain.BitcoinChainParams(c.btcChainName)
+		if err != nil {
+			fatal("-btc-chain: %v", err)
+		}
+		btcChain := xchain.NewBitcoinChain(btcRPC, c.btcWallet, params)
+		btcChain.SetFeeRate(c.btcFeeRate)
+		if err := btcChain.EnsureWalletLoaded(); err != nil {
+			fatal("%v", err)
+		}
+		party := &restricted.Party{Node: &restricted.Node{Chain: seqChain}, Policy: restricted.NewPolicy(cfg.policyServer),
+			AID: cfg.aid, Key: cfg.enclaveKey, Asset: c.asset}
+		btcMTP := func() (int64, error) {
+			var i struct {
+				MedianTime int64 `json:"mediantime"`
+			}
+			if err := btcRPC.Call(&i, "getblockchaininfo"); err != nil {
+				return 0, err
+			}
+			return i.MedianTime, nil
+		}
+		newOps := func(h []byte) (client.XcOps, error) {
+			return &client.LiveXcOps{Swap: xchain.NewSwapBitcoin(btcChain, seqChain, xchain.NewHashLockFromHash(h)), BTC: btcChain, SEQ: seqChain}, nil
+		}
+		if resumeRestrictedOnly(cfg, party, btcMTP, newOps)+dvpOwed > 0 {
+			os.Exit(1)
+		}
+		return
+	}
+	if c.btcRPCURL == "" || c.seqRPCURL == "" || cfg.policyServer == "" || cfg.aid == "" || cfg.enclaveKey == nil ||
 		cfg.potAsset == "" || cfg.potAmount == 0 {
 		fatal("-mode restricted requires -btc-rpc, -xseq-rpc, -policy-server, -openamp-aid, -openamp-key, -pot-asset and -pot-amount")
 	}
@@ -350,10 +432,23 @@ func runLockedRestrictedLift(stateDir, sid string, fn func() (string, bool, erro
 	return fn()
 }
 
-// resumeRestricted finishes every unsettled swap saved under -xstate-dir, in
-// turn, and returns how many still owe something (run it again later: a
-// refund opens only at its lock time).
+// resumeRestricted finishes every unsettled swap (and any DvP trades) saved
+// under -xstate-dir, in turn, and returns how many still owe something.
 func resumeRestricted(cfg restrictedMakerConfig, party *restricted.Party, btcMTP func() (int64, error),
+	newOps func([]byte) (client.XcOps, error)) int {
+	owed := resumeRestrictedOnly(cfg, party, btcMTP, newOps)
+	if entries, err := os.ReadDir(cfg.cross.stateDir); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasPrefix(e.Name(), "dvp-") && strings.HasSuffix(e.Name(), ".json") {
+				owed += resumeRestrictedDvP(cfg, party)
+				break
+			}
+		}
+	}
+	return owed
+}
+
+func resumeRestrictedOnly(cfg restrictedMakerConfig, party *restricted.Party, btcMTP func() (int64, error),
 	newOps func([]byte) (client.XcOps, error)) int {
 	if cfg.rfaPerVb == 0 {
 		fmt.Printf("resume: -rfa-per-vb must be > 0\n")

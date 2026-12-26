@@ -202,7 +202,7 @@ func main() {
 	spendFee := flag.Uint64("spend-fee", 1000, "cross: HTLC spend fee target in native sats (converted per-asset via the fee market)")
 	btcFeeRate := flag.Float64("btc-fee-rate", 0, "cross: the least sat/vB a BTC HTLC funding, claim or refund pays; it pays the live going rate, never under this (0: the chain's floor)")
 	xstateDir := flag.String("xstate-dir", "xmaker-sessions", "cross: directory for per-lift session state (keys/legs; the recovery material)")
-	resume := flag.Bool("resume", false, "instead of serving, finish every non-terminal session in -xstate-dir (post-restart on-chain claim/refund: cross, submarine, submarine-reverse, subasset, subasset-sell, gated) and exit; pass -maker-priv for sub-asset BUY claims. With -mode restricted and its flags, finish its saved swaps instead: claim the BTC with a secret read from the chain, claim the asset, or send the coins home once their refunds open; it exits non-zero while something is still owed, so run it again")
+	resume := flag.Bool("resume", false, "instead of serving, finish every non-terminal session in -xstate-dir (post-restart on-chain claim/refund: cross, submarine, submarine-reverse, subasset, subasset-sell, gated) and exit; pass -maker-priv for sub-asset BUY claims. With -mode restricted, finish saved restricted swaps and DvP trades (with -quote-asset, resume DvP trades without -btc-rpc): claim BTC/assets, refund expired locks, or respend unmined DvP paying coins after their wait; exits non-zero while something is still owed")
 	lnSocket := flag.String("ln-socket", "", "lightning/pureln: the maker's SeqLN-on-Bitcoin lightning-rpc unix socket (BTC leg; required for -mode lightning and -mode pureln)")
 	subAnchor := flag.Int64("sub-anchor-depth", 3, "lightning: Bitcoin-anchor depth the maker requires on the taker's asset funding before it pays the invoice (>=2; the submarine cross-leg safety gate)")
 	max0conf := flag.Uint64("max-0conf", 0, "lightning: 0-conf LP-fronting cap (asset atoms). Trades whose on-chain asset leg is <= this settle INSTANTLY (skip the anchor-bury wait); the maker/taker fronts the Bitcoin-reorg risk. Advertised in the offer's LightningTerms. 0 = disabled (always anchor-gate).")
@@ -221,9 +221,13 @@ func main() {
 	minLot := flag.Uint64("min-lot", 0, "gated: the least a fill takes, in base atoms (0 = the whole order)")
 	flag.Parse()
 	minBTCConfSet := false
+	rfaPerVbSet := false
 	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "min-btc-conf" {
+		switch f.Name {
+		case "min-btc-conf":
 			minBTCConfSet = true
+		case "rfa-per-vb":
+			rfaPerVbSet = true
 		}
 	})
 	// Secrets and RPC URLs may come from the environment instead of the command line,
@@ -271,19 +275,27 @@ func main() {
 			fatal("-min-anchor-depth %d exceeds uint32", *minAnchor)
 		}
 		if q := *quoteAsset; q != "" && !offer.IsBTCSentinel(q) {
-			if *resume {
-				fatal("-mode restricted -resume is for bitcoin-quoted restricted swaps (omit -quote-asset)")
+			var mk *btcec.PrivateKey
+			var mkPubHex string
+			var ek *btcec.PrivateKey
+			if !*resume {
+				mk = loadOrGenKey(*makerPriv)
+				mkPubHex = hex.EncodeToString(mk.PubKey().SerializeCompressed())
+				if *openampKey != "" {
+					ek = hexKey(*openampKey)
+				}
+			} else if *openampKey != "" {
+				ek = hexKey(*openampKey)
 			}
-			mk := loadOrGenKey(*makerPriv)
 			rc := restrictedMakerConfig{
 				cross: crossMakerConfig{relay: strings.TrimRight(*relay, "/"), makerKey: mk,
-					makerPubHex: hex.EncodeToString(mk.PubKey().SerializeCompressed()), asset: *base, side: *side,
+					makerPubHex: mkPubHex, asset: *base, side: *side,
 					assetAmt: *baseAmt, btcAmt: *quoteAmt, expiry: *expiry, minAnchor: uint32(*minAnchor), offerID: *offerID,
 					btcRPCURL: *btcRPCURL, btcWallet: *btcWallet, btcChainName: *btcChainName,
 					seqRPCURL: *xseqRPCURL, seqWallet: *xseqWallet, minBTCConf: *minBTCConf, spendFee: *spendFee,
 					stateDir: *xstateDir, btcFeeRate: *btcFeeRate},
-				policyServer: strings.TrimRight(*policyServer, "/"), aid: *openampAID, enclaveKey: hexKey(*openampKey),
-				potAsset: *potAsset, potAmount: *potAmount, rfaPerVb: *rfaPerVb,
+				policyServer: strings.TrimRight(*policyServer, "/"), aid: *openampAID, enclaveKey: ek,
+				potAsset: *potAsset, potAmount: *potAmount, rfaPerVb: *rfaPerVb, rfaPerVbSet: rfaPerVbSet, resume: *resume,
 			}
 			runRestrictedDvPMaker(rc, q)
 			return
@@ -306,7 +318,7 @@ func main() {
 				seqRPCURL: *xseqRPCURL, seqWallet: *xseqWallet, minBTCConf: *minBTCConf, spendFee: *spendFee,
 				stateDir: *xstateDir, btcFeeRate: *btcFeeRate},
 			policyServer: strings.TrimRight(*policyServer, "/"), aid: *openampAID, enclaveKey: ek,
-			potAsset: *potAsset, potAmount: *potAmount, rfaPerVb: *rfaPerVb, resume: *resume,
+			potAsset: *potAsset, potAmount: *potAmount, rfaPerVb: *rfaPerVb, rfaPerVbSet: rfaPerVbSet, resume: *resume,
 		}
 		runRestrictedMaker(rc)
 		return
@@ -2146,7 +2158,7 @@ func persistXSession(dir, sid, offerID string, r *client.MakerForwardResult) {
 		BtcClaimTxid: r.BtcClaimTxid, SeqRefundTx: r.SeqRefundTx,
 		RefundBuried: r.RefundBuried,
 		Settled:      r.Settled,
-		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+		UpdatedAt:    time.Now().UTC().Format(time.RFC3339),
 	}
 	if len(r.HashH) > 0 {
 		st.HashHex = hex.EncodeToString(r.HashH)

@@ -19,6 +19,7 @@ package main
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -86,7 +87,7 @@ func (s *restrictedServer) serve(first *seqobv1.Offer) {
 	o := first // the offer served now; replaced, under mu, by the next quote after a fill
 	current := func() *seqobv1.Offer { mu.Lock(); defer mu.Unlock(); return o }
 	inboxes := map[string]chan []byte{}
-	inFlight, filled := 0, false
+	inFlight, filled, pendingExit := 0, false, false
 	retiring := false          // the process is withdrawing its quote to exit: no new lift
 	var exitDue *seqobv1.Offer // the quote whose exit came due during a lift
 	setBusyFn(func() int { mu.Lock(); defer mu.Unlock(); return inFlight })
@@ -140,7 +141,7 @@ func (s *restrictedServer) serve(first *seqobv1.Offer) {
 		_, data, err := s.ws.current().ReadMessage()
 		if err != nil {
 			mu.Lock()
-			done := filled && inFlight == 0
+			done := filled && !pendingExit && inFlight == 0
 			mu.Unlock()
 			if done {
 				fmt.Println("offer filled and no lift in flight; exiting (restart to quote again)")
@@ -203,15 +204,27 @@ func (s *restrictedServer) serve(first *seqobv1.Offer) {
 			}
 			go func(sid string, lifted *seqobv1.Offer, in chan []byte) {
 				txid, settled, err := s.lift(sid, lifted, cr, in, send)
+				pending := !settled && errors.Is(err, client.ErrDvPPending)
 				mu.Lock()
 				inFlight--
 				delete(inboxes, sid)
 				if settled {
 					filled = true
 				}
+				if pending {
+					filled = true
+					pendingExit = true
+				}
 				due := exitDue
 				exitDue = nil
 				mu.Unlock()
+				if pending {
+					fmt.Printf("lift %s left pending: %v; withdrawing offer %s until reconciled with -resume\n", sid, err, lifted.GetOfferId())
+					s.withdraw(lifted)
+					time.Sleep(s.retryPause)
+					s.exit(1)
+					return
+				}
 				if !settled {
 					fmt.Printf("lift %s ended: %v (the offer stays)\n", sid, err)
 					if due != nil {

@@ -210,8 +210,19 @@ func (n *Node) LockFeeNeed(potAsset string, potValue, rfaPerVb uint64) (lockFee,
 
 // selectWalletCoins selects confirmed explicit spendable wallet coins of an
 // asset worth at least need, excluding coins currently reserved in memory.
-// Caller must hold n.selectMu.
+// When nativeSegwitOnly is true, only standard P2WPKH and P2TR coins are
+// selected (required for DvP inputs, which must sign via witness without
+// scriptSig or non-standard witness stacks). Caller must hold n.selectMu.
 func (n *Node) selectWalletCoins(asset string, need uint64) ([]Coin, error) {
+	return n.selectWalletCoinsFiltered(asset, need, false)
+}
+
+func isStandardWalletSPK(spk []byte) bool {
+	return (len(spk) == 22 && spk[0] == 0x00 && spk[1] == 0x14) ||
+		(len(spk) == 34 && spk[0] == 0x51 && spk[1] == 0x20)
+}
+
+func (n *Node) selectWalletCoinsFiltered(asset string, need uint64, nativeSegwitOnly bool) ([]Coin, error) {
 	var us []struct {
 		Txid         string      `json:"txid"`
 		Vout         uint32      `json:"vout"`
@@ -220,6 +231,7 @@ func (n *Node) selectWalletCoins(asset string, need uint64) ([]Coin, error) {
 		ScriptPubKey string      `json:"scriptPubKey"`
 		Spendable    bool        `json:"spendable"`
 		AmountBlind  string      `json:"amountblinder"`
+		AssetBlind   string      `json:"assetblinder"`
 	}
 	if err := n.rpc().Call(&us, "listunspent", 1, 9999999, []string{}, false, map[string]interface{}{"asset": asset}); err != nil {
 		return nil, err
@@ -228,15 +240,18 @@ func (n *Node) selectWalletCoins(asset string, need uint64) ([]Coin, error) {
 	if err != nil {
 		return nil, err
 	}
+	isBlinded := func(h string) bool {
+		return h != "" && strings.Trim(h, "0") != ""
+	}
 	var cands []Coin
 	for _, u := range us {
-		if u.Asset != asset || !u.Spendable || (u.AmountBlind != "" && strings.Trim(u.AmountBlind, "0") != "") {
+		if !strings.EqualFold(u.Asset, asset) || !u.Spendable || isBlinded(u.AmountBlind) || isBlinded(u.AssetBlind) {
 			continue
 		}
 		if n.isReserved(u.Txid, u.Vout) {
 			continue
 		}
-		v, err := atoms(u.Amount)
+		v, err := atomsExact(u.Amount)
 		if err != nil {
 			return nil, err
 		}
@@ -247,7 +262,10 @@ func (n *Node) selectWalletCoins(asset string, need uint64) ([]Coin, error) {
 		if err != nil {
 			return nil, err
 		}
-		cands = append(cands, Coin{Txid: u.Txid, Vout: u.Vout, Asset: a, Value: v, Script: spk})
+		if nativeSegwitOnly && !isStandardWalletSPK(spk) {
+			continue
+		}
+		cands = append(cands, Coin{Txid: strings.ToLower(u.Txid), Vout: u.Vout, Asset: a, Value: v, Script: spk})
 	}
 	sortCoinsLargestFirst(cands)
 	var got []Coin
@@ -279,6 +297,23 @@ func (n *Node) WalletCoins(asset string, need uint64) ([]Coin, error) {
 		return nil, err
 	}
 	if err := n.Lock(got); err != nil {
+		return nil, err
+	}
+	return got, nil
+}
+
+// WalletCoinsTemp selects confirmed explicit standard-wallet (P2WPKH/P2TR)
+// coins of an asset worth at least need, largest first, and locks them
+// non-persistently so a crash before persisting recovery state never strands
+// persistent wallet locks and selected coins are always DvP-signable.
+func (n *Node) WalletCoinsTemp(asset string, need uint64) ([]Coin, error) {
+	n.selectMu.Lock()
+	defer n.selectMu.Unlock()
+	got, err := n.selectWalletCoinsFiltered(asset, need, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := n.LockTemp(got); err != nil {
 		return nil, err
 	}
 	return got, nil
@@ -448,21 +483,35 @@ func (n *Node) signWalletInputs(u *Unsigned, start int, label string) error {
 	return nil
 }
 
-// SignOffered signs, with the wallet, the inputs of a trade that spend the
-// coins offered, and no other. A wallet signs every input it can, and its
-// own list of its coins is never complete: a coin whose trade a reorg
-// un-mined, and a conflicting spend then cancelled, is unspent on the chain
-// while the wallet, still counting the cancelled trade as its spend, lists
-// it nowhere. So the inputs to sign are named by the coins offered, never by
-// what the wallet lists, and a wallet that would sign any other input refuses
-// the trade: that input is a coin of ours that we never offered.
+// SignOffered signs, with the wallet, the native-segwit/taproot inputs of a
+// trade that spend the coins offered, and no other. A wallet signs every input
+// it can, and its own list of its coins is never complete: a coin whose trade
+// a reorg un-mined, and a conflicting spend then cancelled, is unspent on the
+// chain while the wallet, still counting the cancelled trade as its spend,
+// lists it nowhere. So the inputs to sign are named by the coins offered, never
+// by what the wallet lists, and a wallet that would sign any other input
+// (witness or scriptSig) refuses the trade: that input is a coin of ours that
+// we never offered. Every offered input must gain a non-empty witness without
+// mutating scriptSig (preserving u.Txid()).
 func (n *Node) SignOffered(u *Unsigned, offered []Coin) error {
+	if u == nil || u.Tx == nil {
+		return fmt.Errorf("cannot sign nil transaction")
+	}
+	if len(offered) == 0 {
+		return fmt.Errorf("no offered wallet coins to sign")
+	}
+	origTxid := u.Txid()
 	raw, err := u.Hex()
 	if err != nil {
 		return err
 	}
 	var res struct {
-		Hex string `json:"hex"`
+		Hex    string `json:"hex"`
+		Errors []struct {
+			Txid  string `json:"txid"`
+			Vout  uint32 `json:"vout"`
+			Error string `json:"error"`
+		} `json:"errors"`
 	}
 	if err := n.rpc().Call(&res, "signrawtransactionwithwallet", raw); err != nil {
 		return err
@@ -474,21 +523,52 @@ func (n *Node) SignOffered(u *Unsigned, offered []Coin) error {
 	if len(signed.Inputs) != len(u.Tx.Inputs) {
 		return fmt.Errorf("the wallet returned %d inputs for %d", len(signed.Inputs), len(u.Tx.Inputs))
 	}
+	for i := range signed.Inputs {
+		gotOp := InputOutpoint(signed.Inputs[i])
+		wantOp := InputOutpoint(u.Tx.Inputs[i])
+		if outpointKey(gotOp.Txid, gotOp.Vout) != outpointKey(wantOp.Txid, wantOp.Vout) {
+			return fmt.Errorf("the wallet reordered input %d (%s:%d != %s:%d)", i, gotOp.Txid, gotOp.Vout, wantOp.Txid, wantOp.Vout)
+		}
+	}
 	mine := map[int]bool{}
 	for _, i := range OfferedInputs(u, offered) {
 		mine[i] = true
 	}
+	if len(mine) != len(offered) {
+		return fmt.Errorf("transaction matched %d of %d offered wallet inputs", len(mine), len(offered))
+	}
+	errByOutpoint := make(map[string]string, len(res.Errors))
+	for _, e := range res.Errors {
+		if e.Error != "" {
+			errByOutpoint[outpointKey(e.Txid, e.Vout)] = e.Error
+		}
+	}
 	for i, in := range signed.Inputs {
-		if !mine[i] && !sameWitness(in.Witness, u.Tx.Inputs[i].Witness) {
+		if !mine[i] && (!sameWitness(in.Witness, u.Tx.Inputs[i].Witness) || !bytes.Equal(in.Script, u.Tx.Inputs[i].Script)) {
 			op := InputOutpoint(u.Tx.Inputs[i])
 			return fmt.Errorf("the wallet would sign input %d, %s:%d, a coin of ours not offered", i, op.Txid, op.Vout)
 		}
 	}
 	for i := range mine {
-		if len(signed.Inputs[i].Witness) == 0 {
-			continue
+		op := InputOutpoint(u.Tx.Inputs[i])
+		if msg, bad := errByOutpoint[outpointKey(op.Txid, op.Vout)]; bad {
+			return fmt.Errorf("wallet signing failed for offered input %d (%s:%d): %s", i, op.Txid, op.Vout, msg)
 		}
+		if !bytes.Equal(signed.Inputs[i].Script, u.Tx.Inputs[i].Script) {
+			return fmt.Errorf("offered input %d (%s:%d) requires a scriptSig, which changes txid", i, op.Txid, op.Vout)
+		}
+		if len(signed.Inputs[i].Witness) == 0 {
+			return fmt.Errorf("wallet did not sign offered input %d (%s:%d)", i, op.Txid, op.Vout)
+		}
+	}
+	if signed.TxHash().String() != origTxid {
+		return fmt.Errorf("the wallet returned a different transaction (%s != %s)", signed.TxHash().String(), origTxid)
+	}
+	for i := range mine {
 		u.Tx.Inputs[i].Witness = signed.Inputs[i].Witness
+	}
+	if u.Txid() != origTxid {
+		return fmt.Errorf("signing offered inputs changed txid (%s -> %s)", origTxid, u.Txid())
 	}
 	return nil
 }
@@ -514,37 +594,130 @@ func (n *Node) Broadcast(u *Unsigned) (string, error) {
 	return n.Chain.Broadcast(raw)
 }
 
-// CoinAt reads an unspent explicit output.
-func (n *Node) CoinAt(txid string, vout uint32) (*Coin, error) {
+func (n *Node) coinAtWithConf(txid string, vout uint32) (*Coin, int64, error) {
 	var o *struct {
-		Value        json.Number `json:"value"`
-		Asset        string      `json:"asset"`
-		ScriptPubKey struct {
+		Confirmations int64       `json:"confirmations"`
+		Value         json.Number `json:"value"`
+		Asset         string      `json:"asset"`
+		AssetCommit   string      `json:"assetcommitment"`
+		ValueCommit   string      `json:"valuecommitment"`
+		ScriptPubKey  struct {
 			Hex string `json:"hex"`
 		} `json:"scriptPubKey"`
 	}
 	if err := n.rpc().Call(&o, "gettxout", txid, vout, true); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if o == nil {
-		return nil, nil
+		return nil, 0, nil
 	}
-	if o.Asset == "" {
-		return nil, fmt.Errorf("%s:%d is not explicit", txid, vout)
+	if o.Asset == "" || o.AssetCommit != "" || o.ValueCommit != "" || o.Value.String() == "" {
+		return nil, 0, fmt.Errorf("%s:%d is not explicit", txid, vout)
 	}
 	a, err := ReverseHex(o.Asset)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	v, err := atoms(o.Value)
+	v, err := atomsExact(o.Value)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
+	}
+	if v == 0 {
+		return nil, 0, fmt.Errorf("%s:%d has zero value", txid, vout)
 	}
 	spk, err := hex.DecodeString(o.ScriptPubKey.Hex)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return &Coin{Txid: txid, Vout: vout, Asset: a, Value: v, Script: spk}, nil
+	return &Coin{Txid: strings.ToLower(txid), Vout: vout, Asset: a, Value: v, Script: spk}, o.Confirmations, nil
+}
+
+// CoinAt reads an unspent explicit output.
+func (n *Node) CoinAt(txid string, vout uint32) (*Coin, error) {
+	c, _, err := n.coinAtWithConf(txid, vout)
+	return c, err
+}
+
+// ConfirmedCoinAt reads an unspent explicit output and refuses unconfirmed
+// (0-conf mempool) coins so counterparty inputs cannot depend on unconfirmed
+// parent transactions.
+func (n *Node) ConfirmedCoinAt(txid string, vout uint32) (*Coin, error) {
+	c, confs, err := n.coinAtWithConf(txid, vout)
+	if err != nil || c == nil {
+		return c, err
+	}
+	if confs < 1 {
+		return nil, fmt.Errorf("%s:%d is unconfirmed (confirmations=%d)", c.Txid, c.Vout, confs)
+	}
+	return c, nil
+}
+
+// IsOwnScript reports whether spk decodes to any address recognized as owned
+// (ismine or iswatchonly) by the wallet. This catches wallet-controlled coins
+// even when they are hidden from listunspent (e.g. behind an evicted tx).
+func (n *Node) IsOwnScript(spk []byte) (bool, error) {
+	own, _, err := n.inspectScriptOwnership(spk)
+	return own, err
+}
+
+// InspectScriptOwnership decodes spk and reports both whether any decoded
+// address belongs to the wallet (ismine or iswatchonly) and whether spk had at
+// least one standard address representation.
+func (n *Node) InspectScriptOwnership(spk []byte) (owned bool, addressable bool, err error) {
+	return n.inspectScriptOwnership(spk)
+}
+
+func (n *Node) inspectScriptOwnership(spk []byte) (bool, bool, error) {
+	if len(spk) == 0 {
+		return false, false, nil
+	}
+	var dec struct {
+		Address   string   `json:"address"`
+		Addresses []string `json:"addresses"`
+		P2SH      string   `json:"p2sh"`
+		Segwit    *struct {
+			Address   string   `json:"address"`
+			Addresses []string `json:"addresses"`
+		} `json:"segwit"`
+	}
+	if err := n.rpc().Call(&dec, "decodescript", hex.EncodeToString(spk)); err != nil {
+		return false, false, err
+	}
+	seen := map[string]bool{}
+	var addrs []string
+	add := func(a string) {
+		if a != "" && !seen[a] {
+			seen[a] = true
+			addrs = append(addrs, a)
+		}
+	}
+	add(dec.Address)
+	for _, a := range dec.Addresses {
+		add(a)
+	}
+	// Only direct addresses establish whether spk itself has a standard
+	// address representation; also query segwit/p2sh wrappers for ownership.
+	addressable := len(addrs) > 0
+	if dec.Segwit != nil {
+		add(dec.Segwit.Address)
+		for _, a := range dec.Segwit.Addresses {
+			add(a)
+		}
+	}
+	add(dec.P2SH)
+	for _, addr := range addrs {
+		var info struct {
+			IsMine      bool `json:"ismine"`
+			IsWatchOnly bool `json:"iswatchonly"`
+		}
+		if err := n.rpc().Call(&info, "getaddressinfo", addr); err != nil {
+			return false, addressable, err
+		}
+		if info.IsMine || info.IsWatchOnly {
+			return true, addressable, nil
+		}
+	}
+	return false, addressable, nil
 }
 
 // InMempool says whether the node's mempool holds txid.
@@ -596,10 +769,143 @@ func (ts TxStatus) Final(requiredDepth int64) bool {
 	return ts.AnchorDepth >= requiredDepth
 }
 
+// EffectiveWalletName returns the wallet name currently served by the node's
+// RPC endpoint via getwalletinfo. If the RPC endpoint does not implement
+// getwalletinfo (e.g. a lightweight test stub returning -32601), it returns
+// ("", false, nil) so callers can fall back to the configured flag name.
+func (n *Node) EffectiveWalletName() (string, bool, error) {
+	var info struct {
+		WalletName string `json:"walletname"`
+	}
+	if err := n.rpc().Call(&info, "getwalletinfo"); err != nil {
+		low := strings.ToLower(err.Error())
+		if strings.Contains(low, "method not found") || strings.Contains(low, "-32601") {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	return info.WalletName, true, nil
+}
+
+// BlockTxStatus evaluates active-chain confirmation, PoS certification, and
+// Bitcoin anchor burial status for a transaction confirmed in blockHash.
+// If blockHash is no longer on the active chain (confirmations <= 0), it
+// returns a zero TxStatus (InChain == false) and nil error.
+func (n *Node) BlockTxStatus(blockHash string) (TxStatus, error) {
+	var ts TxStatus
+	if blockHash == "" {
+		return ts, nil
+	}
+	var hdr struct {
+		Confirmations int64  `json:"confirmations"`
+		Height        int64  `json:"height"`
+		AnchorHeight  *int64 `json:"anchorheight"`
+		posfinality.Header
+	}
+	if err := n.rpc().Call(&hdr, "getblockheader", blockHash, true); err != nil {
+		return ts, err
+	}
+	if hdr.Confirmations <= 0 {
+		return ts, nil
+	}
+	ts.InChain = true
+	ts.BlockHash = blockHash
+	ts.Height = hdr.Height
+	ts.Confirmations = hdr.Confirmations
+	ts.HeaderDepth = hdr.AnchorDepth
+	ts.Certified, ts.CertPresent = hdr.Verdict()
+	var certHash string
+	if hdr.PosFinal == nil && ts.CertPresent && !ts.Certified {
+		cert, ch, cerr := n.certifiedAbove(hdr.Height, hdr.Confirmations)
+		if cerr != nil {
+			return ts, cerr
+		}
+		ts.Certified = cert
+		if cert {
+			certHash = ch
+		}
+	}
+	st, aerr := n.Chain.GetAnchorStatus()
+	if aerr != nil {
+		if strings.Contains(aerr.Error(), "not enabled") {
+			ts.Anchored = false
+			ts.AnchorDepth = hdr.Confirmations - 1
+		} else {
+			return ts, aerr
+		}
+	} else {
+		ts.Anchored = true
+		ts.AnchorStatus = st.AnchorStatus
+		if hdr.AnchorHeight == nil {
+			ts.BlockAnchorMissing = true
+		} else {
+			depth := st.AnchorHeight - *hdr.AnchorHeight
+			if depth < 0 {
+				depth = 0
+			}
+			if hdr.AnchorDepth != nil && *hdr.AnchorDepth < depth {
+				depth = *hdr.AnchorDepth
+			}
+			ts.AnchorDepth = depth
+		}
+	}
+	// Re-verify blockHash is still on the active chain and re-evaluate its
+	// finality verdict after descendant/anchor queries so a mid-call reorg or
+	// conflict state change cannot splice inconsistent finality observations.
+	var recheck struct {
+		Confirmations int64  `json:"confirmations"`
+		Height        int64  `json:"height"`
+		AnchorDepth   *int64 `json:"anchordepth"`
+		posfinality.Header
+	}
+	if err := n.rpc().Call(&recheck, "getblockheader", blockHash, true); err != nil {
+		return TxStatus{}, err
+	}
+	if recheck.Confirmations <= 0 || recheck.Height != hdr.Height {
+		return TxStatus{}, nil
+	}
+	if reCert, rePresent := recheck.Verdict(); rePresent {
+		ts.CertPresent = true
+		if recheck.PosFinal != nil || (!reCert && hdr.PosFinal != nil) {
+			ts.Certified = reCert
+		} else if !reCert && !ts.Certified {
+			ts.Certified = false
+		}
+	}
+	// If certification came from a legacy descendant block, re-verify that
+	// certifying descendant is still on the active chain and still certifies so
+	// a reorg that keeps blockHash active while disconnecting the certified
+	// descendant cannot produce a stale Certified=true verdict.
+	if ts.Certified && certHash != "" {
+		var certRecheck struct {
+			Confirmations int64 `json:"confirmations"`
+			posfinality.Header
+		}
+		if cerr := n.rpc().Call(&certRecheck, "getblockheader", certHash, true); cerr != nil {
+			return TxStatus{}, cerr
+		}
+		cCert, cPresent := certRecheck.Verdict()
+		if certRecheck.Confirmations <= 0 || !cPresent || !cCert {
+			ts.Certified = false
+		}
+	}
+	if !ts.Anchored && recheck.Confirmations-1 < ts.AnchorDepth {
+		ts.AnchorDepth = recheck.Confirmations - 1
+	}
+	if ts.Anchored && recheck.AnchorDepth != nil && (ts.HeaderDepth == nil || *recheck.AnchorDepth < *ts.HeaderDepth) {
+		ts.HeaderDepth = recheck.AnchorDepth
+		if *recheck.AnchorDepth < ts.AnchorDepth {
+			ts.AnchorDepth = *recheck.AnchorDepth
+		}
+	}
+	return ts, nil
+}
+
 // TxStatus reports whether txid is in a block of the active chain (with its
 // PoS certification and Bitcoin anchor burial), in the mempool, or absent from
-// both. Transport or RPC errors (including a node without -txindex) are
-// returned as errors, never reported as absence.
+// both. On a node without -txindex, it falls back to wallet gettransaction
+// when the wallet holds a confirmed copy of txid; transport or unresolved
+// txindex errors are returned as errors, never reported as absence.
 func (n *Node) TxStatus(txid string) (TxStatus, error) {
 	var ts TxStatus
 	var tx struct {
@@ -608,6 +914,19 @@ func (n *Node) TxStatus(txid string) (TxStatus, error) {
 	}
 	if err := n.rpc().Call(&tx, "getrawtransaction", txid, true); err != nil {
 		if strings.Contains(err.Error(), "txindex") {
+			var wtx struct {
+				BlockHash     string `json:"blockhash"`
+				Confirmations int64  `json:"confirmations"`
+			}
+			if werr := n.rpc().Call(&wtx, "gettransaction", txid); werr == nil && wtx.BlockHash != "" && wtx.Confirmations > 0 {
+				bts, berr := n.BlockTxStatus(wtx.BlockHash)
+				if berr != nil {
+					return ts, berr
+				}
+				if bts.InChain {
+					return bts, nil
+				}
+			}
 			return ts, err
 		}
 		if strings.Contains(err.Error(), "No such mempool or blockchain transaction") {
@@ -616,53 +935,12 @@ func (n *Node) TxStatus(txid string) (TxStatus, error) {
 		return ts, err
 	}
 	if tx.BlockHash != "" && (tx.Confirmations == nil || *tx.Confirmations > 0) {
-		var hdr struct {
-			Confirmations int64  `json:"confirmations"`
-			Height        int64  `json:"height"`
-			AnchorHeight  *int64 `json:"anchorheight"`
-			posfinality.Header
+		bts, berr := n.BlockTxStatus(tx.BlockHash)
+		if berr != nil {
+			return ts, berr
 		}
-		if err := n.rpc().Call(&hdr, "getblockheader", tx.BlockHash, true); err != nil {
-			return ts, err
-		}
-		if hdr.Confirmations > 0 {
-			ts.InChain = true
-			ts.BlockHash = tx.BlockHash
-			ts.Height = hdr.Height
-			ts.Confirmations = hdr.Confirmations
-			ts.HeaderDepth = hdr.AnchorDepth
-			ts.Certified, ts.CertPresent = hdr.Verdict()
-			if hdr.PosFinal == nil && ts.CertPresent && !ts.Certified {
-				cert, cerr := n.certifiedAbove(hdr.Height, hdr.Confirmations)
-				if cerr != nil {
-					return ts, cerr
-				}
-				ts.Certified = cert
-			}
-			st, aerr := n.Chain.GetAnchorStatus()
-			if aerr != nil {
-				if strings.Contains(aerr.Error(), "not enabled") {
-					ts.Anchored = false
-					ts.AnchorDepth = hdr.Confirmations - 1
-					return ts, nil
-				}
-				return ts, aerr
-			}
-			ts.Anchored = true
-			ts.AnchorStatus = st.AnchorStatus
-			if hdr.AnchorHeight == nil {
-				ts.BlockAnchorMissing = true
-			} else {
-				depth := st.AnchorHeight - *hdr.AnchorHeight
-				if depth < 0 {
-					depth = 0
-				}
-				if hdr.AnchorDepth != nil && *hdr.AnchorDepth < depth {
-					depth = *hdr.AnchorDepth
-				}
-				ts.AnchorDepth = depth
-			}
-			return ts, nil
+		if bts.InChain {
+			return bts, nil
 		}
 	}
 	var entry json.RawMessage
@@ -676,9 +954,10 @@ func (n *Node) TxStatus(txid string) (TxStatus, error) {
 	return ts, nil
 }
 
-// certifiedAbove looks for a legacy descendant certificate. At the activation
-// boundary the first explicit verdict already accounts for later proofs.
-func (n *Node) certifiedAbove(height, confirmations int64) (bool, error) {
+// certifiedAbove looks for a legacy descendant certificate and returns the
+// certifying block hash when one is found. At the activation boundary the first
+// explicit verdict already accounts for later proofs.
+func (n *Node) certifiedAbove(height, confirmations int64) (bool, string, error) {
 	top := height + confirmations - 1
 	if top > height+certLookback {
 		top = height + certLookback
@@ -686,17 +965,20 @@ func (n *Node) certifiedAbove(height, confirmations int64) (bool, error) {
 	for h := height + 1; h <= top; h++ {
 		var bh string
 		if err := n.rpc().Call(&bh, "getblockhash", h); err != nil {
-			return false, err
+			return false, "", err
 		}
 		var hdr posfinality.Header
 		if err := n.rpc().Call(&hdr, "getblockheader", bh, true); err != nil {
-			return false, err
+			return false, "", err
 		}
 		if final, _ := hdr.Verdict(); hdr.PosFinal != nil || final {
-			return final, nil
+			if final {
+				return true, bh, nil
+			}
+			return false, "", nil
 		}
 	}
-	return false, nil
+	return false, "", nil
 }
 
 // AbandonTransaction marks an unconfirmed, non-mempool wallet transaction as
@@ -1069,21 +1351,34 @@ func (n *Node) BlockBuried(blockHash string, depth int64) (bool, error) {
 	certified, present := hdr.Verdict()
 	if present && !certified {
 		if hdr.PosFinal == nil {
-			cert, err := n.certifiedAbove(hdr.Height, hdr.Confirmations)
+			cert, certHash, err := n.certifiedAbove(hdr.Height, hdr.Confirmations)
 			if err != nil {
 				return false, err
 			}
 			if !cert {
 				return false, nil
 			}
-			// Re-verify blockHash is still on the active chain after scanning
-			// descendants so a mid-scan reorg cannot pair a fork's certificate
-			// with a disconnected block.
+			// Re-verify blockHash and its certifying descendant are still on
+			// the active chain after scanning descendants so a mid-scan reorg
+			// cannot pair a fork's certificate with a disconnected block.
 			active, aerr := n.Chain.BlockOnActiveChain(blockHash)
-			if aerr != nil {
+			if aerr != nil || !active {
 				return false, aerr
 			}
-			return active, nil
+			if certHash != "" {
+				var certRecheck struct {
+					Confirmations int64 `json:"confirmations"`
+					posfinality.Header
+				}
+				if cerr := n.rpc().Call(&certRecheck, "getblockheader", certHash, true); cerr != nil {
+					return false, cerr
+				}
+				cCert, cPresent := certRecheck.Verdict()
+				if certRecheck.Confirmations <= 0 || !cPresent || !cCert {
+					return false, nil
+				}
+			}
+			return true, nil
 		}
 		return false, nil
 	}
@@ -1517,6 +1812,17 @@ func (n *Node) WalletOutpoints() (map[string]bool, error) {
 // c's asset is accepted and covers the fee). Any temporary fee-coin locks are
 // released on every error path.
 func (n *Node) Respend(c Coin, feeAsset string, rfaPerVb, vsize uint64) (string, error) {
+	return n.RespendWithHook(c, feeAsset, rfaPerVb, vsize, nil)
+}
+
+// RespendWithHook is Respend with an optional beforeBroadcast callback invoked
+// after the respend transaction is built and signed, immediately before
+// sendrawtransaction. It receives the respend txid and all input outpoints so
+// callers can durably persist recovery state before broadcast. If
+// beforeBroadcast fails, the transaction is not broadcast and temporary fee
+// locks are released. On a definite JSON-RPC broadcast rejection, the returned
+// error wraps *xchain.DefiniteBroadcastRejectionError.
+func (n *Node) RespendWithHook(c Coin, feeAsset string, rfaPerVb, vsize uint64, beforeBroadcast func(txid string, inputs []Outpoint) error) (string, error) {
 	if rfaPerVb == 0 {
 		return "", fmt.Errorf("fee rate must be positive")
 	}
@@ -1530,6 +1836,18 @@ func (n *Node) Respend(c Coin, feeAsset string, rfaPerVb, vsize uint64) (string,
 
 	broadcastReconciled := func(u *Unsigned) (string, error) {
 		txid := u.Txid()
+		inOps := make([]Outpoint, 0, len(u.Tx.Inputs))
+		xIns := make([]xchain.Outpoint, 0, len(u.Tx.Inputs))
+		for _, in := range u.Tx.Inputs {
+			op := InputOutpoint(in)
+			inOps = append(inOps, op)
+			xIns = append(xIns, xchain.Outpoint{TxID: op.Txid, Vout: op.Vout})
+		}
+		if beforeBroadcast != nil {
+			if herr := beforeBroadcast(txid, inOps); herr != nil {
+				return "", herr
+			}
+		}
 		if _, berr := n.Broadcast(u); berr != nil {
 			onChain := n.InMempool(txid)
 			if !onChain {
@@ -1538,6 +1856,9 @@ func (n *Node) Respend(c Coin, feeAsset string, rfaPerVb, vsize uint64) (string,
 				}
 			}
 			if !onChain {
+				if n.Chain.IsDefiniteBroadcastRejectionWithInputs(txid, xIns, berr) {
+					return "", &xchain.DefiniteBroadcastRejectionError{TxID: txid, Err: berr}
+				}
 				return "", berr
 			}
 		}

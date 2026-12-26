@@ -197,6 +197,9 @@ func newDvPMockEnv(t *testing.T) (*dvpMockEnv, *restricted.Party) {
 		case "getblockhash":
 			reply(strings.Repeat("01", 32), "")
 
+		case "getbestblockhash":
+			reply("tip-100", "")
+
 		case "scantxoutset":
 			var out []map[string]interface{}
 			for _, u := range e.chainUTXOs {
@@ -334,12 +337,31 @@ func newDvPMockEnv(t *testing.T) (*dvpMockEnv, *restricted.Party) {
 				return
 			}
 			reply(map[string]interface{}{
-				"value": json.Number(fmt.Sprintf("%d.%08d", u.value/100_000_000, u.value%100_000_000)),
-				"asset": u.asset,
+				"confirmations": u.confirmations,
+				"value":         json.Number(fmt.Sprintf("%d.%08d", u.value/100_000_000, u.value%100_000_000)),
+				"asset":         u.asset,
 				"scriptPubKey": map[string]interface{}{
 					"hex": u.spkHex,
 				},
 			}, "")
+
+		case "decodescript":
+			var spkHex string
+			_ = json.Unmarshal(req.Params[0], &spkHex)
+			reply(map[string]interface{}{"address": "spk_" + strings.ToLower(spkHex)}, "")
+
+		case "getaddressinfo":
+			var addr string
+			_ = json.Unmarshal(req.Params[0], &addr)
+			spkHex := strings.TrimPrefix(addr, "spk_")
+			isMine := false
+			for _, u := range e.walletUTXOs {
+				if strings.EqualFold(u.spkHex, spkHex) {
+					isMine = true
+					break
+				}
+			}
+			reply(map[string]interface{}{"ismine": isMine, "iswatchonly": false}, "")
 
 		case "signrawtransactionwithwallet":
 			var rawHex string

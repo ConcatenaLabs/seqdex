@@ -13,6 +13,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"math/bits"
 	"strconv"
 	"strings"
 
@@ -57,7 +58,13 @@ func sumOf(cs []Coin, asset [32]byte) (uint64, error) {
 		if c.Asset != asset {
 			return 0, fmt.Errorf("coin %s:%d is not the expected asset", c.Txid, c.Vout)
 		}
-		s += c.Value
+		if c.Value == 0 {
+			return 0, fmt.Errorf("coin %s:%d has zero value", c.Txid, c.Vout)
+		}
+		var err error
+		if s, err = addUint64(s, c.Value); err != nil {
+			return 0, fmt.Errorf("coin %s:%d sum: %w", c.Txid, c.Vout, err)
+		}
 	}
 	return s, nil
 }
@@ -66,6 +73,15 @@ func sumOf(cs []Coin, asset [32]byte) (uint64, error) {
 func BuildDvP(d DvP) (*Unsigned, error) {
 	if d.FeeAsset == d.Asset {
 		return nil, fmt.Errorf("the fee may not be paid in the restricted asset")
+	}
+	if d.AssetB == d.Asset {
+		return nil, fmt.Errorf("the price may not be paid in the restricted asset")
+	}
+	if d.Value == 0 || d.Price == 0 || d.Fee == 0 {
+		return nil, fmt.Errorf("trade value, price and fee must be positive")
+	}
+	if len(d.BuyerEnclave) == 0 || len(d.SellerRecv) == 0 {
+		return nil, fmt.Errorf("buyer enclave and seller receive scripts are required")
 	}
 	a, err := sumOf(d.SellerCoins, d.Asset)
 	if err != nil {
@@ -82,18 +98,35 @@ func BuildDvP(d DvP) (*Unsigned, error) {
 	if a < d.Value || b < d.Price || f < d.Fee {
 		return nil, fmt.Errorf("the coins hold %d A of %d, %d B of %d, %d of the fee %d", a, d.Value, b, d.Price, f, d.Fee)
 	}
+	coins := append(append(append([]Coin{}, d.SellerCoins...), d.BuyerCoins...), d.FeeCoins...)
+	seen := make(map[string]bool, len(coins))
+	for _, c := range coins {
+		k := outpointKey(c.Txid, c.Vout)
+		if seen[k] {
+			return nil, fmt.Errorf("duplicate input coin %s", k)
+		}
+		seen[k] = true
+	}
 	outs := []Out{{d.Asset, d.Value, d.BuyerEnclave}, {d.AssetB, d.Price, d.SellerRecv}}
 	if a > d.Value {
+		if len(d.SellerEnclave) == 0 {
+			return nil, fmt.Errorf("seller change requires seller enclave script")
+		}
 		outs = append(outs, Out{d.Asset, a - d.Value, d.SellerEnclave})
 	}
 	if b > d.Price {
+		if len(d.BuyerChange) == 0 {
+			return nil, fmt.Errorf("buyer change requires buyer change script")
+		}
 		outs = append(outs, Out{d.AssetB, b - d.Price, d.BuyerChange})
 	}
 	if f > d.Fee {
+		if len(d.FeeChange) == 0 {
+			return nil, fmt.Errorf("fee change requires fee change script")
+		}
 		outs = append(outs, Out{d.FeeAsset, f - d.Fee, d.FeeChange})
 	}
 	outs = append(outs, Out{d.FeeAsset, d.Fee, nil})
-	coins := append(append(append([]Coin{}, d.SellerCoins...), d.BuyerCoins...), d.FeeCoins...)
 	u, err := Build(coins, outs, 0)
 	if err != nil {
 		return nil, err
@@ -133,27 +166,49 @@ type TradeSide struct {
 	// FeeFloor, when set, is the least fee it accepts in a fee asset; an
 	// error refuses the asset.
 	FeeFloor func(asset [32]byte) (uint64, error)
+	// AssetInputScript, when set for an asset (e.g. the restricted asset),
+	// requires EVERY input spending that asset to sit at that exact script
+	// (the seller's enclave), excluding any covenant input (CLTV or non-CLTV)
+	// holding that asset even when its witness is not yet populated.
+	AssetInputScript map[[32]byte][]byte
+	// RequireStandardCounterpartyScripts, when true, requires every non-offered
+	// input not governed by AssetInputScript to use a standard native-segwit
+	// wallet script (P2WPKH or P2TR), rejecting P2WSH, P2SH, bare scripts, and
+	// unknown witness versions even before counterparty witnesses exist.
+	RequireStandardCounterpartyScripts bool
 }
 
 // CheckTrade is what each side checks of a trade before it signs, from the
 // transaction itself:
 //
-//   - the lock time is 0 and every input's sequence disables BIP68, so no
-//     path gated by a time sits in the trade: a gated order's or an HTLC's
-//     keyless refund pays an enclave at its output 0, and that output would
-//     otherwise count as ours twice (as the refund and as the trade);
-//   - no input signals replacement (BIP125), so neither side can cancel the
-//     trade once the other counts it done (see Sequence);
+//   - version is 2, the lock time is 0, and every input's sequence is final
+//     (Sequence == 0xffffffff), which independently disables CLTV (BIP65),
+//     BIP68 relative locks, and BIP125 replacement: no time-gated keyless
+//     refund (gated order, swap HTLC, fee pot) or replaceable input can share
+//     the trade;
+//   - no input carries an issuance, peg-in, scriptSig, or pre-populated
+//     witness, and no outpoint is spent twice;
 //   - every input that is ours, by the wallet or by a script of ours, is one
-//     we offered, and every coin we offered is spent;
-//   - every output is explicit; each of Gets is paid by its own output, at a
+//     we offered, and every coin we offered is spent with matching asset,
+//     value, and script;
+//   - every output is explicit, positive, and carries no blinding nonce or
+//     confidential proofs; each of Gets is paid by its own output, at a
 //     script of ours;
 //   - per asset, what comes back to us plus what we agreed to give covers
 //     what we put in plus what we are owed: an output counts once;
 //   - one asset pays the fee, at least FeeFloor of it.
 func CheckTrade(u *Unsigned, s TradeSide) error {
+	if u == nil || u.Tx == nil {
+		return fmt.Errorf("the trade is empty")
+	}
+	if u.Tx.Version != 2 {
+		return fmt.Errorf("the trade has version %d, not 2", u.Tx.Version)
+	}
 	if u.Tx.Locktime != 0 {
 		return fmt.Errorf("the trade has lock time %d, not 0", u.Tx.Locktime)
+	}
+	if len(u.Tx.Inputs) == 0 || len(u.Tx.Outputs) == 0 {
+		return fmt.Errorf("the trade has %d inputs and %d outputs", len(u.Tx.Inputs), len(u.Tx.Outputs))
 	}
 	if len(u.Coins) != len(u.Tx.Inputs) {
 		return fmt.Errorf("the trade names %d coins for %d inputs", len(u.Coins), len(u.Tx.Inputs))
@@ -166,28 +221,71 @@ func CheckTrade(u *Unsigned, s TradeSide) error {
 		}
 		return false
 	}
-	offered := map[string]bool{}
+	offered := map[string]Coin{}
 	in := map[[32]byte]uint64{}
 	for _, c := range s.Offered {
-		offered[outpointKey(c.Txid, c.Vout)] = true
-		in[c.Asset] += c.Value
-	}
-	for i, ti := range u.Tx.Inputs {
-		if ti.Sequence&(1<<31) == 0 {
-			return fmt.Errorf("input %d has sequence %#x, which can meet a relative lock", i, ti.Sequence)
+		k := outpointKey(c.Txid, c.Vout)
+		if _, dup := offered[k]; dup {
+			return fmt.Errorf("duplicate offered coin %s", k)
 		}
-		if ti.Sequence < 0xfffffffe {
-			return fmt.Errorf("input %d has sequence %#x, which signals replacement", i, ti.Sequence)
+		if c.Value == 0 {
+			return fmt.Errorf("offered coin %s has zero value", k)
+		}
+		offered[k] = c
+		var err error
+		if in[c.Asset], err = addUint64(in[c.Asset], c.Value); err != nil {
+			return fmt.Errorf("offered input sum for %s: %w", Display(c.Asset), err)
+		}
+	}
+	seenInputs := make(map[string]bool, len(u.Tx.Inputs))
+	for i, ti := range u.Tx.Inputs {
+		if ti.Sequence != Sequence {
+			if ti.Sequence&(1<<31) == 0 {
+				return fmt.Errorf("input %d has sequence %#x, which can meet a relative lock", i, ti.Sequence)
+			}
+			if ti.Sequence < 0xfffffffe {
+				return fmt.Errorf("input %d has sequence %#x, which signals replacement", i, ti.Sequence)
+			}
+			return fmt.Errorf("input %d has sequence %#x, which is not final", i, ti.Sequence)
+		}
+		if ti.Issuance != nil || len(ti.IssuanceRangeProof) > 0 || len(ti.InflationRangeProof) > 0 {
+			return fmt.Errorf("input %d carries an issuance", i)
+		}
+		if ti.IsPegin || len(ti.PeginWitness) > 0 {
+			return fmt.Errorf("input %d is a peg-in", i)
+		}
+		if len(ti.Script) > 0 {
+			return fmt.Errorf("input %d carries a non-empty scriptSig", i)
+		}
+		if len(ti.Witness) > 0 {
+			return fmt.Errorf("input %d carries a pre-populated witness", i)
 		}
 		h, err := chainhash.NewHash(ti.Hash)
 		if err != nil {
 			return err
 		}
 		k := outpointKey(h.String(), ti.Index)
-		if u.Coins[i].Txid != h.String() || u.Coins[i].Vout != ti.Index {
+		if seenInputs[k] {
+			return fmt.Errorf("the trade spends %s more than once", k)
+		}
+		seenInputs[k] = true
+		if outpointKey(u.Coins[i].Txid, u.Coins[i].Vout) != k {
 			return fmt.Errorf("input %d spends %s, and its coin is named %s:%d", i, k, u.Coins[i].Txid, u.Coins[i].Vout)
 		}
-		if offered[k] {
+		if u.Coins[i].Value == 0 {
+			return fmt.Errorf("input %d (%s) has zero value", i, k)
+		}
+		if wantSPK, restricted := s.AssetInputScript[u.Coins[i].Asset]; restricted {
+			if !bytes.Equal(u.Coins[i].Script, wantSPK) {
+				return fmt.Errorf("input %d (%s) of %s is not at the expected enclave script", i, k, Display(u.Coins[i].Asset))
+			}
+		} else if _, isOff := offered[k]; !isOff && s.RequireStandardCounterpartyScripts && !isStandardWalletScript(u.Coins[i].Script) {
+			return fmt.Errorf("input %d (%s) script %x is not a standard wallet script", i, k, u.Coins[i].Script)
+		}
+		if oc, ok := offered[k]; ok {
+			if u.Coins[i].Asset != oc.Asset || u.Coins[i].Value != oc.Value || !bytes.Equal(u.Coins[i].Script, oc.Script) {
+				return fmt.Errorf("input %d (%s) does not match offered coin", i, k)
+			}
 			delete(offered, k)
 			continue
 		}
@@ -211,13 +309,28 @@ func CheckTrade(u *Unsigned, s TradeSide) error {
 		if !ok || len(o.Asset) != 33 || o.Asset[0] != 1 {
 			return fmt.Errorf("the trade carries a confidential output")
 		}
+		if len(o.Nonce) > 1 || (len(o.Nonce) == 1 && o.Nonce[0] != 0x00) {
+			return fmt.Errorf("output %d carries a blinding nonce", i)
+		}
+		if len(o.RangeProof) > 0 || len(o.SurjectionProof) > 0 {
+			return fmt.Errorf("output %d carries confidential proofs", i)
+		}
+		if v == 0 {
+			return fmt.Errorf("output %d has zero value", i)
+		}
 		copy(assets[i][:], o.Asset[1:])
 		values[i] = v
 		switch {
 		case len(o.Script) == 0:
-			fee[assets[i]] += v
+			var err error
+			if fee[assets[i]], err = addUint64(fee[assets[i]], v); err != nil {
+				return fmt.Errorf("fee output sum for %s: %w", Display(assets[i]), err)
+			}
 		case isOurs(o.Script):
-			back[assets[i]] += v
+			var err error
+			if back[assets[i]], err = addUint64(back[assets[i]], v); err != nil {
+				return fmt.Errorf("output sum for %s: %w", Display(assets[i]), err)
+			}
 		}
 	}
 	owed := map[[32]byte]uint64{}
@@ -235,7 +348,10 @@ func CheckTrade(u *Unsigned, s TradeSide) error {
 		if !found {
 			return fmt.Errorf("the trade does not pay %d of %s to %x", g.Value, Display(g.Asset), g.Script)
 		}
-		owed[g.Asset] += g.Value
+		var err error
+		if owed[g.Asset], err = addUint64(owed[g.Asset], g.Value); err != nil {
+			return fmt.Errorf("owed sum for %s: %w", Display(g.Asset), err)
+		}
 	}
 	seen := map[[32]byte]bool{}
 	for a := range in {
@@ -245,7 +361,9 @@ func CheckTrade(u *Unsigned, s TradeSide) error {
 		seen[a] = true
 	}
 	for a := range seen {
-		if back[a]+s.Gives[a] < in[a]+owed[a] {
+		lhsLo, lhsHi := bits.Add64(back[a], s.Gives[a], 0)
+		rhsLo, rhsHi := bits.Add64(in[a], owed[a], 0)
+		if lhsHi < rhsHi || (lhsHi == rhsHi && lhsLo < rhsLo) {
 			if in[a] > back[a] {
 				return fmt.Errorf("the trade takes %d of %s from us, more than the %d agreed", in[a]+owed[a]-back[a], Display(a), s.Gives[a])
 			}
@@ -254,6 +372,32 @@ func CheckTrade(u *Unsigned, s TradeSide) error {
 	}
 	if len(fee) != 1 {
 		return fmt.Errorf("the trade pays its fee in %d assets, not one", len(fee))
+	}
+	// Restrict the transaction strictly to the trade's own assets (offered,
+	// given, owed, and the single fee asset) so no unrelated-asset covenant
+	// input or output can piggyback on the trade.
+	allowedAssets := make(map[[32]byte]bool, len(in)+len(s.Gives)+len(owed)+len(fee))
+	for a := range in {
+		allowedAssets[a] = true
+	}
+	for a := range s.Gives {
+		allowedAssets[a] = true
+	}
+	for a := range owed {
+		allowedAssets[a] = true
+	}
+	for a := range fee {
+		allowedAssets[a] = true
+	}
+	for i, c := range u.Coins {
+		if !allowedAssets[c.Asset] {
+			return fmt.Errorf("input %d carries unexpected asset %s outside the trade", i, Display(c.Asset))
+		}
+	}
+	for i, a := range assets {
+		if !allowedAssets[a] {
+			return fmt.Errorf("output %d carries unexpected asset %s outside the trade", i, Display(a))
+		}
 	}
 	if s.FeeFloor != nil {
 		for a, v := range fee {
@@ -282,6 +426,40 @@ func OfferedInputs(u *Unsigned, offered []Coin) []int {
 		}
 	}
 	return ins
+}
+
+func isStandardWalletScript(spk []byte) bool {
+	return (len(spk) == 22 && spk[0] == 0x00 && spk[1] == 0x14) ||
+		(len(spk) == 34 && spk[0] == 0x51 && spk[1] == 0x20)
+}
+
+// CheckStandardWalletWitness verifies that a counterparty payment input's
+// witness matches an ordinary wallet spend (P2WPKH [sig, pubkey] or P2TR
+// single-item key-path Schnorr signature). Every Taproot/Simplicity covenant
+// spends via a script-path witness (>= 2 items) under a NUMS internal key, so
+// refusing script-path witnesses excludes all covenant inputs at signing time.
+func CheckStandardWalletWitness(spk []byte, witness [][]byte) error {
+	switch {
+	case len(spk) == 22 && spk[0] == 0x00 && spk[1] == 0x14:
+		// P2WPKH: <DER sig + sighash byte> <33-byte compressed pubkey>
+		if len(witness) != 2 || len(witness[0]) < 8 || len(witness[0]) > 73 || len(witness[1]) != 33 {
+			return fmt.Errorf("P2WPKH payment input has non-standard witness (%d items)", len(witness))
+		}
+		return nil
+	case len(spk) == 34 && spk[0] == 0x51 && spk[1] == 0x20:
+		// P2TR key-path only: single 64-byte (SIGHASH_DEFAULT) or 65-byte Schnorr signature.
+		if len(witness) != 1 || (len(witness[0]) != 64 && len(witness[0]) != 65) {
+			return fmt.Errorf("P2TR payment input must use a key-path witness, got %d items", len(witness))
+		}
+		return nil
+	default:
+		return fmt.Errorf("payment input script %x is not a standard P2WPKH or P2TR wallet script", spk)
+	}
+}
+
+// OutpointKey returns the canonical lowercase "txid:vout" key for an outpoint.
+func OutpointKey(txid string, vout uint32) string {
+	return outpointKey(txid, vout)
 }
 
 func outpointKey(txid string, vout uint32) string {

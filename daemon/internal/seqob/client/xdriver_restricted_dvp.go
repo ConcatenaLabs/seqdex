@@ -42,9 +42,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/aejkcs50/seqdex/daemon/pkg/restricted"
+	"github.com/aejkcs50/seqdex/daemon/pkg/xchain"
 )
 
 // ErrDvPPending: the trade was signed and broadcast and may still be mined.
@@ -88,10 +90,65 @@ type RestrictedDvP struct {
 	// (default DefaultDvPAnchorDepth).
 	MinAnchorDepth int64
 	Timing         XcTiming
-	Log    func(format string, args ...interface{})
+	Log            func(format string, args ...interface{})
+	// SessionID identifies this lift in persisted state, when set.
+	SessionID string
+	// WalletName records which Sequentia wallet owns the paying coins so
+	// ResumeRestrictedDvP refuses to reconcile against a different wallet.
+	WalletName string
+	// OnUpdateErr, when set, persists the maker's DvP state atomically BEFORE
+	// sending XcDvpSigned and whenever state advances. If it returns an error
+	// before sending XcDvpSigned, the maker refuses to send its signature and
+	// releases its coin locks.
+	OnUpdateErr func(*RestrictedDvPState) error
 	// BeforeBroadcast, when set, runs on the taker just before it asks the
 	// policy server to broadcast (tests hold a trade there).
 	BeforeBroadcast func()
+}
+
+// RestrictedDvPState is the maker's persisted recovery state for one
+// restricted asset-for-asset (DvP) lift. It is written atomically before the
+// maker sends its signed DvP payment so a crash or restart during the wait can
+// still settle or abandon and respend the paying coin(s) and release wallet
+// locks only once finality is reached.
+type RestrictedDvPState struct {
+	SessionID         string                `json:"session_id,omitempty"`
+	WalletName        string                `json:"wallet_name,omitempty"`
+	WalletKnown       bool                  `json:"wallet_known,omitempty"`
+	Role              string                `json:"role"` // "buyer" (paying maker) or "seller" (selling maker)
+	Asset             string                `json:"asset"`
+	AssetB            string                `json:"asset_b"`
+	Value             uint64                `json:"value"`
+	Price             uint64                `json:"price"`
+	FeeAsset          string                `json:"fee_asset,omitempty"`
+	RfaPerVb          uint64                `json:"rfa_per_vb,omitempty"`
+	MinAnchorDepth    int64                 `json:"min_anchor_depth,omitempty"`
+	Txid              string                `json:"txid"`
+	Inputs            []restricted.Outpoint `json:"inputs,omitempty"`
+	Outputs           []uint32              `json:"outputs,omitempty"`
+	PayingCoins       []restricted.Coin     `json:"paying_coins,omitempty"`
+	SignedAtUnix      int64                 `json:"signed_at_unix"`
+	SignedBlockHash   string                `json:"signed_block_hash,omitempty"`
+	SignedBlockHeight int64                 `json:"signed_block_height,omitempty"`
+	WaitDeadline      int64                 `json:"wait_deadline_unix"`
+	SellerExpiresAt   int64                 `json:"seller_expires_at,omitempty"`
+	Seen              bool                  `json:"seen,omitempty"`
+	RespendTxid       string                `json:"respend_txid,omitempty"`
+	RespendInputs     []restricted.Outpoint `json:"respend_inputs,omitempty"`
+	Settled           bool                  `json:"settled,omitempty"`
+	Ended             string                `json:"ended,omitempty"`
+}
+
+// Pending reports whether this DvP lift still needs on-chain reconciliation.
+func (s *RestrictedDvPState) Pending() bool {
+	return s != nil && !s.Settled && s.Ended == ""
+}
+
+func (d *RestrictedDvP) persist(st *RestrictedDvPState) error {
+	if d == nil || d.OnUpdateErr == nil || st == nil {
+		return nil
+	}
+	return d.OnUpdateErr(st)
 }
 
 func (d *RestrictedDvP) logf(f string, a ...interface{}) {
@@ -122,7 +179,7 @@ func (d *RestrictedDvP) defaults() error {
 	if d.Party == nil || d.Crypter == nil || d.Value == 0 || d.Price == 0 || d.AssetB == "" || d.RfaPerVb == 0 {
 		return errors.New("restricted trade: incomplete params")
 	}
-	if d.AssetB == d.Party.Asset {
+	if strings.EqualFold(d.AssetB, d.Party.Asset) {
 		return errors.New("restricted trade: the price is in the restricted asset itself")
 	}
 	return nil
@@ -144,6 +201,56 @@ func coinsAt(n *restricted.Node, ops []restricted.Outpoint) ([]restricted.Coin, 
 	return cs, nil
 }
 
+// confirmedCoinsAt reads the outpoints as confirmed (>= 1 conf), unspent
+// explicit coins, rejecting empty lists and duplicate outpoints.
+func confirmedCoinsAt(n *restricted.Node, ops []restricted.Outpoint) ([]restricted.Coin, error) {
+	if len(ops) == 0 {
+		return nil, fmt.Errorf("no coins named")
+	}
+	seen := make(map[string]bool, len(ops))
+	cs := make([]restricted.Coin, 0, len(ops))
+	for _, o := range ops {
+		k := restricted.OutpointKey(o.Txid, o.Vout)
+		if seen[k] {
+			return nil, fmt.Errorf("duplicate coin %s", k)
+		}
+		seen[k] = true
+		c, err := n.ConfirmedCoinAt(o.Txid, o.Vout)
+		if err != nil {
+			return nil, err
+		}
+		if c == nil {
+			return nil, fmt.Errorf("%s:%d is not an unspent explicit coin", o.Txid, o.Vout)
+		}
+		cs = append(cs, *c)
+	}
+	return cs, nil
+}
+
+func txInputOutpoints(u *restricted.Unsigned) []restricted.Outpoint {
+	if u == nil || u.Tx == nil {
+		return nil
+	}
+	ops := make([]restricted.Outpoint, 0, len(u.Tx.Inputs))
+	for _, in := range u.Tx.Inputs {
+		ops = append(ops, restricted.InputOutpoint(in))
+	}
+	return ops
+}
+
+func txNonFeeOutputs(u *restricted.Unsigned) []uint32 {
+	if u == nil || u.Tx == nil {
+		return nil
+	}
+	var outs []uint32
+	for i, o := range u.Tx.Outputs {
+		if len(o.Script) > 0 {
+			outs = append(outs, uint32(i))
+		}
+	}
+	return outs
+}
+
 func outpoints(cs []restricted.Coin) []restricted.Outpoint {
 	var ops []restricted.Outpoint
 	for _, c := range cs {
@@ -152,7 +259,8 @@ func outpoints(cs []restricted.Coin) []restricted.Outpoint {
 	return ops
 }
 
-// unsignedFrom reads a trade's hex with the coins its inputs spend.
+// unsignedFrom reads a trade's hex with the confirmed, unspent explicit coins
+// its inputs spend, rejecting duplicate or unconfirmed inputs.
 func unsignedFrom(n *restricted.Node, raw string) (*restricted.Unsigned, error) {
 	u, err := restricted.ParseTx(raw)
 	if err != nil {
@@ -162,7 +270,7 @@ func unsignedFrom(n *restricted.Node, raw string) (*restricted.Unsigned, error) 
 	for _, in := range u.Tx.Inputs {
 		ops = append(ops, restricted.InputOutpoint(in))
 	}
-	if u.Coins, err = coinsAt(n, ops); err != nil {
+	if u.Coins, err = confirmedCoinsAt(n, ops); err != nil {
 		return nil, err
 	}
 	return u, nil
@@ -220,6 +328,8 @@ func RunMakerRestrictedDvP(d *RestrictedDvP, sell bool, recv []byte, in <-chan [
 	}
 	var mine []restricted.Coin
 	var change []byte
+	keepLocked := false
+	alreadyUnlocked := false
 	if sell {
 		cs, err := p.Node.EnclaveCoins(myEnclave, p.Asset)
 		if err != nil {
@@ -238,11 +348,15 @@ func RunMakerRestrictedDvP(d *RestrictedDvP, sell bool, recv []byte, in <-chan [
 			return "", fmt.Errorf("the enclave holds %d of %d", sum, d.Value)
 		}
 	} else {
-		if mine, err = p.Node.WalletCoins(d.AssetB, d.Price); err != nil {
+		if mine, err = p.Node.WalletCoinsTemp(d.AssetB, d.Price); err != nil {
 			sendXcFail(d.Crypter, send, "unavailable", "the maker cannot pay now")
 			return "", err
 		}
-		defer func() { _ = p.Node.Unlock(mine) }()
+		defer func() {
+			if !keepLocked && !alreadyUnlocked {
+				_ = p.Node.UnlockEach(mine)
+			}
+		}()
 		if change, err = p.Node.NewScript(); err != nil {
 			return "", err
 		}
@@ -263,9 +377,36 @@ func RunMakerRestrictedDvP(d *RestrictedDvP, sell bool, recv []byte, in <-chan [
 	if err != nil {
 		return "", err
 	}
+	offeredSet := make(map[string]bool, len(mine))
+	for _, c := range mine {
+		offeredSet[restricted.OutpointKey(c.Txid, c.Vout)] = true
+	}
+	for _, c := range u.Coins {
+		k := restricted.OutpointKey(c.Txid, c.Vout)
+		if offeredSet[k] || owns[k] {
+			continue
+		}
+		ownScript, oerr := p.Node.IsOwnScript(c.Script)
+		if oerr != nil {
+			return "", oerr
+		}
+		if ownScript {
+			owns[k] = true
+		}
+	}
 	a, _ := restricted.ReverseHex(p.Asset)
 	b, _ := restricted.ReverseHex(d.AssetB)
-	side := restricted.TradeSide{Offered: mine, WalletOwns: owns, FeeFloor: d.feeFloor}
+	sellerEnclave := myEnclave
+	if !sell {
+		sellerEnclave = takerEnclave
+	}
+	side := restricted.TradeSide{
+		Offered:                            mine,
+		WalletOwns:                         owns,
+		FeeFloor:                           d.feeFloor,
+		AssetInputScript:                   map[[32]byte][]byte{a: sellerEnclave},
+		RequireStandardCounterpartyScripts: true,
+	}
 	if sell {
 		side.Ours, side.Gives = [][]byte{myEnclave, recv}, map[[32]byte]uint64{a: d.Value}
 		side.Gets = []restricted.Out{{Asset: b, Value: d.Price, Script: recv}}
@@ -288,28 +429,92 @@ func RunMakerRestrictedDvP(d *RestrictedDvP, sell bool, recv []byte, in <-chan [
 		return "", err
 	}
 	txid := u.Txid()
+	now := p.Node.Now()
+	signedBlockHash, _ := p.Node.Chain.BestBlockHash()
+	signedBlockHeight, _ := p.Node.Chain.BlockCount()
+	walletName, walletKnown := d.WalletName, d.WalletName != ""
+	if effWallet, ok, werr := p.Node.EffectiveWalletName(); werr == nil && ok {
+		walletName, walletKnown = effWallet, true
+	}
+	role := "buyer"
+	if sell {
+		role = "seller"
+	}
+	st := &RestrictedDvPState{
+		SessionID:         d.SessionID,
+		WalletName:        walletName,
+		WalletKnown:       walletKnown,
+		Role:              role,
+		Asset:             p.Asset,
+		AssetB:            d.AssetB,
+		Value:             d.Value,
+		Price:             d.Price,
+		FeeAsset:          d.FeeAsset,
+		RfaPerVb:          d.RfaPerVb,
+		MinAnchorDepth:    d.MinAnchorDepth,
+		Txid:              txid,
+		Inputs:            txInputOutpoints(u),
+		Outputs:           txNonFeeOutputs(u),
+		SignedAtUnix:      now.Unix(),
+		SignedBlockHash:   signedBlockHash,
+		SignedBlockHeight: signedBlockHeight,
+		WaitDeadline:      now.Add(d.Wait).Unix(),
+	}
 	var sellerExp int64
 	if sell {
-		sellerExp = p.Node.Now().Add(d.Expiry).Unix()
+		sellerExp = now.Add(d.Expiry).Unix()
+		st.SellerExpiresAt = sellerExp
 		sigs, es, err := p.SellerSigs(u, sellerIns, sellerExp)
 		if err != nil {
 			return "", err
 		}
+		if err := d.persist(st); err != nil {
+			return "", fmt.Errorf("persist DvP state before sending signature: %w", err)
+		}
 		if err := sendXc(&XcMsg{Type: XcDvpSigned, UserSigs: sigs, ExpiresAt: sellerExp, ExpirySig: es}, d.Crypter, send); err != nil {
-			return "", err
+			// A transport error does not prove the counterparty missed the
+			// signed message; stay in awaitTrade so we reconcile cleanly.
+			d.logf("sending signed trade %s failed (%v); reconciling on chain", txid, err)
 		}
 	} else {
+		st.PayingCoins = append([]restricted.Coin(nil), mine...)
 		if err := p.Node.SignOffered(u, mine); err != nil {
 			sendXcFail(d.Crypter, send, "bad_tx", err.Error())
 			return "", err
 		}
+		// Persist atomically BEFORE acquiring persistent locks or sending the
+		// signed payment: if persisting fails, no signature leaves this process
+		// and mine's temporary lock is released by defer.
+		if err := d.persist(st); err != nil {
+			return "", fmt.Errorf("persist DvP state before sending signature: %w", err)
+		}
+		// Upgrade temporary lock to persistent lock now that state is durable.
+		if err := p.Node.Lock(mine); err != nil {
+			st.Ended = fmt.Sprintf("aborted before sending signature: persistent lock failed: %v", err)
+			_ = d.persist(st)
+			return "", fmt.Errorf("persistently lock paying coins for %s: %w", txid, err)
+		}
+		// Once we attempt to send XcDvpSigned with persistence enabled, keep
+		// mine persistently locked until finality of either the trade or its
+		// respend (here or in ResumeRestrictedDvP).
+		if d.OnUpdateErr != nil {
+			keepLocked = true
+		}
 		raw, _ := u.Hex()
 		if err := sendXc(&XcMsg{Type: XcDvpSigned, DvpTx: raw}, d.Crypter, send); err != nil {
-			return "", err
+			// A transport error does not prove the counterparty missed our
+			// signed payment; proceed to awaitTrade so the live process waits
+			// and respends the paying coin if the trade does not settle.
+			d.logf("sending signed payment %s failed (%v); continuing to wait/respend", txid, err)
 		}
 	}
 	d.logf("signed the trade %s; waiting for it to be mined", txid)
-	return d.awaitTrade(u, txid, sell, sellerExp, mine)
+	resTxid, unlocked, err := d.awaitTrade(u, txid, sell, sellerExp, mine, st)
+	if unlocked {
+		keepLocked = false
+		alreadyUnlocked = true
+	}
+	return resTxid, err
 }
 
 // awaitTrade waits for a signed trade to become final (its confirming block
@@ -320,8 +525,70 @@ func RunMakerRestrictedDvP(d *RestrictedDvP, sell bool, recv []byte, in <-chan [
 // of the trade or respend becomes final; any trade that may still be mined or
 // is confirmed but not yet final is reported pending (ErrDvPPending), never
 // done and never failed.
-func (d *RestrictedDvP) awaitTrade(u *restricted.Unsigned, txid string, sell bool, sellerExp int64, mine []restricted.Coin) (string, error) {
+func (d *RestrictedDvP) awaitTrade(u *restricted.Unsigned, txid string, sell bool, sellerExp int64, mine []restricted.Coin, st *RestrictedDvPState) (string, bool, error) {
 	p := d.Party
+	fromBlock := ""
+	var fromHeight int64
+	var allInputs []restricted.Outpoint
+	if st != nil {
+		fromBlock = st.SignedBlockHash
+		fromHeight = st.SignedBlockHeight
+		allInputs = dvpAllInputs(st)
+	} else if u != nil {
+		allInputs = txInputOutpoints(u)
+	}
+	payingSet := coinKeySet(mine)
+	markSeen := func() {
+		if st != nil && !st.Seen {
+			st.Seen = true
+			if perr := d.persist(st); perr != nil {
+				d.logf("warning: persisting seen flag for %s: %v", txid, perr)
+			}
+		}
+	}
+	markSettled := func() (string, bool, error) {
+		if len(mine) > 0 {
+			_ = p.Node.UnlockEach(mine)
+		}
+		if st != nil {
+			st.Settled = true
+			if perr := d.persist(st); perr != nil {
+				d.logf("warning: persisting settled DvP state for %s: %v", txid, perr)
+			}
+		}
+		return txid, true, nil
+	}
+	markEnded := func(why string) (string, bool, error) {
+		// Release any remaining wallet coin locks BEFORE recording terminal
+		// Ended so a failure to unlock leaves state pending for -resume.
+		if !sell && len(mine) > 0 {
+			if uerr := p.Node.UnlockEach(mine); uerr != nil {
+				return "", false, fmt.Errorf("%w: unlock paying coins before ending %s: %v", ErrDvPPending, txid, uerr)
+			}
+		}
+		if st != nil {
+			prev := st.Ended
+			st.Ended = why
+			if perr := d.persist(st); perr != nil {
+				st.Ended = prev
+				return "", false, fmt.Errorf("%w: persist ended DvP state for %s: %v", ErrDvPPending, txid, perr)
+			}
+		}
+		return "", true, errors.New(why)
+	}
+	// queryStatus checks txid directly and falls back to input scanning on
+	// txindex=0 nodes so live awaitTrade works without -txindex.
+	queryStatus := func(id string, inputs []restricted.Outpoint) (restricted.TxStatus, *dvpInputScan, error) {
+		ts, err := p.Node.TxStatus(id)
+		if err == nil {
+			return ts, nil, nil
+		}
+		if !strings.Contains(err.Error(), "txindex") {
+			return ts, nil, err
+		}
+		ts2, scan, serr := resolveDvPTxStatus(p.Node, id, inputs, payingSet, fromBlock, fromHeight, d.MinAnchorDepth)
+		return ts2, scan, serr
+	}
 	sleepUntil := func(deadline time.Time) {
 		rem := time.Until(deadline)
 		if rem <= 0 {
@@ -333,7 +600,7 @@ func (d *RestrictedDvP) awaitTrade(u *restricted.Unsigned, txid string, sell boo
 		time.Sleep(rem)
 	}
 
-	seen := false
+	seen := st != nil && st.Seen
 	confirmedBlock := ""
 	start := time.Now()
 	initialDeadline := start.Add(d.Wait)
@@ -343,11 +610,12 @@ func (d *RestrictedDvP) awaitTrade(u *restricted.Unsigned, txid string, sell boo
 	var lastErr error
 
 	for {
-		ts, err := p.Node.TxStatus(txid)
+		ts, _, err := queryStatus(txid, allInputs)
 		lastStatus, lastErr = ts, err
 		if err == nil {
 			if ts.InChain {
 				seen = true
+				markSeen()
 				if ts.BlockHash != confirmedBlock {
 					confirmedBlock = ts.BlockHash
 					finalityDeadline = time.Now().Add(d.FinalityWait)
@@ -357,10 +625,11 @@ func (d *RestrictedDvP) awaitTrade(u *restricted.Unsigned, txid string, sell boo
 					d.logf("trade %s confirmed in %s; waiting for certification and anchor depth %d", txid, ts.BlockHash, d.MinAnchorDepth)
 				}
 				if ts.Final(d.MinAnchorDepth) {
-					return txid, nil
+					return markSettled()
 				}
 			} else if ts.InMempool {
 				seen = true
+				markSeen()
 			} else if seen && !sell {
 				// The trade was in a block or mempool and has disappeared from
 				// both (e.g. un-mined by a reorg and evicted from mempool). Do
@@ -382,21 +651,23 @@ func (d *RestrictedDvP) awaitTrade(u *restricted.Unsigned, txid string, sell boo
 
 	// Re-check once before acting so a just-finalized or still-confirmed block
 	// is never treated as unmined, and an RPC outage never triggers a blind respend.
-	if ts, err := p.Node.TxStatus(txid); err == nil {
+	if ts, _, err := queryStatus(txid, allInputs); err == nil {
 		lastStatus, lastErr = ts, nil
 		if ts.Final(d.MinAnchorDepth) {
-			return txid, nil
+			return markSettled()
 		}
 		if ts.InChain {
-			return "", fmt.Errorf("%w: the trade %s is confirmed in %s (certified=%v, anchor depth %d of %d) and is not yet final",
+			markSeen()
+			return "", false, fmt.Errorf("%w: the trade %s is confirmed in %s (certified=%v, anchor depth %d of %d) and is not yet final",
 				ErrDvPPending, txid, ts.BlockHash, !ts.CertPresent || ts.Certified, ts.AnchorDepth, d.MinAnchorDepth)
 		}
 		if ts.InMempool {
 			seen = true
+			markSeen()
 		}
 	} else {
 		lastErr = err
-		return "", fmt.Errorf("%w: could not confirm final status of trade %s: %v", ErrDvPPending, txid, err)
+		return "", false, fmt.Errorf("%w: could not confirm final status of trade %s: %v", ErrDvPPending, txid, err)
 	}
 
 	if !sell && len(mine) > 0 {
@@ -407,14 +678,40 @@ func (d *RestrictedDvP) awaitTrade(u *restricted.Unsigned, txid string, sell boo
 			if aerr := p.Node.AbandonTransaction(txid); aerr != nil {
 				d.logf("abandoning trade %s in wallet failed: %v", txid, aerr)
 			}
+			// Re-lock unspent paying coins persistently when persistence is
+			// active, since Sequentia Core clears persistent coin locks when a
+			// wallet transaction spends them. Fail closed if locks cannot be
+			// restored so remaining paying coins are never left unprotected.
+			if d.OnUpdateErr != nil {
+				if lerr := relockUnspentCoins(p.Node, mine); lerr != nil {
+					return "", false, fmt.Errorf("%w: restoring persistent locks on paying coins of %s: %v", ErrDvPPending, txid, lerr)
+				}
+			}
 		}
-		// The payer's signatures do not expire: spend its coin home, so the
-		// trade can never be mined. The trade signals no replacement, so the
-		// spend is refused while this node's mempool holds the trade, and the
-		// trade stays pending. Another node may still hold the trade and mine
-		// it first: report only what a certified, anchor-buried block shows.
-		rt, rerr := p.Node.Respend(mine[0], d.FeeAsset, d.RfaPerVb, dvpFeeVBytes)
-		if rerr == nil {
+		// Persist the respend txid and all its inputs BEFORE broadcast so a
+		// crash right after sendrawtransaction still leaves recovery state.
+		var beforeRespend func(rtxid string, ins []restricted.Outpoint) error
+		if st != nil && d.OnUpdateErr != nil {
+			beforeRespend = func(rtxid string, ins []restricted.Outpoint) error {
+				st.RespendTxid = rtxid
+				st.RespendInputs = append([]restricted.Outpoint(nil), ins...)
+				return d.persist(st)
+			}
+		}
+		rt, rerr := p.Node.RespendWithHook(mine[0], d.FeeAsset, d.RfaPerVb, dvpFeeVBytes, beforeRespend)
+		if rerr != nil {
+			var defRej *xchain.DefiniteBroadcastRejectionError
+			if st != nil && d.OnUpdateErr != nil && st.RespendTxid != "" && errors.As(rerr, &defRej) {
+				st.RespendTxid = ""
+				st.RespendInputs = nil
+				_ = d.persist(st)
+			}
+			d.logf("respending the coin of trade %s failed: %v", txid, rerr)
+		} else {
+			respendIns := st.RespendInputs
+			if len(respendIns) == 0 {
+				respendIns = []restricted.Outpoint{{Txid: mine[0].Txid, Vout: mine[0].Vout}}
+			}
 			d.logf("respent coin of trade %s home in %s; waiting for finality", txid, rt)
 			rtStart := time.Now()
 			rtInitialDeadline := rtStart.Add(d.Wait)
@@ -432,18 +729,19 @@ func (d *RestrictedDvP) awaitTrade(u *restricted.Unsigned, txid string, sell boo
 				}
 			}
 			for {
-				tsTx, errTx := p.Node.TxStatus(txid)
+				tsTx, _, errTx := queryStatus(txid, allInputs)
 				lastTxErr = errTx
 				if errTx == nil {
 					if tsTx.Final(d.MinAnchorDepth) {
-						return txid, nil
+						return markSettled()
 					}
 					if tsTx.InChain && tsTx.BlockHash != txBlock {
+						markSeen()
 						txBlock = tsTx.BlockHash
 						extendFinality()
 					}
 				}
-				tsRt, errRt := p.Node.TxStatus(rt)
+				tsRt, _, errRt := queryStatus(rt, respendIns)
 				lastRtErr = errRt
 				if errRt == nil {
 					if tsRt.Final(d.MinAnchorDepth) {
@@ -452,7 +750,7 @@ func (d *RestrictedDvP) awaitTrade(u *restricted.Unsigned, txid string, sell boo
 								d.logf("abandoning trade %s after respend %s finalized failed: %v", txid, rt, aerr)
 							}
 						}
-						return "", fmt.Errorf("the trade %s was not mined; its coin was respent home in %s, so it never can be", txid, rt)
+						return markEnded(fmt.Sprintf("the trade %s was not mined; its coin was respent home in %s, so it never can be", txid, rt))
 					}
 					if tsRt.InChain && tsRt.BlockHash != rtBlock {
 						rtBlock = tsRt.BlockHash
@@ -469,41 +767,52 @@ func (d *RestrictedDvP) awaitTrade(u *restricted.Unsigned, txid string, sell boo
 				sleepUntil(end)
 			}
 			if lastTxErr != nil || lastRtErr != nil {
-				return "", fmt.Errorf("%w: could not confirm finality of trade %s (err=%v) or respend %s (err=%v)", ErrDvPPending, txid, lastTxErr, rt, lastRtErr)
+				return "", false, fmt.Errorf("%w: could not confirm finality of trade %s (err=%v) or respend %s (err=%v)", ErrDvPPending, txid, lastTxErr, rt, lastRtErr)
 			}
-			return "", fmt.Errorf("%w: the trade %s is not final, nor yet the respend %s of its coin; either may be", ErrDvPPending, txid, rt)
+			return "", false, fmt.Errorf("%w: the trade %s is not final, nor yet the respend %s of its coin; either may be", ErrDvPPending, txid, rt)
 		}
-		d.logf("respending the coin of trade %s failed: %v", txid, rerr)
 	}
 
-	ts, err := p.Node.TxStatus(txid)
+	ts, _, err := queryStatus(txid, allInputs)
 	if err != nil {
-		return "", fmt.Errorf("%w: could not confirm final status of trade %s: %v", ErrDvPPending, txid, err)
+		return "", false, fmt.Errorf("%w: could not confirm final status of trade %s: %v", ErrDvPPending, txid, err)
 	}
 	if ts.Final(d.MinAnchorDepth) {
-		return txid, nil
+		return markSettled()
 	}
 	if ts.InChain {
-		return "", fmt.Errorf("%w: the trade %s is confirmed in %s (certified=%v, anchor depth %d of %d) and is not yet final",
+		markSeen()
+		return "", false, fmt.Errorf("%w: the trade %s is confirmed in %s (certified=%v, anchor depth %d of %d) and is not yet final",
 			ErrDvPPending, txid, ts.BlockHash, !ts.CertPresent || ts.Certified, ts.AnchorDepth, d.MinAnchorDepth)
 	}
-	if ts.InMempool || seen {
-		if spent, serr := p.Node.AnySpent(u); serr != nil || !spent {
-			return "", fmt.Errorf("%w: the trade %s was broadcast and may still be mined; it is not failed", ErrDvPPending, txid)
-		}
+	if ts.InMempool {
+		markSeen()
+		return "", false, fmt.Errorf("%w: the trade %s was broadcast and may still be mined; it is not failed", ErrDvPPending, txid)
 	}
 	if sell {
+		// Apply the same terminal-state criteria as ResumeRestrictedDvP:
+		// signature expiry only stops the policy server from co-signing new
+		// requests, never confirmation of a transaction already broadcast
+		// before expiry (e.g. during a network partition). Require either
+		// final settlement or a final conflicting spend before declaring Ended.
+		ts2, scan, serr := resolveDvPTxStatus(p.Node, txid, allInputs, payingSet, fromBlock, fromHeight, d.MinAnchorDepth)
+		if serr == nil {
+			if ts2.Final(d.MinAnchorDepth) {
+				return markSettled()
+			}
+			if scan != nil && scan.finalConflict != nil {
+				return markEnded(fmt.Sprintf("the trade %s was not mined; an input was spent in %s", txid, scan.finalConflict.TxID))
+			}
+		}
 		if seen {
-			return "", fmt.Errorf("the trade %s was not mined; an input was spent elsewhere", txid)
+			return "", false, fmt.Errorf("%w: the trade %s was broadcast and may still be mined; it is not failed", ErrDvPPending, txid)
 		}
 		if sellerExp > 0 && p.Node.Now().Unix() < sellerExp {
-			return "", fmt.Errorf("%w: the trade %s was not mined yet; its signatures do not expire until %d", ErrDvPPending, txid, sellerExp)
+			return "", false, fmt.Errorf("%w: the trade %s was not mined yet; its signatures do not expire until %d", ErrDvPPending, txid, sellerExp)
 		}
-		// The server refuses the trade from the expiry on, and it never
-		// broadcast it.
-		return "", fmt.Errorf("the trade %s was not mined; its signatures expired", txid)
+		return "", false, fmt.Errorf("%w: the trade %s is absent after seller expiry %d without a final conflicting spend; confirm on chain or spend an input", ErrDvPPending, txid, sellerExp)
 	}
-	return "", fmt.Errorf("%w: the trade %s was not finalized, and its coin could not be respent", ErrDvPPending, txid)
+	return "", false, fmt.Errorf("%w: the trade %s was not finalized, and its coin could not be respent", ErrDvPPending, txid)
 }
 
 // RunTakerRestrictedDvP lifts a maker's asset quote. makerSells: the taker
@@ -514,7 +823,7 @@ func RunTakerRestrictedDvP(d *RestrictedDvP, makerAID string, makerSells bool, m
 		return "", err
 	}
 	p := d.Party
-	if d.FeeAsset == "" || d.FeeAsset == p.Asset {
+	if d.FeeAsset == "" || strings.EqualFold(d.FeeAsset, p.Asset) {
 		return "", errors.New("restricted trade: the taker's fee asset is required, and never the restricted asset")
 	}
 	myEnclave, _, _, err := p.Enclave()
@@ -532,18 +841,33 @@ func RunTakerRestrictedDvP(d *RestrictedDvP, makerAID string, makerSells bool, m
 	if err != nil {
 		return "", err
 	}
-	theirs, err := coinsAt(p.Node, m.DvpCoins)
+	theirs, err := confirmedCoinsAt(p.Node, m.DvpCoins)
 	if err != nil {
-		return "", err
+		sendXcFail(d.Crypter, send, "bad_terms", err.Error())
+		return "", fmt.Errorf("%w: %v", ErrXcBadTerms, err)
 	}
 	owns, err := p.Node.WalletOutpoints()
 	if err != nil {
 		return "", err
 	}
+	theirSet := make(map[string]bool, len(theirs))
 	for _, c := range theirs {
-		if owns[c.Txid+":"+fmt.Sprint(c.Vout)] || bytes.Equal(c.Script, myEnclave) {
+		k := restricted.OutpointKey(c.Txid, c.Vout)
+		theirSet[k] = true
+		ownScript, addressable, oerr := p.Node.InspectScriptOwnership(c.Script)
+		if oerr != nil {
+			return "", oerr
+		}
+		if ownScript {
+			owns[k] = true
+		}
+		if owns[k] || bytes.Equal(c.Script, myEnclave) {
 			sendXcFail(d.Crypter, send, "bad_terms", "the maker's coins include ours")
 			return "", fmt.Errorf("%w: the maker names %s:%d, a coin of ours", ErrXcBadTerms, c.Txid, c.Vout)
+		}
+		if !makerSells && !addressable {
+			sendXcFail(d.Crypter, send, "bad_terms", "the maker's payment coin uses a non-standard addressless script")
+			return "", fmt.Errorf("%w: the maker names %s:%d with an addressless script", ErrXcBadTerms, c.Txid, c.Vout)
 		}
 	}
 	a, _ := restricted.ReverseHex(p.Asset)
@@ -560,17 +884,32 @@ func RunTakerRestrictedDvP(d *RestrictedDvP, makerAID string, makerSells bool, m
 		return "", err
 	}
 	var locked []restricted.Coin
-	defer func() { _ = p.Node.Unlock(locked) }()
-	feeCoins, err := p.Node.WalletCoins(d.FeeAsset, fee)
+	defer func() { _ = p.Node.UnlockEach(locked) }()
+	feeCoins, err := p.Node.WalletCoinsTemp(d.FeeAsset, fee)
 	if err != nil {
 		return "", err
 	}
 	locked = append(locked, feeCoins...)
+	for _, c := range feeCoins {
+		if theirSet[restricted.OutpointKey(c.Txid, c.Vout)] {
+			sendXcFail(d.Crypter, send, "bad_terms", "the maker's coins include ours")
+			return "", fmt.Errorf("%w: the maker names %s:%d, a coin of ours", ErrXcBadTerms, c.Txid, c.Vout)
+		}
+	}
 	feeChange, err := p.Node.NewScript()
 	if err != nil {
 		return "", err
 	}
-	side := restricted.TradeSide{WalletOwns: owns, FeeFloor: d.feeFloor}
+	sellerEnclave := makerEnclave
+	if !makerSells {
+		sellerEnclave = myEnclave
+	}
+	side := restricted.TradeSide{
+		WalletOwns:                         owns,
+		FeeFloor:                           d.feeFloor,
+		AssetInputScript:                   map[[32]byte][]byte{a: sellerEnclave},
+		RequireStandardCounterpartyScripts: true,
+	}
 	plan := restricted.DvP{Asset: a, Value: d.Value, AssetB: b, Price: d.Price, FeeCoins: feeCoins, FeeAsset: fa, Fee: fee, FeeChange: feeChange}
 	if makerSells {
 		for _, c := range theirs {
@@ -578,11 +917,17 @@ func RunTakerRestrictedDvP(d *RestrictedDvP, makerAID string, makerSells bool, m
 				return "", fmt.Errorf("%w: the maker's coins are not its enclave's", ErrXcBadTerms)
 			}
 		}
-		pay, err := p.Node.WalletCoins(d.AssetB, d.Price)
+		pay, err := p.Node.WalletCoinsTemp(d.AssetB, d.Price)
 		if err != nil {
 			return "", err
 		}
 		locked = append(locked, pay...)
+		for _, c := range pay {
+			if theirSet[restricted.OutpointKey(c.Txid, c.Vout)] {
+				sendXcFail(d.Crypter, send, "bad_terms", "the maker's coins include ours")
+				return "", fmt.Errorf("%w: the maker names %s:%d, a coin of ours", ErrXcBadTerms, c.Txid, c.Vout)
+			}
+		}
 		ch, err := p.Node.NewScript()
 		if err != nil {
 			return "", err
@@ -616,6 +961,12 @@ func RunTakerRestrictedDvP(d *RestrictedDvP, makerAID string, makerSells bool, m
 			}
 			sell = append(sell, c)
 			sum += c.Value
+		}
+		for _, c := range sell {
+			if theirSet[restricted.OutpointKey(c.Txid, c.Vout)] {
+				sendXcFail(d.Crypter, send, "bad_terms", "the maker's coins include ours")
+				return "", fmt.Errorf("%w: the maker names %s:%d, a coin of ours", ErrXcBadTerms, c.Txid, c.Vout)
+			}
 		}
 		recvB, err := p.Node.NewScript()
 		if err != nil {
@@ -658,6 +1009,19 @@ func RunTakerRestrictedDvP(d *RestrictedDvP, makerAID string, makerSells bool, m
 		d.BeforeBroadcast()
 	}
 	var txid string
+	// Re-verify counterparty inputs are still confirmed, unspent, and explicit
+	// right before signing (guards against a reorg during the courier wait).
+	for _, c := range theirs {
+		live, cerr := p.Node.ConfirmedCoinAt(c.Txid, c.Vout)
+		if cerr != nil {
+			sendXcFail(d.Crypter, send, "bad_terms", cerr.Error())
+			return "", fmt.Errorf("%w: re-verify maker coin %s:%d: %v", ErrXcBadTerms, c.Txid, c.Vout, cerr)
+		}
+		if live == nil || live.Asset != c.Asset || live.Value != c.Value || !bytes.Equal(live.Script, c.Script) {
+			sendXcFail(d.Crypter, send, "bad_terms", "maker coin changed before signing")
+			return "", fmt.Errorf("%w: maker coin %s:%d is no longer the verified unspent coin", ErrXcBadTerms, c.Txid, c.Vout)
+		}
+	}
 	if makerSells {
 		if sm.ExpiresAt <= p.Node.Now().Unix() {
 			return "", fmt.Errorf("%w: the maker's signatures have already expired", ErrXcBadTerms)
@@ -669,16 +1033,46 @@ func RunTakerRestrictedDvP(d *RestrictedDvP, makerAID string, makerSells bool, m
 		txid, err = p.Policy.BroadcastDvP(u, p.Asset, seller, sellerIns, sm.UserSigs, sm.ExpiresAt, sm.ExpirySig)
 	} else {
 		signed, perr := restricted.ParseTx(sm.DvpTx)
-		if perr != nil || signed.Txid() != u.Txid() {
+		if perr != nil || signed.Tx == nil || len(signed.Tx.Inputs) != len(u.Tx.Inputs) || signed.Txid() != u.Txid() {
 			return "", fmt.Errorf("%w: the maker signed another transaction", ErrXcBadTerms)
 		}
-		// The maker's witnesses are taken on the maker's inputs only.
-		for _, i := range restricted.OfferedInputs(u, theirs) {
-			u.Tx.Inputs[i].Witness = signed.Tx.Inputs[i].Witness
+		makerIns := restricted.OfferedInputs(u, theirs)
+		if len(makerIns) != len(theirs) {
+			return "", fmt.Errorf("%w: the maker's inputs do not match the trade", ErrXcBadTerms)
 		}
-		if err := p.Node.SignOffered(u, side.Offered); err != nil {
+		makerInSet := make(map[int]bool, len(makerIns))
+		for _, i := range makerIns {
+			makerInSet[i] = true
+		}
+		// Reject any unexpected witness/scriptSig/proofs supplied by the maker
+		// on non-maker inputs.
+		for i, in := range signed.Tx.Inputs {
+			if len(in.Script) > 0 {
+				return "", fmt.Errorf("%w: the maker supplied a non-empty scriptSig on input %d", ErrXcBadTerms, i)
+			}
+			if !makerInSet[i] && len(in.Witness) > 0 {
+				return "", fmt.Errorf("%w: the maker supplied a witness on non-maker input %d", ErrXcBadTerms, i)
+			}
+		}
+		// Validate maker's witnesses before signing our own wallet inputs.
+		for _, i := range makerIns {
+			if len(signed.Tx.Inputs[i].Witness) == 0 {
+				return "", fmt.Errorf("%w: the maker did not sign input %d", ErrXcBadTerms, i)
+			}
+			if werr := restricted.CheckStandardWalletWitness(u.Coins[i].Script, signed.Tx.Inputs[i].Witness); werr != nil {
+				sendXcFail(d.Crypter, send, "bad_terms", werr.Error())
+				return "", fmt.Errorf("%w: input %d: %v", ErrXcBadTerms, i, werr)
+			}
+		}
+		// Sign ONLY our wallet fee inputs BEFORE copying maker witnesses so
+		// SignOffered independently verifies the wallet cannot sign any maker
+		// input even if the maker already supplied a witness for it.
+		if err := p.Node.SignOffered(u, feeCoins); err != nil {
 			sendXcFail(d.Crypter, send, "bad_terms", err.Error())
 			return "", fmt.Errorf("%w: %v", ErrXcBadTerms, err)
+		}
+		for _, i := range makerIns {
+			u.Tx.Inputs[i].Witness = signed.Tx.Inputs[i].Witness
 		}
 		exp := p.Node.Now().Add(d.Expiry).Unix()
 		sigs, es, serr := p.SellerSigs(u, sellerIns, exp)
