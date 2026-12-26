@@ -46,6 +46,13 @@ type btcClaimKeeper interface {
 	CurrentBTCSpendTxID(fundTxid string, vout uint32, kind string) string
 }
 
+// btcRefundKeeper is an optional capability on live BTC-backed ops that
+// registers an existing or newly broadcast BTC refund with the keeper so RBF
+// bumping and package recovery run across restarts until burial.
+type btcRefundKeeper interface {
+	WatchBTCRefund(leg *xchain.LegLock, refundKey *xchain.Key, nLockTime uint32, fee uint64, existingTxid string, burialDepth int) error
+}
+
 // seqSubBurialOps is implemented by live submarine ops adapters so submarine
 // claims wait for MinSeqClaimDepth active-chain confirmations before settling.
 type seqSubBurialOps interface {
@@ -61,6 +68,7 @@ type seqSubBurialOps interface {
 var (
 	_ btcSpendInspector     = (*LiveXcOps)(nil)
 	_ btcClaimKeeper        = (*LiveXcOps)(nil)
+	_ btcRefundKeeper       = (*LiveXcOps)(nil)
 	_ btcRawBroadcaster     = (*LiveXcOps)(nil)
 	_ seqClaimBurialChecker = (*LiveXcOps)(nil)
 	_ btcSpendInspector     = (*LiveSubAssetMakerOps)(nil)
@@ -695,13 +703,9 @@ func inspectSeqClaimAsBTCSpend(seq *xchain.Chain, swap *xchain.Swap, leg *xchain
 	}
 	st := &xchain.BTCSpendState{SpendTxID: spendTxid}
 	if spendTxid != "" {
-		if bh, err := seq.BlockHashOfTx(spendTxid); err == nil && bh != "" {
-			if active, aerr := seq.BlockOnActiveChain(bh); aerr == nil && active {
-				if confs, cerr := seq.TxConfirmations(spendTxid); cerr == nil && confs > 0 {
-					st.SpendConfs = confs
-					return st, nil
-				}
-			}
+		if confs, cerr := seq.TxActiveConfirmations(spendTxid); cerr == nil && confs > 0 {
+			st.SpendConfs = confs
+			return st, nil
 		}
 		if mp, merr := seq.InMempool(spendTxid); merr == nil && mp {
 			st.SpendInMempool = true
@@ -716,11 +720,12 @@ func inspectSeqClaimAsBTCSpend(seq *xchain.Chain, swap *xchain.Swap, leg *xchain
 		st.LockOutputUnspent = true
 		return st, nil
 	}
-	spender, serr := seq.SpenderOf(leg.Funded.TxID, leg.Funded.Vout)
+	info, serr := seq.SpenderInfo(leg.Funded.TxID, leg.Funded.Vout)
 	if serr != nil {
 		return nil, serr
 	}
-	if spender != "" {
+	if info != nil && info.TxID != "" {
+		spender := info.TxID
 		st.OutputSpenderTxID = spender
 		if strings.EqualFold(spender, spendTxid) {
 			st.OutputSpenderStatus = xchain.BTCHTLCSpendClaim
@@ -731,12 +736,8 @@ func inspectSeqClaimAsBTCSpend(seq *xchain.Chain, swap *xchain.Swap, leg *xchain
 				st.OutputSpenderStatus = xchain.BTCHTLCSpendRefund
 			}
 		}
-		if bh, err := seq.BlockHashOfTx(spender); err == nil && bh != "" {
-			if active, aerr := seq.BlockOnActiveChain(bh); aerr == nil && active {
-				if confs, cerr := seq.TxConfirmations(spender); cerr == nil && confs > 0 {
-					st.OutputSpenderConfs = confs
-				}
-			}
+		if confs, cerr := seq.TxActiveConfirmationsInBlock(spender, info.BlockHash); cerr == nil && confs > 0 {
+			st.OutputSpenderConfs = confs
 		}
 	}
 	return st, nil

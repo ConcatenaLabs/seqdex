@@ -403,7 +403,14 @@ func cmdXRefundSeq(args []string) {
 		}
 		fatal("refund: %v", err)
 	}
+	st.Status = "refund_pending: " + txid
+	st.save(*stateFile)
+	fmt.Printf("asset leg refund broadcast: %s; waiting for %d confirmations...\n", txid, client.MinSeqClaimDepth)
+	if !waitSeqRefundBuried(seqChain, txid) {
+		fmt.Printf("asset leg refund %s is not yet buried; state kept as %q\n", txid, st.Status)
+		return
+	}
 	st.Status = "refunded: " + txid
 	st.save(*stateFile)
-	fmt.Printf("asset leg refunded: %s\n", txid)
+	fmt.Printf("asset leg refunded (buried): %s\n", txid)
 }

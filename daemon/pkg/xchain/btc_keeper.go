@@ -80,15 +80,17 @@ type btcKeeper struct {
 
 var (
 	keepersMu sync.Mutex
-	keepers   []*btcKeeper
+	keepers   = map[*btcKeeper]struct{}{}
 )
 
 func newBTCKeeper(c *BitcoinChain) *btcKeeper {
-	k := &btcKeeper{chain: c, spends: map[string]*pendingSpend{}, fundings: map[string]string{}, noCPFP: map[string]bool{}}
+	return &btcKeeper{chain: c, spends: map[string]*pendingSpend{}, fundings: map[string]string{}, noCPFP: map[string]bool{}}
+}
+
+func activeKeeperCount() int {
 	keepersMu.Lock()
-	keepers = append(keepers, k)
-	keepersMu.Unlock()
-	return k
+	defer keepersMu.Unlock()
+	return len(keepers)
 }
 
 func spendKey(fundTxid string, vout uint32, kind string) string {
@@ -99,6 +101,55 @@ func (k *btcKeeper) watchSpend(p *pendingSpend) {
 	k.mu.Lock()
 	k.spends[spendKey(p.fundTxid, p.vout, p.kind)] = p
 	k.mu.Unlock()
+	k.start()
+}
+
+// watchOrUpdateSpend registers a pending spend or upgrades an existing
+// placeholder/pre-broadcast entry with the newly broadcast spend's txid, raw
+// hex, fee, vsize, and lock metadata while preserving the highest burialDepth.
+func (k *btcKeeper) watchOrUpdateSpend(p *pendingSpend) {
+	k.passMu.Lock()
+	k.mu.Lock()
+	key := spendKey(p.fundTxid, p.vout, p.kind)
+	if existing, ok := k.spends[key]; ok {
+		if (existing.txid == "" || existing.raw == "") && p.txid != "" {
+			existing.txid = p.txid
+		}
+		if existing.raw == "" && p.raw != "" {
+			existing.raw = p.raw
+			if p.fee > 0 {
+				existing.fee = p.fee
+			}
+			if p.vsize > 0 {
+				existing.vsize = p.vsize
+			}
+		}
+		if existing.lockRaw == "" && p.lockRaw != "" {
+			existing.lockRaw = p.lockRaw
+		}
+		if len(existing.lockInputs) == 0 && len(p.lockInputs) > 0 {
+			existing.lockInputs = append([]Outpoint(nil), p.lockInputs...)
+		}
+		if existing.lockHeight == 0 && p.lockHeight > 0 {
+			existing.lockHeight = p.lockHeight
+		}
+		if existing.lockVSize == 0 && p.lockVSize > 0 {
+			existing.lockVSize = p.lockVSize
+		}
+		if existing.rebuild == nil && p.rebuild != nil {
+			existing.rebuild = p.rebuild
+		}
+		if existing.cache == nil && p.cache != nil {
+			existing.cache = p.cache
+		}
+		if p.burialDepth > existing.burialDepth {
+			existing.burialDepth = p.burialDepth
+		}
+	} else {
+		k.spends[key] = p
+	}
+	k.mu.Unlock()
+	k.passMu.Unlock()
 	k.start()
 }
 
@@ -147,6 +198,9 @@ func (k *btcKeeper) start() {
 		return
 	}
 	k.running = true
+	keepersMu.Lock()
+	keepers[k] = struct{}{}
+	keepersMu.Unlock()
 	interval := KeepEvery
 	go func() {
 		for {
@@ -155,6 +209,9 @@ func (k *btcKeeper) start() {
 				k.mu.Lock()
 				if len(k.spends)+len(k.fundings) == 0 {
 					k.running = false
+					keepersMu.Lock()
+					delete(keepers, k)
+					keepersMu.Unlock()
 					k.mu.Unlock()
 					return
 				}
@@ -202,6 +259,7 @@ func (k *btcKeeper) pass() int {
 		k.mu.Lock()
 		if done {
 			delete(k.fundings, t)
+			delete(k.noCPFP, t)
 		} else if newChild != "" {
 			k.fundings[t] = newChild
 		}
@@ -746,6 +804,9 @@ func isFeePolicyRejection(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "truc-violation") || strings.Contains(msg, "version=3") {
+		return false
+	}
 	return strings.Contains(msg, "insufficient fee") ||
 		strings.Contains(msg, "insufficient feerate") ||
 		strings.Contains(msg, "anti-dos") ||
@@ -822,11 +883,14 @@ func (k *btcKeeper) keepFunding(txid, child string, going float64, why string) (
 // an error naming what is still unburied. Fundings are not waited for: a
 // command that funds waits for its funding itself.
 func SettleBTCSpends(timeout time.Duration, logf func(string, ...interface{})) error {
-	keepersMu.Lock()
-	ks := append([]*btcKeeper(nil), keepers...)
-	keepersMu.Unlock()
 	deadline := time.Now().Add(timeout)
 	for {
+		keepersMu.Lock()
+		ks := make([]*btcKeeper, 0, len(keepers))
+		for k := range keepers {
+			ks = append(ks, k)
+		}
+		keepersMu.Unlock()
 		left := 0
 		for _, k := range ks {
 			if s, _ := k.pending(); s > 0 {

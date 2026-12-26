@@ -395,6 +395,16 @@ func (s *Swap) WatchBTCClaim(leg *LegLock, claimKey *Key, fee uint64, existingTx
 	return nil
 }
 
+// WatchBTCRefund registers an already-broadcast BTC refund (for example after a
+// process restart) with the Bitcoin keeper so it RBF-bumps and watches the
+// refund until burial at burialDepth confirmations. No-op on non-Bitcoin backends.
+func (s *Swap) WatchBTCRefund(leg *LegLock, refundKey *Key, nLockTime uint32, fee uint64, existingTxid string, burialDepth int) error {
+	if kb, ok := s.btcBackend.(btcKeeperBackend); ok {
+		return kb.WatchBTCRefund(leg, refundKey, nLockTime, fee, existingTxid, burialDepth)
+	}
+	return nil
+}
+
 // SeqChain returns the Sequentia chain client bound to this swap (may be nil).
 func (s *Swap) SeqChain() *Chain { return s.seq }
 
@@ -445,4 +455,4 @@ func (s *Swap) RefundBTCLeg(leg *LegLock, makerRefund *Key, nLockTime uint32, fe
 }
 
 // SecretHex returns the swap preimage as hex (Alice side only).
-func (s *Swap) SecretHex() string { return toHex(s.hash.Secret) }
+func (s *Swap) SecretHex() string { return toHex(s.hash.SecretCopy()) }

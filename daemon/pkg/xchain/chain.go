@@ -763,17 +763,119 @@ func (c *Chain) Confirmations(txid string) (int, error) {
 	return tx.Confirmations, nil
 }
 
-// TxConfirmations returns a tx's confirmation count via getrawtransaction, which
-// (unlike gettransaction) works for txs the local wallet did not create — e.g.
-// the taker-funded BTC leg the maker must verify. Returns 0 if unconfirmed.
+// TxConfirmations returns a tx's confirmation count, working on both
+// -txindex=1 and -txindex=0 nodes (falling back from getrawtransaction to
+// wallet gettransaction and blockhash header lookup when -txindex is off).
+// Returns 0 if unconfirmed.
 func (c *Chain) TxConfirmations(txid string) (int, error) {
 	var raw struct {
 		Confirmations int `json:"confirmations"`
 	}
-	if err := c.rpc.Call(&raw, "getrawtransaction", txid, true); err != nil {
+	errRaw := c.rpc.Call(&raw, "getrawtransaction", txid, true)
+	if errRaw == nil {
+		return raw.Confirmations, nil
+	}
+	if IsRPCErrorCode(errRaw, -5) {
+		var gt struct {
+			Confirmations int    `json:"confirmations"`
+			BlockHash     string `json:"blockhash"`
+		}
+		if errW := c.rpc.Call(&gt, "gettransaction", txid); errW == nil {
+			if gt.Confirmations > 0 && gt.BlockHash != "" {
+				if active, aerr := c.BlockOnActiveChain(gt.BlockHash); aerr == nil && !active {
+					return 0, nil
+				}
+			}
+			return gt.Confirmations, nil
+		}
+		if bh, berr := c.BlockHashOfTx(txid); berr == nil && bh != "" {
+			if confs, cerr := c.blockHeaderActiveConfs(bh); cerr == nil {
+				return confs, nil
+			}
+		}
+	}
+	return 0, errRaw
+}
+
+func (c *Chain) blockHeaderActiveConfs(blockHash string) (int, error) {
+	if blockHash == "" {
+		return 0, nil
+	}
+	var hdr struct {
+		Confirmations int `json:"confirmations"`
+	}
+	if err := c.rpc.Call(&hdr, "getblockheader", blockHash); err != nil {
 		return 0, err
 	}
-	return raw.Confirmations, nil
+	if hdr.Confirmations <= 0 {
+		return 0, nil
+	}
+	return hdr.Confirmations, nil
+}
+
+// TxActiveConfirmations returns active-chain confirmations of txid (0 if
+// unconfirmed, orphaned, or absent), working on both -txindex=1 and -txindex=0
+// Sequentia nodes.
+func (c *Chain) TxActiveConfirmations(txid string) (int, error) {
+	return c.TxActiveConfirmationsInBlock(txid, "")
+}
+
+// TxActiveConfirmationsInBlock is TxActiveConfirmations with an optional
+// confirming blockHash hint (used when the caller already located txid in a
+// block scan on a -txindex=0 node).
+func (c *Chain) TxActiveConfirmationsInBlock(txid, blockHash string) (int, error) {
+	if txid == "" {
+		return 0, nil
+	}
+	if blockHash != "" {
+		return c.blockHeaderActiveConfs(blockHash)
+	}
+	var raw struct {
+		Confirmations int    `json:"confirmations"`
+		BlockHash     string `json:"blockhash"`
+	}
+	errRaw := c.rpc.Call(&raw, "getrawtransaction", txid, true)
+	if errRaw == nil {
+		if raw.Confirmations <= 0 || raw.BlockHash == "" {
+			return 0, nil
+		}
+		active, aerr := c.BlockOnActiveChain(raw.BlockHash)
+		if aerr != nil {
+			return 0, aerr
+		}
+		if !active {
+			return 0, nil
+		}
+		return raw.Confirmations, nil
+	}
+	var gt struct {
+		Confirmations int    `json:"confirmations"`
+		BlockHash     string `json:"blockhash"`
+	}
+	errW := c.rpc.Call(&gt, "gettransaction", txid)
+	if errW == nil {
+		if gt.Confirmations <= 0 || gt.BlockHash == "" {
+			return 0, nil
+		}
+		active, aerr := c.BlockOnActiveChain(gt.BlockHash)
+		if aerr != nil {
+			return 0, aerr
+		}
+		if !active {
+			return 0, nil
+		}
+		return gt.Confirmations, nil
+	}
+	if bh, berr := c.BlockHashOfTx(txid); berr == nil && bh != "" {
+		return c.blockHeaderActiveConfs(bh)
+	}
+	if IsRPCErrorCode(errRaw, -5) && IsRPCErrorCode(errW, -5) {
+		return 0, nil
+	}
+	if !IsRPCErrorCode(errRaw, -5) {
+		return 0, errRaw
+	}
+	return 0, errW
 }
 
 // ChainOutput is a tx output's value/asset/scriptPubKey, as the maker needs it
@@ -1041,6 +1143,13 @@ func (c *Chain) RedeemScriptSigContains(txid, needleHex string) (bool, string, e
 // whose SHA256 equals wantHash. Returning the raw bytes (rather than a
 // contains-check) is what lets the maker actually USE the secret.
 func (c *Chain) ExtractPreimage(txid string, wantHash []byte) ([]byte, error) {
+	return c.ExtractPreimageInBlock(txid, "", wantHash)
+}
+
+// ExtractPreimageInBlock is ExtractPreimage with an optional blockHash hint so
+// confirmed non-wallet transactions can be decoded via getrawtransaction(txid,
+// true, blockhash) on -txindex=0 Sequentia nodes.
+func (c *Chain) ExtractPreimageInBlock(txid, blockHash string, wantHash []byte) ([]byte, error) {
 	var raw struct {
 		Vin []struct {
 			ScriptSig struct {
@@ -1048,7 +1157,32 @@ func (c *Chain) ExtractPreimage(txid string, wantHash []byte) ([]byte, error) {
 			} `json:"scriptSig"`
 		} `json:"vin"`
 	}
-	if err := c.rpc.Call(&raw, "getrawtransaction", txid, true); err != nil {
+	var err error
+	if blockHash != "" {
+		err = c.rpc.Call(&raw, "getrawtransaction", txid, true, blockHash)
+	} else {
+		err = c.rpc.Call(&raw, "getrawtransaction", txid, true)
+	}
+	if err != nil && IsRPCErrorCode(err, -5) {
+		if blockHash == "" {
+			if bh, berr := c.BlockHashOfTx(txid); berr == nil && bh != "" {
+				if rerr := c.rpc.Call(&raw, "getrawtransaction", txid, true, bh); rerr == nil {
+					err = nil
+				}
+			}
+		}
+		if err != nil {
+			var gt struct {
+				Hex string `json:"hex"`
+			}
+			if gerr := c.rpc.Call(&gt, "gettransaction", txid); gerr == nil && gt.Hex != "" {
+				if derr := c.rpc.Call(&raw, "decoderawtransaction", gt.Hex); derr == nil {
+					err = nil
+				}
+			}
+		}
+	}
+	if err != nil {
 		return nil, err
 	}
 	for _, vin := range raw.Vin {

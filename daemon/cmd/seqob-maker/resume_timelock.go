@@ -60,15 +60,7 @@ func seqTxActiveBuried(seqChain *xchain.Chain, txid string, minDepth int) (bool,
 	if seqChain == nil || txid == "" {
 		return false, 0
 	}
-	bh, err := seqChain.BlockHashOfTx(txid)
-	if err != nil || bh == "" {
-		return false, 0
-	}
-	active, err := seqChain.BlockOnActiveChain(bh)
-	if err != nil || !active {
-		return false, 0
-	}
-	confs, err := seqChain.TxConfirmations(txid)
+	confs, err := seqChain.TxActiveConfirmations(txid)
 	if err != nil {
 		return false, 0
 	}
@@ -240,6 +232,14 @@ func resumeSubAssetSellRefund(st *xmakerSessionState, btcChain *xchain.BitcoinCh
 			return
 		}
 		if insp.SpendConfs > 0 || insp.SpendInMempool {
+			if st.BtcRefundTx != "" {
+				_ = swap.WatchBTCRefund(leg, xchain.KeyFromBytes(keyBytes), st.BtcLocktime, xcSafeFeeAtoms(spendFee, leg.Funded.Amount), st.BtcRefundTx, minBurial)
+				swap.DriveBTCKeeper()
+				if cur := swap.CurrentBTCSpendTxID(leg.Funded.TxID, leg.Funded.Vout, "refund"); cur != "" && cur != st.BtcRefundTx {
+					st.BtcRefundTx = cur
+					writeSessionState(dir, st.SessionID, st)
+				}
+			}
 			fmt.Printf("%s: on-chain refund %s not yet buried (%d/%d confs, mempool=%v); keeping pending\n", name, st.BtcRefundTx, insp.SpendConfs, minBurial, insp.SpendInMempool)
 			return
 		}
@@ -283,10 +283,11 @@ func resumeSubAssetSellRefund(st *xmakerSessionState, btcChain *xchain.BitcoinCh
 			}
 		}
 		if unspent, uerr := seqChain.OutputUnspent(leg.Funded.TxID, leg.Funded.Vout); uerr == nil && !unspent {
-			if spender, serr := seqChain.SpenderOf(leg.Funded.TxID, leg.Funded.Vout); serr == nil && spender != "" {
-				if buried, confs := seqTxActiveBuried(seqChain, spender, minBurial); buried {
+			if info, serr := seqChain.SpenderInfo(leg.Funded.TxID, leg.Funded.Vout); serr == nil && info != nil && info.TxID != "" {
+				spender := info.TxID
+				if confs, cerr := seqChain.TxActiveConfirmationsInBlock(spender, info.BlockHash); cerr == nil && confs >= minBurial {
 					if len(hashH) == 32 {
-						if sec, eerr := seqChain.ExtractPreimage(spender, hashH); eerr == nil && len(sec) > 0 {
+						if sec, eerr := seqChain.ExtractPreimageInBlock(spender, info.BlockHash, hashH); eerr == nil && len(sec) > 0 {
 							st.Settled = true
 						} else {
 							st.RefundBuried = true
@@ -312,6 +313,9 @@ func resumeSubAssetSellRefund(st *xmakerSessionState, btcChain *xchain.BitcoinCh
 		return
 	}
 	st.BtcRefundTx = txid
+	if isBTC && btcChain != nil {
+		_ = swap.WatchBTCRefund(leg, xchain.KeyFromBytes(keyBytes), st.BtcLocktime, xcSafeFeeAtoms(spendFee, leg.Funded.Amount), txid, minBurial)
+	}
 	writeSessionState(dir, st.SessionID, st)
 	fmt.Printf("%s: ON-CHAIN LEG REFUND broadcast in %s (T_btc=%d passed; waiting for %d confs)\n", name, txid, st.BtcLocktime, minBurial)
 }

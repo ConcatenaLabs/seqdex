@@ -13,6 +13,7 @@ import (
 
 	"github.com/aejkcs50/seqdex/daemon/pkg/restricted"
 	"github.com/aejkcs50/seqdex/daemon/pkg/xchain"
+	"github.com/btcsuite/btcd/btcec/v2"
 )
 
 // burialFakeOps extends fakeOps with optional btcSpendInspector, btcClaimKeeper,
@@ -558,4 +559,299 @@ func TestRestrictedSellerPreRevealBTCLockReplacedTriggersImmediateCancel(t *test
 	if len(fx.chain.broadcastTxs) != 1 {
 		t.Fatalf("expected 1 CancelAbsentTx broadcast, got %d", len(fx.chain.broadcastTxs))
 	}
+}
+
+func TestRestrictedSellerPreRevealAncestorParentAbsentTriggersCancel(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state *xchain.BTCSpendState
+	}{
+		{name: "LockParentAbsent", state: &xchain.BTCSpendState{LockParentAbsent: true}},
+		{name: "LegacyLockMissing", state: &xchain.BTCSpendState{LegacyLockMissing: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newRestrictedSettleFixture(t, 1_700_000_000-3600)
+			feeIn := restricted.Outpoint{Txid: strings.Repeat("57", 32), Vout: 0}
+			fx.locked.Inputs = []restricted.Outpoint{feeIn}
+			fx.locked.FeeInputs = []restricted.Outpoint{feeIn}
+			delete(fx.chain.utxos, fx.locked.Txid+":0")
+			delete(fx.chain.utxos, fx.locked.Txid+":1")
+			delete(fx.chain.rawTxs, fx.locked.Txid)
+			delete(fx.chain.walletTxs, fx.locked.Txid)
+			fx.chain.utxos[feeIn.Txid+":0"] = &settleUTXO{
+				txid: feeIn.Txid, vout: 0, asset: fx.locked.Terms.PotAsset, value: 50_000,
+				spkHex: hex.EncodeToString(fx.reserve0.Script),
+			}
+
+			tipOps := &tipOverrideRestrictedOps{
+				restrictedInspectFakeOps: &restrictedInspectFakeOps{
+					settleFakeOps: fx.ops,
+					spendState:    tc.state,
+				},
+				tip: 300,
+			}
+			st := fx.sellerState()
+			st.Secret = ""
+			st.BtcClaimTxid = ""
+			r := &RestrictedSwap{
+				Party:         fx.sellerParty,
+				BtcMedianTime: func() (int64, error) { return int64(fx.tSeq) - 3600, nil },
+				RfaPerVb:      2,
+				BtcFee:        1000,
+				MinBTCConf:    MinBTCLegDepth,
+				Timing:        XcTiming{Poll: 5 * time.Millisecond},
+			}
+
+			// First observation records BtcLockAbsentSince=300 and does NOT cancel prematurely.
+			out, err := ResumeRestricted(r, st, func([]byte) (XcOps, error) { return tipOps, nil })
+			if err == nil || len(fx.chain.broadcastTxs) != 0 {
+				t.Fatalf("expected wait on first absent observation, err=%v broadcasts=%d", err, len(fx.chain.broadcastTxs))
+			}
+			if out.BtcLockAbsentSince != 300 {
+				t.Fatalf("expected BtcLockAbsentSince=300, got %d", out.BtcLockAbsentSince)
+			}
+
+			// After MinBTCLegDepth (2) blocks absent, sellerWatchBTCLockPreReveal must emit
+			// ErrBTCLockReplaced and immediately broadcast CancelAbsentTx.
+			tipOps.tip = 300 + int64(MinBTCLegDepth)
+			out2, err2 := ResumeRestricted(r, out, func([]byte) (XcOps, error) { return tipOps, nil })
+			if err2 == nil || !strings.Contains(err2.Error(), "broadcast Sequentia lock cancel") {
+				t.Fatalf("expected CancelAbsentTx after %d absent blocks, got err=%v out=%+v", MinBTCLegDepth, err2, out2)
+			}
+			if len(fx.chain.broadcastTxs) != 1 {
+				t.Fatalf("expected 1 CancelAbsentTx broadcast, got %d", len(fx.chain.broadcastTxs))
+			}
+		})
+	}
+}
+
+type tipOverrideRestrictedOps struct {
+	*restrictedInspectFakeOps
+	tip int64
+}
+
+func (o *tipOverrideRestrictedOps) BtcTip() (int64, error) { return o.tip, nil }
+
+func TestRestrictedSellerPastTSeqNeverWedgedByParentAbsent(t *testing.T) {
+	// Past T_seq, lock is still unspent on Sequentia while BTC lock has LockParentAbsent.
+	// Neither ResumeRestricted nor sellerSettle may wedge forever on BTC wait errors —
+	// both must fall through to sellerRefundAndCheckHome and broadcast the lock refunds!
+	fx := newRestrictedSettleFixture(t, 1_700_000_000+3600) // 1 hour AFTER T_seq
+	tipOps := &tipOverrideRestrictedOps{
+		restrictedInspectFakeOps: &restrictedInspectFakeOps{
+			settleFakeOps: fx.ops,
+			spendState:    &xchain.BTCSpendState{LockParentAbsent: true},
+		},
+		tip: 300,
+	}
+	st := fx.sellerState()
+	st.BtcClaimTxid = strings.Repeat("5b", 32)
+	r := &RestrictedSwap{
+		Party:         fx.sellerParty,
+		BtcMedianTime: func() (int64, error) { return int64(fx.tSeq) + 3600, nil },
+		RfaPerVb:      2,
+		BtcFee:        1000,
+		MinBTCConf:    MinBTCLegDepth,
+		Timing:        XcTiming{Poll: 5 * time.Millisecond},
+	}
+
+	// 1. ResumeRestricted past T_seq falls through to sellerRefundAndCheckHome and broadcasts refunds.
+	out, err := ResumeRestricted(r, st, func([]byte) (XcOps, error) { return tipOps, nil })
+	if err == nil {
+		t.Fatal("expected non-nil waiting-for-refund-burial error on first pass")
+	}
+	if len(out.Refunds) == 0 || len(fx.chain.broadcastTxs) == 0 {
+		t.Fatalf("expected ResumeRestricted past T_seq to broadcast Sequentia refunds despite LockParentAbsent, refunds=%v broadcasts=%d",
+			out.Refunds, len(fx.chain.broadcastTxs))
+	}
+
+	// 2. sellerSettle past T_seq also falls through inside the BTC claim retry loop and refunds.
+	fx2 := newRestrictedSettleFixture(t, 1_700_000_000+3600)
+	tipOps2 := &tipOverrideRestrictedOps{
+		restrictedInspectFakeOps: &restrictedInspectFakeOps{
+			settleFakeOps: fx2.ops,
+			spendState:    &xchain.BTCSpendState{LockParentAbsent: true},
+		},
+		tip: 300,
+	}
+	st2 := fx2.sellerState()
+	st2.BtcClaimTxid = strings.Repeat("5d", 32)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r2 := &RestrictedSwap{
+		Ctx:           ctx,
+		Ops:           tipOps2,
+		Party:         fx2.sellerParty,
+		BtcMedianTime: func() (int64, error) { return int64(fx2.tSeq) + 3600, nil },
+		RfaPerVb:      2,
+		BtcFee:        1000,
+		MinBTCConf:    MinBTCLegDepth,
+		Timing:        XcTiming{Poll: 5 * time.Millisecond},
+		OnUpdate: func(cur *RestrictedResult) {
+			if len(cur.Refunds) > 0 {
+				cancel()
+			}
+		},
+	}
+	_ = r2.sellerSettle(st2, fx2.btcKey, nil)
+	if len(st2.Refunds) == 0 || len(fx2.chain.broadcastTxs) == 0 {
+		t.Fatalf("expected sellerSettle past T_seq to broadcast refunds despite LockParentAbsent, refunds=%v broadcasts=%d",
+			st2.Refunds, len(fx2.chain.broadcastTxs))
+	}
+}
+
+type reverseTakerRefundOps struct {
+	*burialFakeOps
+	watchFn func(leg *xchain.LegLock) (string, []byte, error)
+	confsFn func(txid string) (int, error)
+}
+
+func (o *reverseTakerRefundOps) WatchSEQClaim(leg *xchain.LegLock) (string, []byte, error) {
+	if o.watchFn != nil {
+		return o.watchFn(leg)
+	}
+	return o.burialFakeOps.WatchSEQClaim(leg)
+}
+
+func (o *reverseTakerRefundOps) SeqTxConfirmations(txid string) (int, error) {
+	if o.confsFn != nil {
+		return o.confsFn(txid)
+	}
+	return o.burialFakeOps.SeqTxConfirmations(txid)
+}
+
+func TestRunTakerReverseWaitsForSeqRefundBurialAndSwitchesOnCompetingClaim(t *testing.T) {
+	makerKey, _ := btcec.NewPrivateKey()
+	takerKey, _ := btcec.NewPrivateKey()
+	mCrypter, _ := NewCrypter(makerKey, takerKey.PubKey())
+	tCrypter, _ := NewCrypter(takerKey, makerKey.PubKey())
+
+	secret := make([]byte, 32)
+	copy(secret, []byte("reverse-refund-race-secret-01234"))
+	hashH := sha256.Sum256(secret)
+	btcClaimKey, _ := xchain.NewKey()
+	btcRefundKey, _ := xchain.NewKey()
+	seqRefundKey, _ := xchain.NewKey()
+
+	runScenario := func(t *testing.T, competingClaimWins bool) (*TakerReverseResult, error) {
+		t.Helper()
+		m2t := make(chan []byte, 8)
+		t2m := make(chan []byte, 8)
+
+		// Minimal maker peer speaking btc_leg_locked.
+		go func() {
+			reqRaw := <-t2m
+			req, err := OpenXcMsg(reqRaw, mCrypter)
+			if err != nil || req.Type != XcTermsRequest {
+				return
+			}
+			_ = sendXc(&XcMsg{
+				Type:             XcBtcLegLocked,
+				HashH:            hex.EncodeToString(hashH[:]),
+				MakerRefundPub:   hex.EncodeToString(btcRefundKey.PubKey()),
+				MakerSeqClaimPub: hex.EncodeToString(btcRefundKey.PubKey()),
+				BtcLocktime:      2200,
+				SeqLocktime:      8200,
+				SeqAmount:        1000,
+				BtcAmount:        50_000,
+				Leg: &XcLeg{
+					Txid:         strings.Repeat("61", 32),
+					Vout:         0,
+					Amount:       50_000,
+					RedeemScript: hex.EncodeToString(fakeScript("btc", hashH[:], btcClaimKey.PubKey(), btcRefundKey.PubKey(), 2200)),
+					Locktime:     2200,
+				},
+			}, mCrypter, func(b []byte) error { m2t <- b; return nil })
+		}()
+
+		st := &fakeChainState{
+			btcTip:       2000,
+			seqTip:       8000,
+			seqAnchorTip: 2010,
+			btcConfs:     map[string]int{strings.Repeat("61", 32): MinBTCLegDepth},
+		}
+		var mu sync.Mutex
+		refundPolls := 0
+		base := &burialFakeOps{
+			fakeOps:    &fakeOps{st: st, hashH: hashH[:]},
+			spendState: &xchain.BTCSpendState{SpendConfs: MinBTCLegDepth},
+		}
+		ops := &reverseTakerRefundOps{
+			burialFakeOps: base,
+			watchFn: func(_ *xchain.LegLock) (string, []byte, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				if competingClaimWins && refundPolls >= 2 {
+					return "maker-seq-claim-tx", secret, nil
+				}
+				return "", nil, xchain.ErrNoPreimage
+			},
+			confsFn: func(_ string) (int, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				refundPolls++
+				if !competingClaimWins && refundPolls >= 3 {
+					return MinSeqClaimDepth, nil
+				}
+				return 0, nil
+			},
+		}
+
+		res, err := RunTakerReverse(TakerReverseParams{
+			Ctx: context.Background(),
+			NewOps: func([]byte) (XcOps, error) {
+				return ops, nil
+			},
+			Crypter:         tCrypter,
+			BtcClaimKey:     btcClaimKey,
+			SeqRefundKey:    seqRefundKey,
+			ExpectAsset:     "asset-hex",
+			ExpectSeqAmount: 1000,
+			ExpectBtcAmount: 50_000,
+			MinBTCConf:      MinBTCLegDepth,
+			SpendFeeSats:    500,
+			OnSeqLegFunded: func(r *TakerReverseResult) {
+				if r.SeqBlockHash != "" {
+					st.mu.Lock()
+					st.seqTip = 8200 // advance to T_seq once our SEQ leg is funded
+					st.mu.Unlock()
+				}
+			},
+			Timing: XcTiming{Poll: 5 * time.Millisecond, TermsWait: time.Second, BtcConfWait: time.Second, SeqLockWait: time.Second, AnchorWait: time.Second},
+		}, func(b []byte) error { t2m <- b; return nil }, func(timeout time.Duration) ([]byte, error) {
+			select {
+			case b := <-m2t:
+				return b, nil
+			case <-time.After(timeout):
+				return nil, errors.New("timeout")
+			}
+		})
+		mu.Lock()
+		gotPolls := refundPolls
+		mu.Unlock()
+		if gotPolls < 2 {
+			t.Fatalf("expected RunTakerReverse to wait for SEQ refund burial (>=2 polls), got %d polls (err=%v)", gotPolls, err)
+		}
+		return res, err
+	}
+
+	t.Run("waits_for_refund_burial", func(t *testing.T) {
+		res, err := runScenario(t, false)
+		if !errors.Is(err, ErrXcRefunded) {
+			t.Fatalf("expected ErrXcRefunded after burial, got %v", err)
+		}
+		if res == nil || res.SeqRefundTx == "" {
+			t.Fatalf("expected SeqRefundTx populated, got %+v", res)
+		}
+	})
+
+	t.Run("switches_to_btc_claim_if_maker_claim_wins", func(t *testing.T) {
+		res, err := runScenario(t, true)
+		if err != nil {
+			t.Fatalf("expected RunTakerReverse to switch to BTC claim when maker's SEQ claim wins, got %v", err)
+		}
+		if res == nil || res.BtcClaimTxid == "" || res.SeqRefundTx != "" {
+			t.Fatalf("expected settled BTC claim with SeqRefundTx cleared, got %+v", res)
+		}
+	})
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -40,10 +41,13 @@ type fakeBTCRPCState struct {
 
 	submittedPackages [][]string
 	submittedMaxRates []float64
+	submittedMaxBurns []float64
 	packageRejectMsg  string
 	incRelayFee       float64 // BTC/kvB returned in getmempoolinfo (0 => 0.00001)
 	broadcasts        []string
+	broadcastMaxBurns []float64
 	broadcastErr      string
+	noTxIndex         bool
 	onSubmitPackage   func(pkg []string, maxRate float64) (string, error)
 }
 
@@ -124,9 +128,36 @@ func newFakeBTCRPCState(t *testing.T) (*fakeBTCRPCState, *BitcoinChain) {
 		case "getrawtransaction":
 			var txid string
 			var verbose bool
+			var blockHash string
 			_ = json.Unmarshal(req.Params[0], &txid)
 			if len(req.Params) > 1 {
 				_ = json.Unmarshal(req.Params[1], &verbose)
+			}
+			if len(req.Params) > 2 {
+				_ = json.Unmarshal(req.Params[2], &blockHash)
+			}
+			if st.noTxIndex && blockHash == "" {
+				if _, inMem := st.mempool[txid]; !inMem {
+					reply(nil, -5, "No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries.")
+					return
+				}
+			}
+			if blockHash != "" {
+				foundInBlk := false
+				for _, b := range st.blocks {
+					if b.hash == blockHash {
+						for _, tx := range b.txs {
+							if id, _ := tx["txid"].(string); id == txid {
+								foundInBlk = true
+								break
+							}
+						}
+					}
+				}
+				if !foundInBlk {
+					reply(nil, -5, "No such transaction found in the provided block.")
+					return
+				}
 			}
 			if verbose {
 				if obj, ok := st.rawTxs[txid]; ok {
@@ -208,9 +239,23 @@ func newFakeBTCRPCState(t *testing.T) (*fakeBTCRPCState, *BitcoinChain) {
 			reply("blk-"+strconv.FormatInt(h, 10), 0, "")
 		case "getblock":
 			var bh string
+			verbosity := 2
 			_ = json.Unmarshal(req.Params[0], &bh)
+			if len(req.Params) > 1 {
+				_ = json.Unmarshal(req.Params[1], &verbosity)
+			}
 			for _, b := range st.blocks {
 				if b.hash == bh {
+					if verbosity == 1 {
+						ids := make([]string, 0, len(b.txs))
+						for _, tx := range b.txs {
+							if id, _ := tx["txid"].(string); id != "" {
+								ids = append(ids, id)
+							}
+						}
+						reply(map[string]interface{}{"hash": bh, "tx": ids}, 0, "")
+						return
+					}
 					reply(map[string]interface{}{"hash": bh, "tx": b.txs}, 0, "")
 					return
 				}
@@ -218,7 +263,12 @@ func newFakeBTCRPCState(t *testing.T) (*fakeBTCRPCState, *BitcoinChain) {
 			reply(map[string]interface{}{"hash": bh, "tx": []interface{}{}}, 0, "")
 		case "sendrawtransaction":
 			var rawHex string
+			var maxBurn float64
 			_ = json.Unmarshal(req.Params[0], &rawHex)
+			if len(req.Params) > 2 {
+				_ = json.Unmarshal(req.Params[2], &maxBurn)
+			}
+			st.broadcastMaxBurns = append(st.broadcastMaxBurns, maxBurn)
 			if st.broadcastErr != "" {
 				reply(nil, -25, st.broadcastErr)
 				return
@@ -237,12 +287,17 @@ func newFakeBTCRPCState(t *testing.T) (*fakeBTCRPCState, *BitcoinChain) {
 		case "submitpackage":
 			var pkg []string
 			var maxRate float64
+			var maxBurn float64
 			_ = json.Unmarshal(req.Params[0], &pkg)
 			if len(req.Params) > 1 {
 				_ = json.Unmarshal(req.Params[1], &maxRate)
 			}
+			if len(req.Params) > 2 {
+				_ = json.Unmarshal(req.Params[2], &maxBurn)
+			}
 			st.submittedPackages = append(st.submittedPackages, append([]string(nil), pkg...))
 			st.submittedMaxRates = append(st.submittedMaxRates, maxRate)
+			st.submittedMaxBurns = append(st.submittedMaxBurns, maxBurn)
 			if st.onSubmitPackage != nil {
 				msg, err := st.onSubmitPackage(pkg, maxRate)
 				if err != nil {
@@ -915,4 +970,438 @@ func TestKeeperRetriesFailedCounterBidAndCounterBidsBeforeFirstBroadcast(t *test
 	if pkgRate < 55.0 {
 		t.Fatalf("expected counter-bid package feerate >= 55 sat/vB (50 + 5 incRelay), got %.2f sat/vB", pkgRate)
 	}
+}
+
+func makeCustomLockTx(t *testing.T, version int32, redeemScript []byte, prevTxid string, amt uint64, extraOuts ...*wire.TxOut) (string, string) {
+	t.Helper()
+	h, err := chainhash.NewHashFromStr(prevTxid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := btcutil.NewAddressScriptHash(redeemScript, &chaincfg.RegressionNetParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spk, err := txscript.PayToAddrScript(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := wire.NewMsgTx(version)
+	tx.AddTxIn(wire.NewTxIn(wire.NewOutPoint(h, 0), []byte{0x00}, nil))
+	tx.AddTxOut(wire.NewTxOut(int64(amt), spk))
+	for _, out := range extraOuts {
+		tx.AddTxOut(out)
+	}
+	var buf bytes.Buffer
+	if err := tx.Serialize(&buf); err != nil {
+		t.Fatal(err)
+	}
+	return tx.TxHash().String(), hex.EncodeToString(buf.Bytes())
+}
+
+func TestVerifyBTCLegRejectsTRUCAndPositiveOpReturnBurn(t *testing.T) {
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
+	hl := NewHashLock(secret)
+	leg := NewBitcoinLeg(hl, &chaincfg.RegressionNetParams)
+	claimKey, _ := NewKey()
+	refundKey, _ := NewKey()
+	script, err := leg.HTLCScript(claimKey.PubKey(), refundKey.PubKey(), 300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := strings.Repeat("a1", 32)
+
+	// 1. Version 3 (TRUC) lock tx must be rejected by both VerifyFundedHTLCScript and LocateSafeReplacementHTLC.
+	_, v3Raw := makeCustomLockTx(t, 3, script, prev, 500_000)
+	if _, err := leg.VerifyFundedHTLCScript(v3Raw, script, hl.Hash, 500_000, 1, 1); err == nil {
+		t.Fatal("expected VerifyFundedHTLCScript to reject version 3 (TRUC) lock tx")
+	}
+	if _, _, err := LocateSafeReplacementHTLC(&chaincfg.RegressionNetParams, v3Raw, script, 500_000); err == nil {
+		t.Fatal("expected LocateSafeReplacementHTLC to reject version 3 (TRUC) replacement tx")
+	}
+
+	// 2. Positive-value OP_RETURN burn output must be rejected.
+	burnScript, _ := txscript.NewScriptBuilder().AddOp(txscript.OP_RETURN).AddData([]byte("pin")).Script()
+	_, burnRaw := makeCustomLockTx(t, 2, script, prev, 500_000, wire.NewTxOut(1, burnScript))
+	if _, err := leg.VerifyFundedHTLCScript(burnRaw, script, hl.Hash, 500_000, 1, 1); err == nil {
+		t.Fatal("expected VerifyFundedHTLCScript to reject positive-value OP_RETURN lock tx")
+	}
+	if _, _, err := LocateSafeReplacementHTLC(&chaincfg.RegressionNetParams, burnRaw, script, 500_000); err == nil {
+		t.Fatal("expected LocateSafeReplacementHTLC to reject positive-value OP_RETURN replacement tx")
+	}
+
+	// 3. Zero-value OP_RETURN output on v2 tx remains acceptable.
+	_, zeroRaw := makeCustomLockTx(t, 2, script, prev, 500_000, wire.NewTxOut(0, burnScript))
+	if _, err := leg.VerifyFundedHTLCScript(zeroRaw, script, hl.Hash, 500_000, 1, 1); err != nil {
+		t.Fatalf("expected 0-sat OP_RETURN v2 lock tx to be accepted, got %v", err)
+	}
+
+	// 4. TRUC-violation package error must not be treated as a fee-policy rejection.
+	trucErr := errors.New("submitpackage rejected: TRUC-violation, non-version=3 tx cannot spend from version=3 tx (parent: insufficient fee)")
+	if isFeePolicyRejection(trucErr) {
+		t.Fatal("expected isFeePolicyRejection to return false for TRUC-violation errors")
+	}
+}
+
+func TestSubmitPackageAndBroadcastPassMaxBurnAmount(t *testing.T) {
+	st, chain := newFakeBTCRPCState(t)
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
+	leg := NewBitcoinLeg(NewHashLock(secret), &chaincfg.RegressionNetParams)
+	claimKey, _ := NewKey()
+	refundKey, _ := NewKey()
+	script, _ := leg.HTLCScript(claimKey.PubKey(), refundKey.PubKey(), 300)
+	burnScript, _ := txscript.NewScriptBuilder().AddOp(txscript.OP_RETURN).AddData([]byte("burn")).Script()
+	_, burnRaw := makeCustomLockTx(t, 2, script, strings.Repeat("b2", 32), 500_000, wire.NewTxOut(250, burnScript))
+	_, cleanRaw := makeCustomLockTx(t, 2, script, strings.Repeat("b3", 32), 500_000)
+
+	if _, err := chain.BroadcastMaxFee(burnRaw, 0); err != nil {
+		t.Fatalf("BroadcastMaxFee: %v", err)
+	}
+	if _, err := chain.SubmitPackage([]string{burnRaw, cleanRaw}, 0); err != nil {
+		t.Fatalf("SubmitPackage: %v", err)
+	}
+
+	st.mu.Lock()
+	bBurns := append([]float64(nil), st.broadcastMaxBurns...)
+	pBurns := append([]float64(nil), st.submittedMaxBurns...)
+	st.mu.Unlock()
+	if len(bBurns) != 1 || bBurns[0] < 0.0000025 {
+		t.Fatalf("expected BroadcastMaxFee to pass maxburnamount >= 0.0000025, got %v", bBurns)
+	}
+	if len(pBurns) != 1 || pBurns[0] < 0.0000025 {
+		t.Fatalf("expected SubmitPackage to pass maxburnamount >= 0.0000025, got %v", pBurns)
+	}
+}
+
+func TestInspectBTCSpendAndRawTxWorkWithTxIndexOff(t *testing.T) {
+	st, chain := newFakeBTCRPCState(t)
+	st.mu.Lock()
+	st.noTxIndex = true
+	st.mu.Unlock()
+
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
+	hl := NewHashLock(secret)
+	sw := NewSwapBitcoin(chain, nil, hl)
+	b := sw.btcBackend.(*bitcoinBTCBackend)
+	claimKey, _ := NewKey()
+	refundKey, _ := NewKey()
+	script, _ := b.HTLCScript(claimKey.PubKey(), refundKey.PubKey(), 190)
+	prevTxid := strings.Repeat("c1", 32)
+	lockTxid, lockRaw, vout := makeFakeLockTx(t, script, prevTxid, 0, 500_000)
+
+	// Build a real counterparty refund tx spending the HTLC output (not in our wallet).
+	destKey, _ := NewKey()
+	destAddr, _ := btcutil.NewAddressPubKeyHash(btcutil.Hash160(destKey.PubKey()), &chaincfg.RegressionNetParams)
+	destSPK, _ := txscript.PayToAddrScript(destAddr)
+	refundRaw, err := b.leg.BuildRefundTx(script, BitcoinSpendInput{
+		TxID:   lockTxid,
+		Vout:   vout,
+		Amount: 500_000,
+		DestPK: destSPK,
+		Fee:    1000,
+	}, 190, refundKey)
+	if err != nil {
+		t.Fatalf("BuildRefundTx: %v", err)
+	}
+	refundTxid, err := txIDFromRawHex(refundRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Lock mined at tipHeight-4 (5 confs), counterparty refund mined at tipHeight-1 (2 confs).
+	// Neither is in mempool nor in walletTxs; getrawtransaction without blockhash returns -5!
+	st.mu.Lock()
+	st.blocks[st.tipHeight-4] = struct {
+		hash string
+		txs  []map[string]interface{}
+	}{
+		hash: "blk-lock-notxindex",
+		txs:  []map[string]interface{}{{"txid": lockTxid, "vin": []map[string]interface{}{{"txid": prevTxid, "vout": 0}}}},
+	}
+	st.blocks[st.tipHeight-1] = struct {
+		hash string
+		txs  []map[string]interface{}
+	}{
+		hash: "blk-refund-notxindex",
+		txs:  []map[string]interface{}{{"txid": refundTxid, "vin": []map[string]interface{}{{"txid": lockTxid, "vout": int(vout)}}}},
+	}
+	st.rawHexes[lockTxid] = lockRaw
+	st.rawHexes[refundTxid] = refundRaw
+	st.mu.Unlock()
+
+	gotRaw, confs, err := chain.RawTxAndConfirmations(lockTxid)
+	if err != nil {
+		t.Fatalf("RawTxAndConfirmations failed with txindex=0: %v", err)
+	}
+	if gotRaw != lockRaw || confs != 5 {
+		t.Fatalf("expected raw match and 5 confs, got rawMatch=%v confs=%d", gotRaw == lockRaw, confs)
+	}
+
+	leg := &LegLock{
+		Script:     script,
+		Funded:     &FundedHTLC{TxID: lockTxid, Vout: vout, Amount: 500_000},
+		Inputs:     []Outpoint{{TxID: prevTxid, Vout: 0}},
+		RawHex:     lockRaw,
+		LockHeight: st.tipHeight - 4,
+	}
+	sp, err := chain.InspectBTCSpend(leg, "missing-claim")
+	if err != nil {
+		t.Fatalf("InspectBTCSpend failed with txindex=0: %v", err)
+	}
+	if sp.OutputSpenderTxID != refundTxid || sp.OutputSpenderStatus != BTCHTLCSpendRefund || sp.OutputSpenderConfs != 2 {
+		t.Fatalf("expected counterparty refund %s classified with 2 confs under txindex=0, got %+v", refundTxid, sp)
+	}
+}
+
+func TestSeqChainActiveConfirmationsAndPreimageWithTxIndexOff(t *testing.T) {
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
+	hl := NewHashLock(secret)
+	htlcTxid := strings.Repeat("d1", 32)
+	walletClaimTxid := strings.Repeat("d2", 32)
+	otherClaimTxid := strings.Repeat("d3", 32)
+	blkHash := strings.Repeat("e1", 32)
+
+	// Minimal scriptSig containing the 32-byte secret push.
+	scriptSig, err := txscript.NewScriptBuilder().AddData(secret).AddOp(txscript.OP_TRUE).Script()
+	if err != nil {
+		t.Fatal(err)
+	}
+	scriptSigHex := hex.EncodeToString(scriptSig)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     interface{}       `json:"id"`
+			Method string            `json:"method"`
+			Params []json.RawMessage `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		reply := func(res interface{}, code int, msg string) {
+			w.Header().Set("Content-Type", "application/json")
+			if msg != "" {
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"id":    req.ID,
+					"error": map[string]interface{}{"code": code, "message": msg},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"id": req.ID, "result": res})
+		}
+		switch req.Method {
+		case "getblockcount":
+			reply(int64(105), 0, "")
+		case "getblockhash":
+			var h int64
+			_ = json.Unmarshal(req.Params[0], &h)
+			if h == 100 {
+				reply(blkHash, 0, "")
+				return
+			}
+			reply("seq-blk-"+strconv.FormatInt(h, 10), 0, "")
+		case "getblockheader":
+			var bh string
+			_ = json.Unmarshal(req.Params[0], &bh)
+			if bh == blkHash {
+				reply(map[string]interface{}{"hash": blkHash, "confirmations": 6, "height": 100}, 0, "")
+				return
+			}
+			reply(nil, -5, "Block not found")
+		case "getblock":
+			var bh string
+			_ = json.Unmarshal(req.Params[0], &bh)
+			if bh == blkHash {
+				reply(map[string]interface{}{
+					"hash": bh,
+					"tx": []map[string]interface{}{
+						{"txid": otherClaimTxid, "vin": []map[string]interface{}{{"txid": htlcTxid, "vout": 0}}},
+					},
+				}, 0, "")
+				return
+			}
+			reply(map[string]interface{}{"hash": bh, "tx": []interface{}{}}, 0, "")
+		case "gettransaction":
+			var txid string
+			_ = json.Unmarshal(req.Params[0], &txid)
+			if txid == walletClaimTxid {
+				reply(map[string]interface{}{"confirmations": 6, "blockhash": blkHash, "hex": ""}, 0, "")
+				return
+			}
+			reply(nil, -5, "Invalid or non-wallet transaction id")
+		case "getrawmempool":
+			reply([]string{}, 0, "")
+		case "gettxout":
+			reply(nil, 0, "")
+		case "getrawtransaction":
+			var txid string
+			var bh string
+			_ = json.Unmarshal(req.Params[0], &txid)
+			if len(req.Params) > 2 {
+				_ = json.Unmarshal(req.Params[2], &bh)
+			}
+			if bh == "" {
+				// Strict txindex=0: mined txs always return -5 without blockhash.
+				reply(nil, -5, "No such mempool transaction. Use -txindex")
+				return
+			}
+			if bh == blkHash && (txid == otherClaimTxid || txid == walletClaimTxid) {
+				reply(map[string]interface{}{
+					"txid":          txid,
+					"confirmations": 6,
+					"blockhash":     blkHash,
+					"vin": []map[string]interface{}{
+						{"txid": htlcTxid, "vout": 0, "scriptSig": map[string]interface{}{"hex": scriptSigHex}},
+					},
+				}, 0, "")
+				return
+			}
+			reply(nil, -5, "No such transaction in block")
+		default:
+			reply(nil, -32601, "Method not found: "+req.Method)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	u, _ := url.Parse(srv.URL)
+	port, _ := strconv.Atoi(u.Port())
+	seq := NewChain(NewRPC(u.Hostname(), port, "u", "p"), "")
+
+	confs, err := seq.TxActiveConfirmations(walletClaimTxid)
+	if err != nil || confs != 6 {
+		t.Fatalf("TxActiveConfirmations(wallet) = (%d, %v), want (6, nil)", confs, err)
+	}
+	confs2, err := seq.TxConfirmations(walletClaimTxid)
+	if err != nil || confs2 != 6 {
+		t.Fatalf("TxConfirmations(wallet) = (%d, %v), want (6, nil)", confs2, err)
+	}
+	confsOther, err := seq.TxActiveConfirmationsInBlock(otherClaimTxid, blkHash)
+	if err != nil || confsOther != 6 {
+		t.Fatalf("TxActiveConfirmationsInBlock(non-wallet) = (%d, %v), want (6, nil)", confsOther, err)
+	}
+	gotSecret, err := seq.ExtractPreimageInBlock(otherClaimTxid, blkHash, hl.Hash)
+	if err != nil || !bytes.Equal(gotSecret, secret) {
+		t.Fatalf("ExtractPreimageInBlock failed under txindex=0: err=%v match=%v", err, bytes.Equal(gotSecret, secret))
+	}
+	sw := &Swap{seq: seq, hash: hl}
+	spender, watchedSec, err := sw.WatchSEQClaim(&LegLock{Funded: &FundedHTLC{TxID: htlcTxid, Vout: 0}})
+	if err != nil || spender != otherClaimTxid || !bytes.Equal(watchedSec, secret) {
+		t.Fatalf("WatchSEQClaim under txindex=0 = (%s, match=%v, %v)", spender, bytes.Equal(watchedSec, secret), err)
+	}
+}
+
+func TestWatchBTCClaimPlaceholderUpgradedAndWatchBTCRefundAndDustFloor(t *testing.T) {
+	oldKeep := KeepEvery
+	KeepEvery = time.Hour
+	t.Cleanup(func() { KeepEvery = oldKeep })
+
+	_, chain := newFakeBTCRPCState(t)
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
+	sw := NewSwapBitcoin(chain, nil, NewHashLock(secret))
+	b := sw.btcBackend.(*bitcoinBTCBackend)
+	claimKey, _ := NewKey()
+	refundKey, _ := NewKey()
+	script, _ := b.HTLCScript(claimKey.PubKey(), refundKey.PubKey(), 300)
+	lockTxid, lockRaw, vout := makeFakeLockTx(t, script, strings.Repeat("f1", 32), 0, 500_000)
+	leg := &LegLock{
+		Script:   script,
+		Funded:   &FundedHTLC{TxID: lockTxid, Vout: vout, Amount: 500_000},
+		RawHex:   lockRaw,
+		Locktime: 300,
+	}
+
+	// Pre-broadcast placeholder WatchBTCClaim(existingTxid="") followed by real ClaimBTCLeg
+	// must upgrade the entry with actual txid/raw/fee/vsize while keeping burialDepth=3.
+	if err := sw.WatchBTCClaim(leg, claimKey, 1000, "", 3); err != nil {
+		t.Fatalf("WatchBTCClaim placeholder: %v", err)
+	}
+	claimTxid, err := sw.ClaimBTCLeg(leg, claimKey, 1000)
+	if err != nil {
+		t.Fatalf("ClaimBTCLeg: %v", err)
+	}
+	b.keeper().mu.Lock()
+	p := b.keeper().spends[spendKey(lockTxid, vout, "claim")]
+	b.keeper().mu.Unlock()
+	if p == nil || p.txid != claimTxid || p.raw == "" || p.burialDepth != 3 {
+		t.Fatalf("placeholder was not cleanly upgraded: %+v (want txid=%s depth=3)", p, claimTxid)
+	}
+
+	// WatchBTCRefund registers a persisted unburied refund for keeper RBF bumping.
+	existingRefund := strings.Repeat("f2", 32)
+	if err := sw.WatchBTCRefund(leg, refundKey, 300, 1000, existingRefund, 4); err != nil {
+		t.Fatalf("WatchBTCRefund: %v", err)
+	}
+	if cur := sw.CurrentBTCSpendTxID(lockTxid, vout, "refund"); cur != existingRefund {
+		t.Fatalf("CurrentBTCSpendTxID(refund) = %q, want %q", cur, existingRefund)
+	}
+
+	// spendFee must enforce the 546-sat dust floor on small outputs.
+	fee := spendFee(100, 1000, 200, 900)
+	if 900-fee < 546 {
+		t.Fatalf("spendFee violated 546-sat dust floor: amount=900 fee=%d output=%d", fee, 900-fee)
+	}
+}
+
+func TestKeeperCleanupAndConcurrentFeeAndSecretAccess(t *testing.T) {
+	oldKeep := KeepEvery
+	KeepEvery = 15 * time.Millisecond
+	t.Cleanup(func() { KeepEvery = oldKeep })
+
+	st, chain := newFakeBTCRPCState(t)
+	fundTxid := strings.Repeat("f9", 32)
+	k := newBTCKeeper(chain)
+	k.mu.Lock()
+	k.noCPFP[fundTxid] = true
+	k.mu.Unlock()
+	st.mu.Lock()
+	st.rawTxs[fundTxid] = map[string]interface{}{"confirmations": 1}
+	st.mu.Unlock()
+
+	k.watchFunding(fundTxid)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		k.mu.Lock()
+		running := k.running
+		_, hasNoCPFP := k.noCPFP[fundTxid]
+		k.mu.Unlock()
+		if !running && !hasNoCPFP {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	k.mu.Lock()
+	running := k.running
+	_, hasNoCPFP := k.noCPFP[fundTxid]
+	k.mu.Unlock()
+	if running || hasNoCPFP {
+		t.Fatalf("expected keeper goroutine to exit and clear noCPFP (running=%v hasNoCPFP=%v)", running, hasNoCPFP)
+	}
+	keepersMu.Lock()
+	_, stillRegistered := keepers[k]
+	keepersMu.Unlock()
+	if stillRegistered {
+		t.Fatal("expected idle keeper to be pruned from global keepers map")
+	}
+
+	// Concurrent SetFeeRate / SetFeePolicy / GoingRate / InjectSecret / SecretHex must be race-free.
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
+	sw := NewSwapBitcoin(chain, nil, NewHashLockFromHash(NewHashLock(secret).Hash))
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				chain.SetFeeRate(float64(5 + id + j%10))
+				chain.SetFeePolicy(FeePolicy{Floor: float64(2 + j%5), Cap: 500})
+				_, _ = chain.GoingRate()
+				_ = sw.InjectSecret(secret)
+				_ = sw.SecretHex()
+			}
+		}(i)
+	}
+	wg.Wait()
 }

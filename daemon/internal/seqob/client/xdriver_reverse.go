@@ -476,26 +476,72 @@ func RunTakerReverse(p TakerReverseParams, send XcSend, recv XcRecv) (*TakerReve
 
 	// 5. Watch OUR leg for the maker's claim: its scriptSig carries the secret
 	// (the courier's XcSecretRevealed is deliberately not relied upon). If
-	// T_seq passes unclaimed, refund the asset.
+	// T_seq passes unclaimed, refund the asset and wait for burial while
+	// continuing to watch for a competing maker claim.
+	var seqRefundRaw string
 	for {
+		if err := p.Ctx.Err(); err != nil {
+			return res, fmt.Errorf("%w: SEQ leg watch canceled", ErrXcCanceled)
+		}
 		_, secret, werr := ops.WatchSEQClaim(seqLeg)
 		if werr == nil && len(secret) > 0 {
+			res.SeqRefundTx = ""
 			res.Secret = secret
+			if p.OnSeqLegFunded != nil {
+				p.OnSeqLegFunded(res)
+			}
 			break
+		}
+		if res.SeqRefundTx != "" {
+			if checker, ok := ops.(seqClaimBurialChecker); ok {
+				if confs, cerr := checker.SeqTxConfirmations(res.SeqRefundTx); cerr == nil && confs >= MinSeqClaimDepth {
+					p.logf("SEQ refund %s buried (%d confs)", res.SeqRefundTx, confs)
+					return res, fmt.Errorf("%w: maker never claimed by T_seq %d", ErrXcRefunded, tSeq)
+				}
+				if unspent, uerr := checker.SeqOutputUnspent(seqLeg.Funded.TxID, seqLeg.Funded.Vout); uerr == nil && unspent {
+					if seqRefundRaw == "" {
+						seqRefundRaw, _ = ops.RefundSEQLeg(seqLeg, p.SeqRefundKey, tSeq, xcSeqLegFee(ops, p.ExpectAsset, p.SpendFeeSats, takeSeq))
+					}
+					if seqRefundRaw != "" {
+						if txid, berr := ops.SeqBroadcast(seqRefundRaw); berr == nil && txid != "" {
+							res.SeqRefundTx = txid
+							if p.OnSeqLegFunded != nil {
+								p.OnSeqLegFunded(res)
+							}
+						}
+					}
+				}
+			} else {
+				return res, fmt.Errorf("%w: maker never claimed by T_seq %d", ErrXcRefunded, tSeq)
+			}
+			if perr := pollSleep(p.Ctx, p.Timing.Poll); perr != nil {
+				return res, fmt.Errorf("%w: SEQ refund %s not yet buried", ErrXcCanceled, res.SeqRefundTx)
+			}
+			continue
 		}
 		tip, terr := ops.SeqTip()
 		if terr == nil && uint32(tip) >= tSeq {
 			raw, rerr := ops.RefundSEQLeg(seqLeg, p.SeqRefundKey, tSeq, xcSeqLegFee(ops, p.ExpectAsset, p.SpendFeeSats, takeSeq))
 			if rerr == nil {
 				if txid, berr := ops.SeqBroadcast(raw); berr == nil {
+					seqRefundRaw = raw
 					res.SeqRefundTx = txid
-					p.logf("refunded SEQ leg after T_seq: %s", txid)
-					return res, fmt.Errorf("%w: maker never claimed by T_seq %d", ErrXcRefunded, tSeq)
+					if p.OnSeqLegFunded != nil {
+						p.OnSeqLegFunded(res)
+					}
+					if _, hasChecker := ops.(seqClaimBurialChecker); !hasChecker {
+						p.logf("refunded SEQ leg after T_seq: %s", txid)
+						return res, fmt.Errorf("%w: maker never claimed by T_seq %d", ErrXcRefunded, tSeq)
+					}
+					p.logf("broadcast SEQ refund %s after T_seq; waiting for %d confirmations while watching for competing claim", txid, MinSeqClaimDepth)
+					continue
 				}
 			}
 			// Build/broadcast hiccup: retry next tick until it lands.
 		}
-		time.Sleep(p.Timing.Poll)
+		if perr := pollSleep(p.Ctx, p.Timing.Poll); perr != nil {
+			return res, fmt.Errorf("%w: SEQ leg watch canceled", ErrXcCanceled)
+		}
 	}
 
 	// 6. Claim the BTC leg with the revealed secret, retried until the maker's
@@ -1112,6 +1158,11 @@ func ResumeMakerReverse(p MakerReverseResumeParams) (*MakerReverseResult, error)
 	// has already (or will) refund its asset leg — no double-settlement.
 	minBtcBurial := btcClaimBurialDepth(p.MinBTCConf)
 	btcRefundFee := xcSafeFee(p.SpendFeeSats, p.BtcAmount)
+	if res.BtcRefundTx != "" && p.BtcLeg != nil && p.BtcRefundKey != nil {
+		if rk, ok := p.Ops.(btcRefundKeeper); ok {
+			_ = rk.WatchBTCRefund(p.BtcLeg, p.BtcRefundKey, p.BtcLocktime, btcRefundFee, res.BtcRefundTx, minBtcBurial)
+		}
+	}
 	for {
 		if p.Ctx != nil {
 			if err := p.Ctx.Err(); err != nil {
@@ -1184,6 +1235,9 @@ func ResumeMakerReverse(p MakerReverseResumeParams) (*MakerReverseResult, error)
 				return res, fmt.Errorf("btc refund after T_btc %d: %w", p.BtcLocktime, err)
 			}
 			res.BtcRefundTx = txid
+			if rk, ok := p.Ops.(btcRefundKeeper); ok && p.BtcLeg != nil && p.BtcRefundKey != nil {
+				_ = rk.WatchBTCRefund(p.BtcLeg, p.BtcRefundKey, p.BtcLocktime, btcRefundFee, txid, minBtcBurial)
+			}
 			if p.OnUpdate != nil {
 				p.OnUpdate(res)
 			}

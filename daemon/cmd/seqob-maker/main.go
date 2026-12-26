@@ -2509,15 +2509,7 @@ func resumeSubmarineSession(st *xmakerSessionState, seqChain *xchain.Chain, lnSo
 		if txid == "" {
 			return false, 0
 		}
-		bh, berr := seqChain.BlockHashOfTx(txid)
-		if berr != nil || bh == "" {
-			return false, 0
-		}
-		active, aerr := seqChain.BlockOnActiveChain(bh)
-		if aerr != nil || !active {
-			return false, 0
-		}
-		confs, cerr := seqChain.TxConfirmations(txid)
+		confs, cerr := seqChain.TxActiveConfirmations(txid)
 		if cerr != nil {
 			return false, 0
 		}

@@ -50,10 +50,19 @@ type BitcoinChain struct {
 }
 
 // SetFeeRate sets the least sat/vB an HTLC funding, claim or refund pays.
-func (c *BitcoinChain) SetFeeRate(satVb float64) { c.feeRateSatVb = satVb }
+func (c *BitcoinChain) SetFeeRate(satVb float64) {
+	c.mu.Lock()
+	c.feeRateSatVb = satVb
+	c.mu.Unlock()
+}
 
 // FeeRate returns the configured minimum fee rate (sat/vB), 0 if unset.
-func (c *BitcoinChain) FeeRate() float64 { return c.feeRateSatVb }
+func (c *BitcoinChain) FeeRate() float64 {
+	c.mu.RLock()
+	r := c.feeRateSatVb
+	c.mu.RUnlock()
+	return r
+}
 
 // SetSpendBurialDepth configures how many Bitcoin confirmations the keeper
 // requires before stopping its watch on a claim or refund. Values <= 0 restore
@@ -159,17 +168,63 @@ func (c *BitcoinChain) TxConfirmations(txid string) (int, error) {
 	return raw.Confirmations, nil
 }
 
-// RawTxAndConfirmations returns both the raw hex and the confirmation count in
-// one verbose getrawtransaction (the maker needs both to VerifyFundedHTLC).
+// RawTxAndConfirmations returns both the raw hex and the confirmation count,
+// working on both -txindex=1 and -txindex=0 bitcoind nodes (falling back to
+// wallet gettransaction and a bounded reverse block scan with blockhash-scoped
+// getrawtransaction when -txindex is disabled).
 func (c *BitcoinChain) RawTxAndConfirmations(txid string) (string, int, error) {
 	var raw struct {
 		Hex           string `json:"hex"`
 		Confirmations int    `json:"confirmations"`
 	}
-	if err := c.rpc.Call(&raw, "getrawtransaction", txid, true); err != nil {
-		return "", 0, err
+	errRaw := c.rpc.Call(&raw, "getrawtransaction", txid, true)
+	if errRaw == nil {
+		return raw.Hex, raw.Confirmations, nil
 	}
-	return raw.Hex, raw.Confirmations, nil
+	if !IsRPCErrorCode(errRaw, -5) {
+		return "", 0, errRaw
+	}
+	// Fallback 1: wallet tx (works on -txindex=0 for our own locks).
+	var gt struct {
+		Hex           string `json:"hex"`
+		Confirmations int    `json:"confirmations"`
+	}
+	if errW := c.rpc.Call(&gt, "gettransaction", txid, true); errW == nil && gt.Hex != "" {
+		return gt.Hex, gt.Confirmations, nil
+	}
+	// Fallback 2: confirmed counterparty tx on a -txindex=0 node — scan recent
+	// blocks backwards (verbosity=1 returns txids only) and fetch raw hex with
+	// blockhash (which Bitcoin Core 28 serves without -txindex).
+	tip, terr := c.BlockCount()
+	if terr != nil {
+		return "", 0, errRaw
+	}
+	minH := tip - 144
+	if minH < 0 {
+		minH = 0
+	}
+	for h := tip; h >= minH; h-- {
+		var bh string
+		if herr := c.rpc.Call(&bh, "getblockhash", h); herr != nil {
+			break
+		}
+		var blk struct {
+			Tx []string `json:"tx"`
+		}
+		if berr := c.rpc.Call(&blk, "getblock", bh, 1); berr != nil {
+			continue
+		}
+		for _, id := range blk.Tx {
+			if strings.EqualFold(id, txid) {
+				var hexStr string
+				if rerr := c.rpc.Call(&hexStr, "getrawtransaction", txid, false, bh); rerr == nil && hexStr != "" {
+					return hexStr, int(tip-h) + 1, nil
+				}
+				break
+			}
+		}
+	}
+	return "", 0, errRaw
 }
 
 // Broadcast submits a raw Bitcoin tx hex and returns its txid.
@@ -179,9 +234,15 @@ func (c *BitcoinChain) Broadcast(rawHex string) (string, error) {
 }
 
 // BroadcastMaxFee submits a raw Bitcoin tx hex with an explicit maxfeerate
-// (BTC/kvB; 0 disables the max-fee-rate cap).
+// (BTC/kvB; 0 disables the max-fee-rate cap). If rawHex contains positive-value
+// unspendable outputs (for example a legacy counterparty lock with a funded
+// OP_RETURN), an explicit maxburnamount is passed so Bitcoin Core 28 does not
+// reject it with its default 0.00 maxburnamount limit.
 func (c *BitcoinChain) BroadcastMaxFee(rawHex string, maxFeeRate float64) (string, error) {
 	var txid string
+	if burnSats := txBurnAmountSatsFromRawHex(rawHex); burnSats > 0 {
+		return txid, c.rpc.Call(&txid, "sendrawtransaction", rawHex, maxFeeRate, float64(burnSats)/1e8)
+	}
 	return txid, c.rpc.Call(&txid, "sendrawtransaction", rawHex, maxFeeRate)
 }
 
@@ -236,7 +297,17 @@ type PackageSubmitResult struct {
 // "success", or if any transaction in tx-results carries an error.
 func (c *BitcoinChain) SubmitPackage(rawTxs []string, maxFeeRate float64) (*PackageSubmitResult, error) {
 	var res PackageSubmitResult
-	if err := c.rpc.Call(&res, "submitpackage", rawTxs, maxFeeRate); err != nil {
+	var burnSats uint64
+	for _, r := range rawTxs {
+		burnSats += txBurnAmountSatsFromRawHex(r)
+	}
+	var err error
+	if burnSats > 0 {
+		err = c.rpc.Call(&res, "submitpackage", rawTxs, maxFeeRate, float64(burnSats)/1e8)
+	} else {
+		err = c.rpc.Call(&res, "submitpackage", rawTxs, maxFeeRate)
+	}
+	if err != nil {
 		return nil, err
 	}
 	var txErrs []string
@@ -399,6 +470,8 @@ func (c *BitcoinChain) txActiveConfirmations(txid string) (int, error) {
 
 func (c *BitcoinChain) inspectLockOutputSpender(leg *LegLock, st *BTCSpendState) error {
 	var spender string
+	var spenderBlkHash string
+	var spenderConfs int
 	spends, serr := c.SpendingPrevouts([]Outpoint{{TxID: leg.Funded.TxID, Vout: leg.Funded.Vout}})
 	if serr == nil {
 		for _, sp := range spends {
@@ -410,13 +483,41 @@ func (c *BitcoinChain) inspectLockOutputSpender(leg *LegLock, st *BTCSpendState)
 	} else if !IsRPCErrorCode(serr, -32601) {
 		return serr
 	}
+	// If the lock is confirmed or no mempool spender was found, scan confirmed
+	// blocks directly so we capture blockHash + height and work on -txindex=0
+	// bitcoind nodes for counterparty spends.
 	if st.LockConfs > 0 || spender == "" {
-		found, ferr := c.findSpender(leg.Funded.TxID, leg.Funded.Vout)
-		if ferr != nil {
-			if spender == "" {
-				return ferr
+		tipHeight, terr := c.BlockCount()
+		if terr == nil {
+			scanFrom := tipHeight - spenderScanBlocks
+			if leg.LockHeight > 0 {
+				scanFrom = leg.LockHeight - 12
+			} else if fh, ok := c.txBlockHeight(leg.Funded.TxID); ok {
+				scanFrom = fh
 			}
-		} else if found != "" {
+			if scanFrom < 0 {
+				scanFrom = 0
+			}
+			if foundTx, bh, blkH, hit, ferr := c.findConfirmedSpenderInBlocks(leg.Funded.TxID, leg.Funded.Vout, scanFrom, tipHeight); ferr == nil && hit {
+				spender = foundTx
+				spenderBlkHash = bh
+				spenderConfs = int(tipHeight-blkH) + 1
+				if spenderConfs < 1 {
+					spenderConfs = 1
+				}
+			} else if spender == "" {
+				// Fall back to findSpender (mempool/wallet scan) when not found in confirmed blocks.
+				found, fserr := c.findSpender(leg.Funded.TxID, leg.Funded.Vout)
+				if fserr != nil {
+					return fserr
+				}
+				spender = found
+			}
+		} else if spender == "" {
+			found, fserr := c.findSpender(leg.Funded.TxID, leg.Funded.Vout)
+			if fserr != nil {
+				return fserr
+			}
 			spender = found
 		}
 	}
@@ -424,9 +525,13 @@ func (c *BitcoinChain) inspectLockOutputSpender(leg *LegLock, st *BTCSpendState)
 		return fmt.Errorf("%w: output %s:%d", errOutputSpenderNotFound, leg.Funded.TxID, leg.Funded.Vout)
 	}
 	st.OutputSpenderTxID = spender
-	st.OutputSpenderConfs = c.spenderConfirmations(spender)
+	if spenderConfs > 0 {
+		st.OutputSpenderConfs = spenderConfs
+	} else {
+		st.OutputSpenderConfs = c.spenderConfirmations(spender)
+	}
 	if len(leg.Script) > 0 {
-		if raw, rerr := c.rawTxWalletAware(spender); rerr == nil {
+		if raw, rerr := c.rawTxByBlockHash(spender, spenderBlkHash); rerr == nil {
 			if sigScript, herr := htlcSpendSigScript(raw, leg.Funded.TxID, leg.Funded.Vout); herr == nil {
 				if status, _, cerr := ClassifyBTCHTLCSpendScriptSig(sigScript, leg.Script); cerr == nil {
 					st.OutputSpenderStatus = status
@@ -673,7 +778,7 @@ func (c *BitcoinChain) InspectBTCSpend(leg *LegLock, spendTxid string) (*BTCSpen
 				}
 				continue
 			}
-			if voutIdx, amt, lerr := LocateHTLCOutputByScriptMinAmount(c.params, rRaw, leg.Script, leg.Funded.Amount); lerr == nil {
+			if voutIdx, amt, lerr := LocateSafeReplacementHTLC(c.params, rRaw, leg.Script, leg.Funded.Amount); lerr == nil {
 				// Confirmed replacement tx still pays >= the expected amount to
 				// the exact same HTLC P2SH script: capture full recovery
 				// material so callers can adopt and claim it cleanly.

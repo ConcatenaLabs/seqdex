@@ -70,6 +70,7 @@ type btcHookBackend interface {
 // keeper registration and immediate pass driving to settle/resume loops.
 type btcKeeperBackend interface {
 	WatchBTCClaim(leg *LegLock, claimKey *Key, fee uint64, existingTxid string, burialDepth int) error
+	WatchBTCRefund(leg *LegLock, refundKey *Key, nLockTime uint32, fee uint64, existingTxid string, burialDepth int) error
 	DriveBTCKeeper()
 	CurrentBTCSpendTxID(fundTxid string, vout uint32, kind string) string
 }
@@ -626,9 +627,6 @@ func (b *bitcoinBTCBackend) spend(leg *LegLock, kind string, asked uint64, build
 	}
 
 	ensureWatching := func(txid string) {
-		if b.keeper().isWatching(leg.Funded.TxID, leg.Funded.Vout, kind) {
-			return
-		}
 		vsize := len(raw)/2 + 2
 		fee := asked
 		if outSum, oerr := txOutputSumFromRawHex(raw); oerr == nil && leg.Funded.Amount > outSum {
@@ -640,7 +638,7 @@ func (b *bitcoinBTCBackend) spend(leg *LegLock, kind string, asked uint64, build
 				lockVSize = lv
 			}
 		}
-		b.keeper().watchSpend(&pendingSpend{
+		b.keeper().watchOrUpdateSpend(&pendingSpend{
 			kind:         kind,
 			fundTxid:     leg.Funded.TxID,
 			vout:         leg.Funded.Vout,
@@ -707,7 +705,7 @@ func (b *bitcoinBTCBackend) WatchBTCClaim(leg *LegLock, claimKey *Key, asked uin
 	if leg == nil || leg.Funded == nil || leg.Funded.TxID == "" {
 		return nil
 	}
-	if b.keeper().upgradeBurialDepth(leg.Funded.TxID, leg.Funded.Vout, "claim", burialDepth) {
+	if existingTxid == "" && b.keeper().upgradeBurialDepth(leg.Funded.TxID, leg.Funded.Vout, "claim", burialDepth) {
 		return nil
 	}
 	dest, err := b.chain.NewDestScript()
@@ -755,8 +753,84 @@ func (b *bitcoinBTCBackend) WatchBTCClaim(leg *LegLock, claimKey *Key, asked uin
 			fee = leg.Funded.Amount - outSum
 		}
 	}
-	b.keeper().watchSpend(&pendingSpend{
+	b.keeper().watchOrUpdateSpend(&pendingSpend{
 		kind:         "claim",
+		fundTxid:     leg.Funded.TxID,
+		vout:         leg.Funded.Vout,
+		amount:       leg.Funded.Amount,
+		redeemScript: append([]byte(nil), leg.Script...),
+		lockRaw:      lockRaw,
+		lockInputs:   append([]Outpoint(nil), lockInputs...),
+		lockHeight:   leg.LockHeight,
+		lockVSize:    lockVSize,
+		txid:         existingTxid,
+		raw:          existingRaw,
+		fee:          fee,
+		vsize:        vsize,
+		burialDepth:  burialDepth,
+		rebuild:      build,
+		cache:        &b.spends,
+	})
+	return nil
+}
+
+// WatchBTCRefund registers an already-broadcast or pre-broadcast BTC HTLC
+// refund with the keeper so RBF bumping and package recovery run across
+// restarts until the refund reaches at least burialDepth confirmations.
+func (b *bitcoinBTCBackend) WatchBTCRefund(leg *LegLock, refundKey *Key, nLockTime uint32, asked uint64, existingTxid string, burialDepth int) error {
+	if leg == nil || leg.Funded == nil || leg.Funded.TxID == "" {
+		return nil
+	}
+	if existingTxid == "" && b.keeper().upgradeBurialDepth(leg.Funded.TxID, leg.Funded.Vout, "refund", burialDepth) {
+		return nil
+	}
+	dest, err := b.chain.NewDestScript()
+	if err != nil {
+		return err
+	}
+	scriptCopy := append([]byte(nil), leg.Script...)
+	fundTxid, fundVout, fundAmount := leg.Funded.TxID, leg.Funded.Vout, leg.Funded.Amount
+	build := func(f uint64) (string, error) {
+		return b.leg.BuildRefundTx(scriptCopy, BitcoinSpendInput{
+			TxID:   fundTxid,
+			Vout:   fundVout,
+			Amount: fundAmount,
+			DestPK: dest,
+			Fee:    f,
+		}, nLockTime, refundKey)
+	}
+	lockRaw := leg.RawHex
+	if lockRaw == "" {
+		if fetched, ferr := b.chain.rawTxWalletAware(leg.Funded.TxID); ferr == nil && fetched != "" {
+			lockRaw = fetched
+		}
+	}
+	lockInputs := leg.Inputs
+	if len(lockInputs) == 0 && lockRaw != "" {
+		if parsed, perr := TxInputsFromRawHex(lockRaw); perr == nil {
+			lockInputs = parsed
+		}
+	}
+	lockVSize := 0
+	if lockRaw != "" {
+		if lv, lerr := txVSizeFromRawHex(lockRaw); lerr == nil {
+			lockVSize = lv
+		}
+	}
+	var existingRaw string
+	if existingTxid != "" {
+		existingRaw, _ = b.chain.rawTxWalletAware(existingTxid)
+	}
+	vsize := 280
+	fee := asked
+	if existingRaw != "" {
+		vsize = len(existingRaw)/2 + 2
+		if outSum, oerr := txOutputSumFromRawHex(existingRaw); oerr == nil && leg.Funded.Amount > outSum {
+			fee = leg.Funded.Amount - outSum
+		}
+	}
+	b.keeper().watchOrUpdateSpend(&pendingSpend{
+		kind:         "refund",
 		fundTxid:     leg.Funded.TxID,
 		vout:         leg.Funded.Vout,
 		amount:       leg.Funded.Amount,

@@ -103,6 +103,12 @@ func (o *LiveXcOps) WatchBTCClaim(leg *xchain.LegLock, claimKey *xchain.Key, fee
 	}
 	return o.Swap.WatchBTCClaim(leg, claimKey, fee, existingTxid, burialDepth)
 }
+func (o *LiveXcOps) WatchBTCRefund(leg *xchain.LegLock, refundKey *xchain.Key, nLockTime uint32, fee uint64, existingTxid string, burialDepth int) error {
+	if o.Swap == nil {
+		return nil
+	}
+	return o.Swap.WatchBTCRefund(leg, refundKey, nLockTime, fee, existingTxid, burialDepth)
+}
 func (o *LiveXcOps) DriveBTCKeeper() {
 	if o.Swap != nil {
 		o.Swap.DriveBTCKeeper()
@@ -124,18 +130,7 @@ func (o *LiveXcOps) SeqTxConfirmations(txid string) (int, error) {
 	if o.SEQ == nil {
 		return 0, fmt.Errorf("missing SEQ chain")
 	}
-	bh, err := o.SEQ.BlockHashOfTx(txid)
-	if err != nil || bh == "" {
-		return 0, nil
-	}
-	active, err := o.SEQ.BlockOnActiveChain(bh)
-	if err != nil {
-		return 0, err
-	}
-	if !active {
-		return 0, nil
-	}
-	return o.SEQ.TxConfirmations(txid)
+	return o.SEQ.TxActiveConfirmations(txid)
 }
 func (o *LiveXcOps) SeqOutputUnspent(txid string, vout uint32) (bool, error) {
 	if o.SEQ == nil {

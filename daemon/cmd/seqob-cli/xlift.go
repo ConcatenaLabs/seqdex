@@ -402,9 +402,17 @@ func cmdXRefund(args []string) {
 		}
 		fatal("refund: %v", err)
 	}
-	st.Status = "refunded: " + txid
+	st.Status = "refund_pending: " + txid
 	st.save(*stateFile)
-	fmt.Printf("BTC leg refunded: %s\n", txid)
+	fmt.Printf("BTC leg refund broadcast: %s; waiting for %d confirmations...\n", txid, client.MinBTCLegDepth)
+	finalTxid, buried := waitBTCRefundBuried(btcChain, leg, txid)
+	if !buried {
+		fmt.Printf("BTC leg refund %s is not yet buried; state kept as %q\n", finalTxid, st.Status)
+		return
+	}
+	st.Status = "refunded: " + finalTxid
+	st.save(*stateFile)
+	fmt.Printf("BTC leg refunded (buried): %s\n", finalTxid)
 }
 
 // xliftRPCFromURL parses http://user:pass@host:port into an xchain RPC client.

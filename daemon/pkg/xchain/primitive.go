@@ -112,6 +112,14 @@ func (h *HashLock) SetSecret(secret []byte) {
 	h.mu.Unlock()
 }
 
+// SecretCopy returns a copy of the preimage guarded by h.mu.
+func (h *HashLock) SecretCopy() []byte {
+	h.mu.RLock()
+	sec := append([]byte(nil), h.Secret...)
+	h.mu.RUnlock()
+	return sec
+}
+
 // NewHashLock builds a HashLock from a known preimage (the secret-holder side).
 func NewHashLock(secret []byte) *HashLock {
 	h := sha256.Sum256(secret)

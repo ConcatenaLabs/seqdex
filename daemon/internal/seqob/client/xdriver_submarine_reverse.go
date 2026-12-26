@@ -161,19 +161,7 @@ func (o *LiveSubReverseTakerOps) SeqTxConfirmations(txid string) (int, error) {
 	if o.Sub == nil || o.Sub.SeqChain() == nil {
 		return 0, fmt.Errorf("missing SEQ chain")
 	}
-	seq := o.Sub.SeqChain()
-	bh, err := seq.BlockHashOfTx(txid)
-	if err != nil || bh == "" {
-		return 0, err
-	}
-	active, err := seq.BlockOnActiveChain(bh)
-	if err != nil {
-		return 0, err
-	}
-	if !active {
-		return 0, nil
-	}
-	return seq.TxConfirmations(txid)
+	return o.Sub.SeqChain().TxActiveConfirmations(txid)
 }
 func (o *LiveSubReverseTakerOps) SeqOutputUnspent(txid string, vout uint32) (bool, error) {
 	if o.Sub == nil || o.Sub.SeqChain() == nil {

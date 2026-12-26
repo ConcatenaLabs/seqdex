@@ -1,7 +1,9 @@
 package xchain
 
 import (
+	"bytes"
 	"crypto/rand"
+	"encoding/hex"
 	"os"
 	"strconv"
 	"strings"
@@ -9,6 +11,8 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/txscript"
+	"github.com/btcsuite/btcd/wire"
 )
 
 // The keeper against a live bitcoind regtest node with a funded wallet, named
@@ -399,5 +403,234 @@ func TestKeeperReorgPackageRBFRegtest(t *testing.T) {
 	b.keeper().pass()
 	if s, _ := b.keeper().pending(); s != 0 {
 		t.Fatalf("expected spend dropped after burial (2 confs), got %d", s)
+	}
+}
+
+// TestPolicyRejectsTRUCAndBurnPinningRegtest verifies against real Bitcoin Core 28
+// that VerifyBTCLeg rejects version-3 (TRUC) locks and positive-value OP_RETURN
+// burn locks, and that SubmitPackage passes maxburnamount so a burn-bearing
+// package succeeds when explicitly submitted.
+func TestPolicyRejectsTRUCAndBurnPinningRegtest(t *testing.T) {
+	c := regtestChain(t)
+	tip, err := c.BlockCount()
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
+	hl := NewHashLock(secret)
+	sw := NewSwapBitcoin(c, nil, hl)
+	b := sw.btcBackend.(*bitcoinBTCBackend)
+	claimKey, _ := NewKey()
+	refundKey, _ := NewKey()
+	locktime := uint32(tip) + 100
+	script, err := b.HTLCScript(claimKey.PubKey(), refundKey.PubKey(), locktime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := b.leg.P2SHAddress(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Helper: build and sign a custom-version tx spending a dedicated confirmed UTXO.
+	fundCustomLock := func(version int32, burnSats int64) (string, string, uint32, uint64, string) {
+		var seedAddr string
+		if err := c.RPC().Call(&seedAddr, "getnewaddress"); err != nil {
+			t.Fatal(err)
+		}
+		var seedTxid string
+		if err := c.RPC().CallNamed(&seedTxid, "sendtoaddress", map[string]interface{}{"address": seedAddr, "amount": "0.15", "fee_rate": 2}); err != nil {
+			t.Fatal(err)
+		}
+		mine(t, c)
+		var unspents []struct {
+			TxID string `json:"txid"`
+			Vout uint32 `json:"vout"`
+		}
+		if err := c.RPC().Call(&unspents, "listunspent", 1, 9999, []string{seedAddr}); err != nil || len(unspents) == 0 {
+			t.Fatalf("listunspent: %v len=%d", err, len(unspents))
+		}
+		var chgAddr string
+		if err := c.RPC().Call(&chgAddr, "getrawchangeaddress"); err != nil {
+			t.Fatal(err)
+		}
+		outputs := []map[string]interface{}{{addr: "0.10000000"}, {chgAddr: "0.04998000"}}
+		var rawUnsigned string
+		if err := c.RPC().Call(&rawUnsigned, "createrawtransaction",
+			[]map[string]interface{}{{"txid": unspents[0].TxID, "vout": unspents[0].Vout}},
+			outputs, uint32(0), false,
+		); err != nil {
+			t.Fatal(err)
+		}
+		rawBytes, err := hex.DecodeString(rawUnsigned)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var msg wire.MsgTx
+		if err := msg.Deserialize(bytes.NewReader(rawBytes)); err != nil {
+			t.Fatal(err)
+		}
+		msg.Version = version
+		if burnSats > 0 {
+			burnSPK, err := txscript.NewScriptBuilder().AddOp(txscript.OP_RETURN).AddData([]byte("burn")).Script()
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg.AddTxOut(wire.NewTxOut(burnSats, burnSPK))
+		}
+		var buf bytes.Buffer
+		if err := msg.Serialize(&buf); err != nil {
+			t.Fatal(err)
+		}
+		var signed struct {
+			Hex      string `json:"hex"`
+			Complete bool   `json:"complete"`
+		}
+		if err := c.RPC().Call(&signed, "signrawtransactionwithwallet", hex.EncodeToString(buf.Bytes())); err != nil || !signed.Complete {
+			t.Fatalf("sign custom lock: %v complete=%v", err, signed.Complete)
+		}
+		txid, err := c.BroadcastMaxFee(signed.Hex, 0)
+		if err != nil {
+			t.Fatalf("broadcast custom lock (v=%d burn=%d): %v", version, burnSats, err)
+		}
+		mine(t, c)
+		bh, err := c.BestBlockHash()
+		if err != nil {
+			t.Fatal(err)
+		}
+		vout, amt, err := b.locateHTLCOutput(signed.Hex, script)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return txid, signed.Hex, vout, amt, bh
+	}
+
+	// 1. Version 3 (TRUC) lock tx mines on Core 28, but VerifyBTCLeg must refuse it.
+	v3Txid, _, v3Vout, v3Amt, _ := fundCustomLock(3, 0)
+	if _, err := sw.VerifyBTCLeg(hl.Hash, claimKey.PubKey(), refundKey.PubKey(), script, locktime, v3Txid, v3Vout, v3Amt, "", 1); err == nil {
+		t.Fatalf("VerifyBTCLeg accepted version-3 TRUC lock %s", v3Txid)
+	}
+
+	// 2. 1-sat OP_RETURN burn lock mines on Core 28, VerifyBTCLeg must refuse it,
+	// AND SubmitPackage with explicit maxburnamount accepts [burnLock, claim] after reorg.
+	burnTxid, burnRaw, burnVout, burnAmt, burnBlkHash := fundCustomLock(2, 1)
+	if _, err := sw.VerifyBTCLeg(hl.Hash, claimKey.PubKey(), refundKey.PubKey(), script, locktime, burnTxid, burnVout, burnAmt, "", 1); err == nil {
+		t.Fatalf("VerifyBTCLeg accepted 1-sat OP_RETURN burn lock %s", burnTxid)
+	}
+	destSPK, err := c.NewDestScript()
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimRaw, err := b.leg.BuildClaimTx(script, BitcoinSpendInput{
+		TxID:   burnTxid,
+		Vout:   burnVout,
+		Amount: burnAmt,
+		DestPK: destSPK,
+		Fee:    2000,
+	}, claimKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nothing interface{}
+	if err := c.RPC().Call(&nothing, "invalidateblock", burnBlkHash); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SubmitPackage([]string{burnRaw, claimRaw}, 0); err != nil {
+		t.Fatalf("SubmitPackage with maxburnamount failed on Core 28: %v", err)
+	}
+	mine(t, c)
+}
+
+// TestCounterpartySpentHTLCClassifiedWithoutTxIndexRegtest proves on real Bitcoin Core 28
+// (specifically exercised with -txindex=0 as well as -txindex=1) that when a counterparty
+// wallet funds and spends an HTLC, our non-funding wallet can still verify the lock via
+// RawTxAndConfirmations and classify/bury the counterparty spend via InspectBTCSpend.
+func TestCounterpartySpentHTLCClassifiedWithoutTxIndexRegtest(t *testing.T) {
+	c := regtestChain(t)
+	tip, err := c.BlockCount()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create/load a separate counterparty wallet so neither the lock nor the refund is in c's wallet.
+	base := NewRPC(
+		c.rpc.url[len("http://"):strings.LastIndex(c.rpc.url, ":")],
+		func() int { p, _ := strconv.Atoi(c.rpc.url[strings.LastIndex(c.rpc.url, ":")+1:]); return p }(),
+		c.rpc.user, c.rpc.pass,
+	)
+	cpName := "cp-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	var cw struct{ Name string `json:"name"` }
+	if err := base.Call(&cw, "createwallet", cpName); err != nil {
+		t.Fatalf("create counterparty wallet: %v", err)
+	}
+	defer func() {
+		var u struct{}
+		_ = base.Call(&u, "unloadwallet", cpName)
+	}()
+	cpChain := NewBitcoinChain(base, cpName, &chaincfg.RegressionNetParams)
+
+	// Fund the counterparty wallet from c and mine 1 block.
+	var cpAddr string
+	if err := cpChain.RPC().Call(&cpAddr, "getnewaddress"); err != nil {
+		t.Fatal(err)
+	}
+	var seedTxid string
+	if err := c.RPC().CallNamed(&seedTxid, "sendtoaddress", map[string]interface{}{"address": cpAddr, "amount": "0.2", "fee_rate": 2}); err != nil {
+		t.Fatal(err)
+	}
+	mine(t, c)
+
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
+	hl := NewHashLock(secret)
+	cpSwap := NewSwapBitcoin(cpChain, nil, hl)
+	ourSwap := NewSwapBitcoin(c, nil, hl)
+	claimKey, _ := NewKey()
+	refundKey, _ := NewKey()
+	locktime := uint32(tip) + 1
+	script, err := cpSwap.btcBackend.HTLCScript(claimKey.PubKey(), refundKey.PubKey(), locktime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	htlcAddr, err := cpSwap.btcBackend.(*bitcoinBTCBackend).leg.P2SHAddress(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lockTxid string
+	if err := cpChain.RPC().CallNamed(&lockTxid, "sendtoaddress", map[string]interface{}{"address": htlcAddr, "amount": "0.1", "fee_rate": 2}); err != nil {
+		t.Fatal(err)
+	}
+	mine(t, c)
+
+	// Our wallet (which did NOT fund lockTxid) must verify it cleanly even under -txindex=0.
+	cpRaw, _, err := cpChain.RawTxAndConfirmations(lockTxid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vout, amt, err := cpSwap.btcBackend.(*bitcoinBTCBackend).locateHTLCOutput(cpRaw, script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verified, err := ourSwap.VerifyBTCLeg(hl.Hash, claimKey.PubKey(), refundKey.PubKey(), script, locktime, lockTxid, vout, amt, "", 1)
+	if err != nil {
+		t.Fatalf("our wallet VerifyBTCLeg failed on counterparty lock: %v", err)
+	}
+
+	// Counterparty refunds the HTLC and mines 2 blocks (neither tx is in our wallet!).
+	refundTxid, err := cpSwap.RefundBTCLeg(verified.Leg, refundKey, locktime, 2000)
+	if err != nil {
+		t.Fatalf("counterparty RefundBTCLeg: %v", err)
+	}
+	mine(t, c)
+	mine(t, c)
+
+	// Our wallet inspects the spend: must classify refundTxid with 2 confs even under -txindex=0!
+	sp, err := c.InspectBTCSpend(verified.Leg, strings.Repeat("aa", 32))
+	if err != nil {
+		t.Fatalf("our wallet InspectBTCSpend failed: %v", err)
+	}
+	if sp.OutputSpenderTxID != refundTxid || sp.OutputSpenderStatus != BTCHTLCSpendRefund || sp.OutputSpenderConfs != 2 {
+		t.Fatalf("expected counterparty refund %s classified with 2 confs, got %+v", refundTxid, sp)
 	}
 }
