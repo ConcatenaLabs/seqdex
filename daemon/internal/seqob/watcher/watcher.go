@@ -486,10 +486,15 @@ func (w *Watcher) recordSpend(c CovEntry, state CovState, a AnchorTip, anchorKno
 	if !ts.InChain {
 		return w.book.HoldForSpend(k, sp.Txid) // it left the block between two calls; next pass sees it
 	}
+	// A legacy (pre-issuance-guard) partial fill is recorded for history, but
+	// its unguarded remainder is not repointed onto the live book: hold it for
+	// spend so it retires cleanly once final instead of failing the guarded
+	// script check on the next pass.
+	repoint := r.Partial && !r.Legacy
 	s := &step{
 		prevTxid: prevTxid, prevVout: prevVout, prevSize: locked,
 		prevReRested: c.ReRested, prevOffer: c.Offer,
-		spender: sp.Txid, k: sp.Input, refund: r.Refund, partial: r.Partial, required: w.required(c.Offer),
+		spender: sp.Txid, k: sp.Input, refund: r.Refund, partial: repoint, required: w.required(c.Offer),
 	}
 	tr := w.tracks[k]
 	if tr == nil {
@@ -546,7 +551,7 @@ func (w *Watcher) recordSpend(c CovEntry, state CovState, a AnchorTip, anchorKno
 		w.log.Printf("watcher: %s/%s FILL %s at input %d: credit %d of %s at %d; %s; taker: %s; %s (anchor depth %d of %d, certified %v)",
 			k.MakerPubkey, k.OfferID, short(sp.Txid), sp.Input, rec.Credit.Value, short(rec.Credit.Asset), rec.Credit.Vout,
 			restNote(rec), taker, rec.State, depth, s.required, certified)
-		if r.Partial {
+		if repoint {
 			if err := w.book.Repoint(k, sp.Txid, sp.Input*2+1, r.Remainder, true); err != nil {
 				return err
 			}

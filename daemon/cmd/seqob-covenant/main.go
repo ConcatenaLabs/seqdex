@@ -10,12 +10,13 @@
 //
 // Subcommands:
 //
-//	derive  -a A -b B -num N -den D -minlot M -prog P -expiry E -makerx X
+//	derive  -a A -b B -num N -den D -minlot M -prog P -expiry E -makerx X [-legacy]
 //	    (-internal, which fill and check take to read an existing order, must
-//	    be the NUMS point here: a maker places only NUMS-keyed orders)
+//	    be the NUMS point here: a maker places only NUMS-keyed orders; -legacy
+//	    derives the pre-issuance-guard tree for refunding existing orders)
 //	    -> {fill_leaf, refund_leaf, fill_leaf_hash, refund_leaf_hash,
 //	        merkle_root, merkle_branch, output_key, negflag, scriptpubkey,
-//	        control_block}
+//	        control_block, refund_control_block}
 //
 //	fill    (derive flags) -locked L -filled F -k K
 //	    -> {input_index, credit_index, remainder_index, filled, remainder,
@@ -30,7 +31,8 @@
 //
 //	check   (derive flags) -tx HEX -k K -locked L
 //	    Judges a transaction as the order's FILL leaf at input k would
-//	    (pkg/covenant CheckFill): {ok, filled, remainder, partial, required,
+//	    (pkg/covenant CheckFillTx, checking input k carries no issuance as well
+//	    as the output layout): {ok, filled, remainder, partial, required,
 //	    credited, credit_index, remainder_index} or {ok:false, error}.
 //
 // The Simplicity order (pkg/covenant SimOrder, the template seqdex/order):
@@ -70,6 +72,13 @@ import (
 func die(format string, a ...interface{}) {
 	fmt.Fprintf(os.Stderr, "seqob-covenant: "+format+"\n", a...)
 	os.Exit(1)
+}
+
+func inputIndex(k uint) uint32 {
+	if uint64(k) > uint64(covenant.MaxInputIndex) {
+		die("-k %d exceeds maximum covenant input index %d", k, covenant.MaxInputIndex)
+	}
+	return uint32(k)
 }
 
 func hex32(s, name string) [32]byte {
@@ -239,15 +248,20 @@ func main() {
 		if err != nil {
 			die("-tx: %v", err)
 		}
-		outs, err := covenant.ReadOutputs(raw)
+		inIssuance, outs, err := covenant.ReadTx(raw)
 		if err != nil {
 			die("-tx: %v", err)
+		}
+		kIdx := inputIndex(*k)
+		if uint64(kIdx) >= uint64(len(inIssuance)) {
+			emit(map[string]interface{}{"ok": false, "error": fmt.Sprintf("no input %d in transaction (%d inputs)", kIdx, len(inIssuance))})
+			return
 		}
 		t, err := o.Derive()
 		if err != nil {
 			die("derive: %v", err)
 		}
-		c, err := o.CheckFill(covenant.Explicit(o.AssetA, *locked, t.ScriptPubKey), outs, uint32(*k), *partial)
+		c, err := o.CheckFill(covenant.Explicit(o.AssetA, *locked, t.ScriptPubKey), outs, kIdx, *partial)
 		if err != nil {
 			emit(map[string]interface{}{"ok": false, "error": err.Error()})
 			return
@@ -257,26 +271,36 @@ func main() {
 	case "derive":
 		fs := flag.NewFlagSet("derive", flag.ExitOnError)
 		get := orderFlags(fs)
+		legacy := fs.Bool("legacy", false, "derive the pre-issuance-guard FILL leaf for refunding or recovering an existing order")
 		fs.Parse(os.Args[2:])
 		o := get()
 		if o.InternalKey != covenant.NUMS {
 			die("derive: -internal %x is not the NUMS point: it is a key path that takes the order back from under any taker; takers and the relay refuse such an order, so a maker places only NUMS-keyed ones", o.InternalKey)
 		}
-		t, err := o.Derive()
+		var (
+			t   *covenant.Taptree
+			err error
+		)
+		if *legacy {
+			t, err = o.DeriveLegacy()
+		} else {
+			t, err = o.Derive()
+		}
 		if err != nil {
 			die("derive: %v", err)
 		}
 		emit(map[string]interface{}{
-			"fill_leaf":        hex.EncodeToString(t.FillLeaf),
-			"refund_leaf":      hex.EncodeToString(t.RefundLeaf),
-			"fill_leaf_hash":   hex.EncodeToString(t.FillLeafHash[:]),
-			"refund_leaf_hash": hex.EncodeToString(t.RefundLeafHash[:]),
-			"merkle_root":      hex.EncodeToString(t.MerkleRoot[:]),
-			"merkle_branch":    hex.EncodeToString(t.FillMerkleBranch),
-			"output_key":       hex.EncodeToString(t.OutputKey[:]),
-			"negflag":          t.Negflag,
-			"scriptpubkey":     hex.EncodeToString(t.ScriptPubKey),
-			"control_block":    hex.EncodeToString(t.ControlBlock(o.InternalKey)),
+			"fill_leaf":            hex.EncodeToString(t.FillLeaf),
+			"refund_leaf":          hex.EncodeToString(t.RefundLeaf),
+			"fill_leaf_hash":       hex.EncodeToString(t.FillLeafHash[:]),
+			"refund_leaf_hash":     hex.EncodeToString(t.RefundLeafHash[:]),
+			"merkle_root":          hex.EncodeToString(t.MerkleRoot[:]),
+			"merkle_branch":        hex.EncodeToString(t.FillMerkleBranch),
+			"output_key":           hex.EncodeToString(t.OutputKey[:]),
+			"negflag":              t.Negflag,
+			"scriptpubkey":         hex.EncodeToString(t.ScriptPubKey),
+			"control_block":        hex.EncodeToString(t.ControlBlock(o.InternalKey)),
+			"refund_control_block": hex.EncodeToString(t.RefundControlBlock(o.InternalKey)),
 		})
 	case "fill":
 		fs := flag.NewFlagSet("fill", flag.ExitOnError)
@@ -286,7 +310,7 @@ func main() {
 		k := fs.Uint("k", 0, "covenant input consensus index")
 		fs.Parse(os.Args[2:])
 		o := get()
-		p, err := o.PlanFill(*locked, *filled, uint32(*k))
+		p, err := o.PlanFill(*locked, *filled, inputIndex(*k))
 		if err != nil {
 			die("plan: %v", err)
 		}
@@ -343,13 +367,10 @@ func main() {
 		if err != nil {
 			die("-tx: %v", err)
 		}
-		// Read with covenant.ReadOutputs, not go-elements, which cannot read a
-		// Sequentia issuance (an Arca round issues its batch token).
-		outs, err := covenant.ReadOutputs(raw)
-		if err != nil {
-			die("-tx: %v", err)
-		}
-		c, err := o.CheckFill(outs, uint32(*k), *locked)
+		// Read with covenant.CheckFillTx (using ReadTx, not go-elements, which
+		// cannot read a Sequentia issuance) so input k's no-issuance rule is
+		// judged alongside the outputs.
+		c, err := o.CheckFillTx(raw, inputIndex(*k), *locked)
 		if err != nil {
 			emit(map[string]interface{}{"ok": false, "error": err.Error()})
 			return

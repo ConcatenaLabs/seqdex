@@ -64,6 +64,16 @@ func (g GatedOrder) Tree() (*GatedTree, error) {
 	return GatedTreeFromFill(g.PolicyX, fill, g.IssuerX, g.Expiry, g.MakerEnclave, g.AssetA)
 }
 
+// LegacyTree builds the order using BuildLegacyFillLeaf, solely for refunding
+// or recovering gated orders already funded under that leaf.
+func (g GatedOrder) LegacyTree() (*GatedTree, error) {
+	fill, err := BuildLegacyFillLeaf(g.AssetA, g.AssetB, g.RateNum, g.RateDen, g.MinLot, g.MakerProg, 1)
+	if err != nil {
+		return nil, err
+	}
+	return GatedTreeFromFill(g.PolicyX, fill, g.IssuerX, g.Expiry, g.MakerEnclave, g.AssetA)
+}
+
 // GatedTreeFromFill builds a gated order around any fill covenant: what
 // openampd builds from a placement's terms.
 func GatedTreeFromFill(policyX [32]byte, fill []byte, issuerX *[32]byte, expiry uint32, enclave, asset [32]byte) (*GatedTree, error) {
