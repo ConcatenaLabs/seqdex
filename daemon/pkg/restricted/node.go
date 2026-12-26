@@ -729,12 +729,107 @@ func (n *Node) AnySpent(u *Unsigned) (bool, error) {
 	return false, nil
 }
 
+// Confirmations is how many active-chain blocks bury txid; 0 while it is
+// unmined or off the active chain. Falls back to wallet gettransaction when
+// getrawtransaction fails (e.g. without -txindex).
+func (n *Node) Confirmations(txid string) (int64, error) {
+	var tx struct {
+		Confirmations int64 `json:"confirmations"`
+	}
+	rawErr := n.rpc().Call(&tx, "getrawtransaction", txid, true)
+	if rawErr != nil {
+		var wtx struct {
+			Confirmations int64 `json:"confirmations"`
+		}
+		if werr := n.rpc().Call(&wtx, "gettransaction", txid); werr != nil {
+			return 0, rawErr
+		}
+		tx.Confirmations = wtx.Confirmations
+	}
+	if tx.Confirmations < 0 {
+		return 0, nil
+	}
+	return tx.Confirmations, nil
+}
+
+// BlockBuried reports whether blockHash is on the active chain with at least
+// depth confirmations and, when the node publishes PoS finality fields on its
+// block headers, is PoS-final. On chains without PoS header fields (such as
+// regtest without staking), active-chain confirmation depth alone governs
+// burial so RefundDepth stays enforceable everywhere.
+func (n *Node) BlockBuried(blockHash string, depth int64) (bool, error) {
+	if blockHash == "" {
+		return false, nil
+	}
+	if depth < 1 {
+		depth = 1
+	}
+	var hdr struct {
+		Confirmations int64 `json:"confirmations"`
+		Height        int64 `json:"height"`
+		posfinality.Header
+	}
+	if err := n.rpc().Call(&hdr, "getblockheader", blockHash, true); err != nil {
+		return false, err
+	}
+	if hdr.Confirmations < depth {
+		return false, nil
+	}
+	certified, present := hdr.Verdict()
+	if present && !certified {
+		if hdr.PosFinal == nil {
+			cert, err := n.certifiedAbove(hdr.Height, hdr.Confirmations)
+			if err != nil {
+				return false, err
+			}
+			if !cert {
+				return false, nil
+			}
+			// Re-verify blockHash is still on the active chain after scanning
+			// descendants so a mid-scan reorg cannot pair a fork's certificate
+			// with a disconnected block.
+			active, aerr := n.Chain.BlockOnActiveChain(blockHash)
+			if aerr != nil {
+				return false, aerr
+			}
+			return active, nil
+		}
+		return false, nil
+	}
+	return true, nil
+}
+
 // SpendWitness finds the transaction that spent an outpoint and returns its
 // id and that input's witness; "" while the outpoint is unspent.
 func (n *Node) SpendWitness(txid string, vout uint32) (string, [][]byte, error) {
-	spender, err := n.Chain.SpenderOf(txid, vout)
-	if err != nil || spender == "" {
+	return n.SpendWitnessSince(txid, vout, "")
+}
+
+// SpendWitnessSince is SpendWitness with an optional starting block hash hint
+// used when the spent coin's creating block cannot be resolved via txindex or
+// wallet records.
+func (n *Node) SpendWitnessSince(txid string, vout uint32, fromBlockHash string) (string, [][]byte, error) {
+	info, w, err := n.SpendWitnessInfoSince(txid, vout, fromBlockHash)
+	if info == nil {
 		return "", nil, err
+	}
+	return info.TxID, w, err
+}
+
+func (n *Node) spendWitnessInfo(txid string, vout uint32) (*xchain.SpendInfo, [][]byte, error) {
+	return n.SpendWitnessInfoSince(txid, vout, "")
+}
+
+// SpendWitnessInfoSince returns the full SpendInfo (including confirming
+// BlockHash when mined) and witness of the transaction that spent (txid, vout),
+// or (nil, nil, nil) while the outpoint is unspent.
+func (n *Node) SpendWitnessInfoSince(txid string, vout uint32, fromBlockHash string) (*xchain.SpendInfo, [][]byte, error) {
+	info, err := n.Chain.SpenderInfoSince(txid, vout, fromBlockHash)
+	if err != nil || info == nil || info.TxID == "" {
+		return info, nil, err
+	}
+	if len(info.Witness) > 0 {
+		return info, info.Witness, nil
 	}
 	var raw struct {
 		Vin []struct {
@@ -743,8 +838,14 @@ func (n *Node) SpendWitness(txid string, vout uint32) (string, [][]byte, error) 
 			Witness []string `json:"txinwitness"`
 		} `json:"vin"`
 	}
-	if err := n.rpc().Call(&raw, "getrawtransaction", spender, true); err != nil {
-		return spender, nil, err
+	var callErr error
+	if info.BlockHash != "" {
+		callErr = n.rpc().Call(&raw, "getrawtransaction", info.TxID, true, info.BlockHash)
+	} else {
+		callErr = n.rpc().Call(&raw, "getrawtransaction", info.TxID, true)
+	}
+	if callErr != nil {
+		return info, nil, callErr
 	}
 	for _, in := range raw.Vin {
 		if in.Txid == txid && in.Vout == vout {
@@ -752,14 +853,14 @@ func (n *Node) SpendWitness(txid string, vout uint32) (string, [][]byte, error) 
 			for _, h := range in.Witness {
 				b, err := hex.DecodeString(h)
 				if err != nil {
-					return spender, nil, err
+					return info, nil, err
 				}
 				w = append(w, b)
 			}
-			return spender, w, nil
+			return info, w, nil
 		}
 	}
-	return spender, nil, fmt.Errorf("%s does not spend %s:%d", spender, txid, vout)
+	return info, nil, fmt.Errorf("%s does not spend %s:%d", info.TxID, txid, vout)
 }
 
 // FeeAtoms sizes a fee of vsize virtual bytes at rfaPerVb reference atoms per

@@ -267,6 +267,7 @@ func (p *Party) RefundGatedAt(pl *Placed, rfaPerVb uint64) (string, error) {
 	// fill (where k is the order's input index): follow the order's coin down
 	// the chain of fills.
 	txid, vout := pl.Txid, pl.Vout
+	fromBlock := ""
 	for i := 0; i < 1000; i++ {
 		c, err := p.Node.CoinAt(txid, vout)
 		if err != nil {
@@ -299,38 +300,65 @@ func (p *Party) RefundGatedAt(pl *Placed, rfaPerVb uint64) (string, error) {
 			rtxid, _, err := p.refundLeg(*c, home, leaf, pl.Order.Expiry, reserve, nil, rates, excludeAssets, skipOutpoints, rfaPerVb)
 			return rtxid, err
 		}
-		spender, witness, err := p.Node.SpendWitness(txid, vout)
+		info, witness, err := p.Node.SpendWitnessInfoSince(txid, vout, fromBlock)
 		if err != nil {
 			return "", err
 		}
-		if spender == "" {
+		if info == nil || info.TxID == "" {
 			return "", fmt.Errorf("%s:%d is neither unspent nor spent on the chain", txid, vout)
 		}
+		if len(witness) == 0 {
+			return "", fmt.Errorf("spend %s of %s:%d has empty witness", info.TxID, txid, vout)
+		}
+		spender := info.TxID
+		confirmActiveBlock := func() error {
+			if info.BlockHash == "" {
+				return nil
+			}
+			active, aerr := p.Node.Chain.BlockOnActiveChain(info.BlockHash)
+			if aerr != nil {
+				return aerr
+			}
+			if !active {
+				return fmt.Errorf("spend %s block %s is no longer on the active chain", spender, info.BlockHash)
+			}
+			return nil
+		}
 		if !covenant.GatedFillPath(witness, pl.Order.PolicyX) {
+			if err := confirmActiveBlock(); err != nil {
+				return "", err
+			}
 			if pl.Reserve.Txid != "" {
 				_ = p.Node.UnlockUnreserved([]Coin{pl.Reserve})
 			}
 			return "", nil
 		}
-		next, ok, err := p.remainderOf(spender, txid, vout, tree.ScriptPubKey, pl.Order.AssetA)
+		next, ok, err := p.remainderOf(spender, info.BlockHash, txid, vout, tree.ScriptPubKey, pl.Order.AssetA)
 		if err != nil {
 			return "", err
 		}
 		if !ok {
+			if err := confirmActiveBlock(); err != nil {
+				return "", err
+			}
 			if pl.Reserve.Txid != "" {
 				_ = p.Node.UnlockUnreserved([]Coin{pl.Reserve})
 			}
 			return "", nil
 		}
 		txid, vout = spender, next
+		if info.BlockHash != "" {
+			fromBlock = info.BlockHash
+		}
 	}
 	return "", fmt.Errorf("the order's chain of fills is longer than followed")
 }
 
 // remainderOf finds the covenant-defined partial-fill remainder output at
 // 2k+1 (where k is the input index spending prevTxid:prevVout) matching both
-// the order's scriptPubKey and explicit asset.
-func (p *Party) remainderOf(txid, prevTxid string, prevVout uint32, spk []byte, assetA [32]byte) (uint32, bool, error) {
+// the order's scriptPubKey and explicit asset. When blockHash is known, it is
+// passed to getrawtransaction so confirmed fills can be read even without -txindex.
+func (p *Party) remainderOf(txid, blockHash, prevTxid string, prevVout uint32, spk []byte, assetA [32]byte) (uint32, bool, error) {
 	var raw struct {
 		Vin []struct {
 			Txid string `json:"txid"`
@@ -344,7 +372,13 @@ func (p *Party) remainderOf(txid, prevTxid string, prevVout uint32, spk []byte, 
 			} `json:"scriptPubKey"`
 		} `json:"vout"`
 	}
-	if err := p.Node.rpc().Call(&raw, "getrawtransaction", txid, true); err != nil {
+	var err error
+	if blockHash != "" {
+		err = p.Node.rpc().Call(&raw, "getrawtransaction", txid, true, blockHash)
+	} else {
+		err = p.Node.rpc().Call(&raw, "getrawtransaction", txid, true)
+	}
+	if err != nil {
 		return 0, false, err
 	}
 	inIdx := -1

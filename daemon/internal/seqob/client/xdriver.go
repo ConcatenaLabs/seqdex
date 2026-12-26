@@ -91,6 +91,13 @@ type LiveXcOps struct {
 
 func (o *LiveXcOps) BtcTip() (int64, error)                    { return o.BTC.BlockCount() }
 func (o *LiveXcOps) BtcConfirmations(txid string) (int, error) { return o.BTC.Confirmations(txid) }
+func (o *LiveXcOps) ClassifyBTCLegSpend(leg *xchain.LegLock) (xchain.BTCHTLCSpendStatus, int, error) {
+	if o.BTC == nil || leg == nil || leg.Funded == nil {
+		return xchain.BTCHTLCSpendUnknown, 0, fmt.Errorf("missing BTC chain or leg")
+	}
+	st, _, confs, _, err := o.BTC.ClassifyBTCHTLCSpend(leg.Funded.TxID, leg.Funded.Vout, leg.Script)
+	return st, confs, err
+}
 func (o *LiveXcOps) LockBTCLeg(claimPub, refundPub []byte, amountCoins string, locktime uint32) (*xchain.LegLock, int64, error) {
 	return o.Swap.LockBTCLeg(claimPub, refundPub, amountCoins, locktime)
 }

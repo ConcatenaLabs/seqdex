@@ -3,6 +3,7 @@ package xchain
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -680,6 +681,14 @@ func (c *Chain) AddressScriptPubKey(addr string) (string, error) {
 	return va.ScriptPubKey, nil
 }
 
+// SpendInfo describes the transaction that spent an outpoint.
+type SpendInfo struct {
+	TxID        string
+	BlockHash   string   // "" when the spender is currently in the mempool
+	Witness     [][]byte // decoded txinwitness of the spending input, when present
+	WitnessSeen bool     // true when the RPC response included the txinwitness field
+}
+
 // SpenderOf reports the txid that spent the given outpoint, or "" if it is still
 // unspent. The maker uses this to detect the taker's SEQ-leg claim: when the
 // SEQ-leg output is spent, the spender's scriptSig carries the preimage.
@@ -688,63 +697,115 @@ func (c *Chain) AddressScriptPubKey(addr string) (string, error) {
 // a spend happened, then scans the mempool and every block from the one that
 // made the outpoint to the tip for the spender.
 func (c *Chain) SpenderOf(txid string, vout uint32) (string, error) {
+	info, err := c.SpenderInfo(txid, vout)
+	if err != nil || info == nil {
+		return "", err
+	}
+	return info.TxID, nil
+}
+
+// SpenderInfo locates the transaction that spent (txid, vout) and returns its
+// txid, confirming block hash (empty when in the mempool), and spending-input
+// witness when reported by the node. Returns (nil, nil) while the outpoint is
+// still unspent.
+func (c *Chain) SpenderInfo(txid string, vout uint32) (*SpendInfo, error) {
+	return c.SpenderInfoSince(txid, vout, "")
+}
+
+// SpenderInfoSince is SpenderInfo with an optional fallback block hash hint
+// used when BlockHashOfTx cannot locate the coin's creating block (for example
+// a non-wallet transaction on a node without -txindex). The hint block is used
+// only when getblockheader confirms it is on the active chain.
+func (c *Chain) SpenderInfoSince(txid string, vout uint32, fromBlockHash string) (*SpendInfo, error) {
 	// gettxout returns null for spent (and unknown) outputs; a non-null result
 	// means the outpoint is still in the UTXO set, i.e. NOT yet claimed.
 	var utxo *struct {
 		Confirmations int `json:"confirmations"`
 	}
 	if err := c.rpc.Call(&utxo, "gettxout", txid, vout, true); err != nil {
-		return "", err
+		return nil, err
 	}
 	if utxo != nil {
-		return "", nil // still unspent: not claimed yet
+		return nil, nil // still unspent: not claimed yet
 	}
 
-	// Spent. Find the spender: check the mempool first, then walk back from the
-	// tip until we find the tx whose input references (txid, vout).
-	spends := func(spenderTxid string) (bool, error) {
-		var raw struct {
-			Vin []struct {
-				TxID string `json:"txid"`
-				Vout uint32 `json:"vout"`
-			} `json:"vin"`
+	decodeWitness := func(hexItems []string) ([][]byte, error) {
+		if len(hexItems) == 0 {
+			return nil, nil
 		}
-		if err := c.rpc.Call(&raw, "getrawtransaction", spenderTxid, true); err != nil {
-			return false, nil // ignore txs we cannot fetch
-		}
-		for _, in := range raw.Vin {
-			if in.TxID == txid && in.Vout == vout {
-				return true, nil
+		w := make([][]byte, 0, len(hexItems))
+		for _, h := range hexItems {
+			b, err := hex.DecodeString(h)
+			if err != nil {
+				return nil, err
 			}
+			w = append(w, b)
 		}
-		return false, nil
+		return w, nil
 	}
 
 	// 1) mempool.
 	var mempool []string
 	if err := c.rpc.Call(&mempool, "getrawmempool"); err == nil {
 		for _, mt := range mempool {
-			if ok, _ := spends(mt); ok {
-				return mt, nil
+			var raw struct {
+				Vin []struct {
+					TxID    string   `json:"txid"`
+					Vout    uint32   `json:"vout"`
+					Witness []string `json:"txinwitness"`
+				} `json:"vin"`
+			}
+			if err := c.rpc.Call(&raw, "getrawtransaction", mt, true); err != nil {
+				continue // tx may have been mined or evicted since getrawmempool
+			}
+			for _, in := range raw.Vin {
+				if in.TxID == txid && in.Vout == vout {
+					w, err := decodeWitness(in.Witness)
+					if err != nil {
+						return nil, fmt.Errorf("decoding witness of mempool spender %s for %s:%d: %w", mt, txid, vout, err)
+					}
+					return &SpendInfo{
+						TxID:        mt,
+						Witness:     w,
+						WitnessSeen: in.Witness != nil,
+					}, nil
+				}
 			}
 		}
 	}
 
 	// 2) the blocks from the one that made the outpoint to the tip: a spend
 	// comes after its coin, however long ago. Only when the coin's own block
-	// cannot be read (no transaction index) is the search a window back from
-	// the tip.
+	// cannot be read is the search a window back from the tip.
 	height, err := c.BlockCount()
 	if err != nil {
-		return "", err
+		return nil, err
+	}
+	blockHeightIfActive := func(bh string) (int64, bool) {
+		if bh == "" {
+			return 0, false
+		}
+		var hdr struct {
+			Height        int64  `json:"height"`
+			Confirmations *int64 `json:"confirmations"`
+		}
+		if err := c.rpc.Call(&hdr, "getblockheader", bh); err != nil {
+			return 0, false
+		}
+		if hdr.Confirmations == nil || *hdr.Confirmations <= 0 {
+			return 0, false
+		}
+		return hdr.Height, true
 	}
 	from, window := height-scanWindow+1, true
 	if bh, err := c.BlockHashOfTx(txid); err == nil {
-		var hdr struct {
-			Height int64 `json:"height"`
+		if h, ok := blockHeightIfActive(bh); ok {
+			from, window = h, false
 		}
-		if err := c.rpc.Call(&hdr, "getblockheader", bh); err == nil {
-			from, window = hdr.Height, false
+	}
+	if window && fromBlockHash != "" {
+		if h, ok := blockHeightIfActive(fromBlockHash); ok {
+			from, window = h, false
 		}
 	}
 	if from < 0 {
@@ -753,32 +814,42 @@ func (c *Chain) SpenderOf(txid string, vout uint32) (string, error) {
 	for h := from; h <= height; h++ {
 		var bh string
 		if err := c.rpc.Call(&bh, "getblockhash", h); err != nil {
-			break
+			return nil, fmt.Errorf("getting block hash at height %d for the spender of %s:%d: %w", h, txid, vout, err)
 		}
 		var blk struct {
 			Tx []struct {
 				TxID string `json:"txid"`
 				Vin  []struct {
-					TxID string `json:"txid"`
-					Vout uint32 `json:"vout"`
+					TxID    string   `json:"txid"`
+					Vout    uint32   `json:"vout"`
+					Witness []string `json:"txinwitness"`
 				} `json:"vin"`
 			} `json:"tx"`
 		}
 		if err := c.rpc.Call(&blk, "getblock", bh, 2); err != nil {
-			return "", fmt.Errorf("reading block %d for the spender of %s:%d: %w", h, txid, vout, err)
+			return nil, fmt.Errorf("reading block %d for the spender of %s:%d: %w", h, txid, vout, err)
 		}
 		for _, bt := range blk.Tx {
 			for _, in := range bt.Vin {
 				if in.TxID == txid && in.Vout == vout {
-					return bt.TxID, nil
+					w, err := decodeWitness(in.Witness)
+					if err != nil {
+						return nil, fmt.Errorf("decoding witness of spender %s in block %d for %s:%d: %w", bt.TxID, h, txid, vout, err)
+					}
+					return &SpendInfo{
+						TxID:        bt.TxID,
+						BlockHash:   bh,
+						Witness:     w,
+						WitnessSeen: in.Witness != nil,
+					}, nil
 				}
 			}
 		}
 	}
 	if window {
-		return "", fmt.Errorf("outpoint %s:%d is spent but spender not found in mempool or last %d blocks", txid, vout, scanWindow)
+		return nil, fmt.Errorf("outpoint %s:%d is spent but spender not found in mempool or last %d blocks", txid, vout, scanWindow)
 	}
-	return "", fmt.Errorf("outpoint %s:%d is spent but spender not found in mempool or the blocks since its own (%d to %d)", txid, vout, from, height)
+	return nil, fmt.Errorf("outpoint %s:%d is spent but spender not found in mempool or the blocks since its own (%d to %d)", txid, vout, from, height)
 }
 
 // scanWindow is how far back from the tip a spender is searched when the
@@ -926,23 +997,34 @@ func (c *Chain) BlockCertification(blockHash string) (certified, present bool, e
 }
 
 // BlockHashOfTx returns the block hash that confirmed a tx (the SEQ-leg block
-// whose anchorheight the orchestrator verifies). Uses getrawtransaction so it works
-// for txs the local wallet did NOT create — e.g. the taker-funded SEQ leg the reverse
-// maker must verify; gettransaction errors -5 ("Invalid or non-wallet transaction id")
-// on a non-wallet txid. Relies on the node's txindex (the DEX node has it).
+// whose anchorheight the orchestrator verifies). Uses getrawtransaction first so
+// it works for txs the local wallet did NOT create — e.g. the taker-funded SEQ
+// leg the reverse maker must verify. When getrawtransaction fails (for example
+// on a node running without -txindex), it falls back to wallet gettransaction
+// so locks, refunds, and gated placements created by our own wallet still know
+// their confirming block.
 //
 // The txindex keeps a transaction's block after a reorg disconnects that
 // block, so a block hash alone does not say the transaction is mined: one the
 // reorg returned and a conflicting spend then replaced would still name its
-// old block. Only a block of the active chain counts, which getrawtransaction
-// reports as "confirmations" above 0 (0 for a block off the active chain).
+// old block. Only a block of the active chain counts, which both RPCs report
+// as "confirmations" above 0 (0 or negative for a block off the active chain).
 func (c *Chain) BlockHashOfTx(txid string) (string, error) {
 	var tx struct {
 		BlockHash     string `json:"blockhash"`
 		Confirmations *int64 `json:"confirmations"`
 	}
-	if err := c.rpc.Call(&tx, "getrawtransaction", txid, true); err != nil {
-		return "", err
+	rawErr := c.rpc.Call(&tx, "getrawtransaction", txid, true)
+	if rawErr != nil {
+		var wtx struct {
+			BlockHash     string `json:"blockhash"`
+			Confirmations *int64 `json:"confirmations"`
+		}
+		if werr := c.rpc.Call(&wtx, "gettransaction", txid); werr != nil {
+			return "", rawErr
+		}
+		tx.BlockHash = wtx.BlockHash
+		tx.Confirmations = wtx.Confirmations
 	}
 	if tx.BlockHash == "" {
 		return "", fmt.Errorf("tx %s is not confirmed (no blockhash)", txid)

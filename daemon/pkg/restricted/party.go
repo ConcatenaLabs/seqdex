@@ -12,6 +12,7 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 
 	"github.com/aejkcs50/seqdex/daemon/pkg/covenant"
+	"github.com/aejkcs50/seqdex/daemon/pkg/xchain"
 )
 
 // The clock of a restricted swap. Every lock is a Unix time on both chains.
@@ -700,9 +701,10 @@ func (p *Party) Refund(l *Locked, rfaPerVb uint64) ([]string, error) {
 			return txids, err
 		}
 		if c == nil {
-			if i < len(l.Reserve) {
-				_ = p.Node.UnlockUnreserved([]Coin{l.Reserve[i]})
-			}
+			// Do not unlock l.Reserve[i] here: CoinAt is mempool-aware, so a
+			// refund still unconfirmed or shallowly buried makes c == nil while
+			// a reorg or eviction could still require rebroadcasting it. Unused
+			// reserve coins are unlocked once the swap is settled or buried.
 			continue
 		}
 		if rates == nil {
@@ -885,6 +887,108 @@ func (p *Party) refundLeg(coin Coin, home []byte, leaf covenant.TapLeaf, tSeq ui
 	return txid, changeCoin, nil
 }
 
+// RefundDepth is how deep both spends of a lock must be buried before the
+// seller writes the swap ended: until then a claim co-signed before the
+// cut-off and held back can still be mined in place of a refund, and its
+// secret claims the bitcoin.
+const RefundDepth = 6
+
+// ErrClaimDetected is wrapped by ClaimDetectedError when a spend of a lock
+// carries the swap's preimage.
+var ErrClaimDetected = errors.New("lock coin spent with swap secret")
+
+// ClaimDetectedError reports that a spend of a lock coin revealed the swap's
+// preimage, so the lock did not go home and the seller must claim the BTC.
+type ClaimDetectedError struct {
+	Secret []byte
+	Txid   string
+}
+
+func (e *ClaimDetectedError) Error() string {
+	return fmt.Sprintf("%s (%s)", ErrClaimDetected, e.Txid)
+}
+
+func (e *ClaimDetectedError) Unwrap() error { return ErrClaimDetected }
+
+// LockHome reports whether both coins of the lock (HTLC and pot) are spent by
+// non-claim spends in active-chain blocks buried at least depth deep (and
+// PoS-final when the node publishes PoS finality header fields).
+//
+// If either coin's spender carries a preimage hashing to l.Terms.Hash,
+// LockHome refuses to report home and returns a *ClaimDetectedError carrying
+// the secret so the caller can immediately claim the BTC. If either coin's
+// spender cannot be determined (RPC error or unknown spender), LockHome
+// returns (false, err).
+func (p *Party) LockHome(l *Locked, depth int64) (bool, error) {
+	return p.LockHomeSince(l, depth, "")
+}
+
+// LockHomeSince is LockHome with an optional starting block hash hint for the
+// lock transaction when neither -txindex nor wallet records resolve it.
+func (p *Party) LockHomeSince(l *Locked, depth int64, fromBlockHash string) (bool, error) {
+	if p == nil || p.Node == nil || p.Node.Chain == nil || l == nil {
+		return false, fmt.Errorf("lock home check requires party, node and lock")
+	}
+	if depth < 1 {
+		depth = 1
+	}
+	spends := make([]*xchain.SpendInfo, 0, 2)
+	var firstErr error
+	allSpent := true
+	for _, v := range []uint32{l.HTLCVout, l.PotVout} {
+		info, w, err := p.Node.SpendWitnessInfoSince(l.Txid, v, fromBlockHash)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			allSpent = false
+			continue
+		}
+		if info == nil || info.TxID == "" {
+			allSpent = false
+			continue
+		}
+		if len(w) == 0 {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("spend %s of %s:%d has empty witness", info.TxID, l.Txid, v)
+			}
+			allSpent = false
+			continue
+		}
+		if s, ok := covenant.PotSecret(w, l.Terms.Hash); ok {
+			return false, &ClaimDetectedError{Secret: s, Txid: info.TxID}
+		}
+		spends = append(spends, info)
+	}
+	if firstErr != nil {
+		return false, firstErr
+	}
+	if !allSpent || len(spends) != 2 {
+		return false, nil
+	}
+	tipBefore, err := p.Node.Chain.BestBlockHash()
+	if err != nil {
+		return false, fmt.Errorf("reading chain tip before burial check: %w", err)
+	}
+	for _, info := range spends {
+		if info.BlockHash == "" {
+			return false, nil
+		}
+		buried, err := p.Node.BlockBuried(info.BlockHash, depth)
+		if err != nil || !buried {
+			return false, err
+		}
+	}
+	tipAfter, err := p.Node.Chain.BestBlockHash()
+	if err != nil {
+		return false, fmt.Errorf("reading chain tip after burial check: %w", err)
+	}
+	if tipBefore != tipAfter {
+		return false, nil
+	}
+	return true, nil
+}
+
 // ErrWentHome is a swap whose HTLC went home without the secret: refunded
 // (or clawed) after T_seq, never claimed.
 var ErrWentHome = errors.New("the HTLC went home without the secret")
@@ -894,23 +998,29 @@ var ErrWentHome = errors.New("the HTLC went home without the secret")
 // first. It returns nil while neither spend carries s, and ErrWentHome once
 // the HTLC was spent without it.
 func (p *Party) WatchSecret(l *Locked) (secret []byte, claimTxid string, err error) {
-	htlcSpender, w, err := p.Node.SpendWitness(l.Txid, l.HTLCVout)
-	if err != nil {
-		return nil, "", err
-	}
-	if htlcSpender != "" {
+	return p.WatchSecretSince(l, "")
+}
+
+// WatchSecretSince is WatchSecret with an optional starting block hash hint
+// for the lock transaction.
+func (p *Party) WatchSecretSince(l *Locked, fromBlockHash string) (secret []byte, claimTxid string, err error) {
+	htlcSpender, w, htlcErr := p.Node.SpendWitnessSince(l.Txid, l.HTLCVout, fromBlockHash)
+	if htlcErr == nil && htlcSpender != "" {
 		if s, ok := covenant.PotSecret(w, l.Terms.Hash); ok {
 			return s, htlcSpender, nil
 		}
 	}
-	potSpender, pw, err := p.Node.SpendWitness(l.Txid, l.PotVout)
-	if err != nil {
-		return nil, "", err
-	}
-	if potSpender != "" {
+	potSpender, pw, potErr := p.Node.SpendWitnessSince(l.Txid, l.PotVout, fromBlockHash)
+	if potErr == nil && potSpender != "" {
 		if s, ok := covenant.PotSecret(pw, l.Terms.Hash); ok {
 			return s, potSpender, nil
 		}
+	}
+	if htlcErr != nil {
+		return nil, "", htlcErr
+	}
+	if potErr != nil {
+		return nil, "", potErr
 	}
 	if htlcSpender != "" {
 		return nil, htlcSpender, fmt.Errorf("%w (%s)", ErrWentHome, htlcSpender)
@@ -918,69 +1028,85 @@ func (p *Party) WatchSecret(l *Locked) (secret []byte, claimTxid string, err err
 	return nil, "", nil
 }
 
-// Claim takes the HTLC and the pot with s: the policy server co-signs the
-// HTLC's input, judged by every rule with the seller as sender; the buyer
-// signs both and adds s. The pot pays the fee.
-func (p *Party) Claim(t SwapTerms, htlcAt, potAt Outpoint, secret []byte, rfaPerVb uint64) (string, error) {
+// BuildSignedClaim builds, co-signs with the policy server, and finishes the
+// buyer's claim transaction without broadcasting it yet, returning its txid
+// and signed raw hex so the caller can persist the signed claim for
+// post-cut-off rebroadcast before exposing s on the network.
+func (p *Party) BuildSignedClaim(t SwapTerms, htlcAt, potAt Outpoint, secret []byte, rfaPerVb uint64) (txid, rawHex string, err error) {
 	if t.BuyerAID != p.AID {
-		return "", fmt.Errorf("the claim is the buyer's")
+		return "", "", fmt.Errorf("the claim is the buyer's")
 	}
 	s, err := p.Rebuild(t)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	htlc, pot, err := s.Trees()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	hc, err := p.Node.CoinAt(htlcAt.Txid, htlcAt.Vout)
 	if err != nil || hc == nil {
-		return "", fmt.Errorf("the HTLC %s:%d is not unspent: %v", htlcAt.Txid, htlcAt.Vout, err)
+		return "", "", fmt.Errorf("the HTLC %s:%d is not unspent: %v", htlcAt.Txid, htlcAt.Vout, err)
 	}
 	pc, err := p.Node.CoinAt(potAt.Txid, potAt.Vout)
 	if err != nil || pc == nil {
-		return "", fmt.Errorf("the pot %s:%d is not unspent: %v", potAt.Txid, potAt.Vout, err)
+		return "", "", fmt.Errorf("the pot %s:%d is not unspent: %v", potAt.Txid, potAt.Vout, err)
 	}
 	if !bytes.Equal(hc.Script, htlc.ScriptPubKey) || hc.Asset != s.Asset || hc.Value != s.Value {
-		return "", fmt.Errorf("%s:%d is not the HTLC the terms build", htlcAt.Txid, htlcAt.Vout)
+		return "", "", fmt.Errorf("%s:%d is not the HTLC the terms build", htlcAt.Txid, htlcAt.Vout)
 	}
 	if !bytes.Equal(pc.Script, pot.ScriptPubKey) || pc.Asset != s.PotAsset || pc.Value != s.PotValue {
-		return "", fmt.Errorf("%s:%d is not the pot the terms build", potAt.Txid, potAt.Vout)
+		return "", "", fmt.Errorf("%s:%d is not the pot the terms build", potAt.Txid, potAt.Vout)
 	}
 	enclaveSPK, _, _, err := p.Enclave()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	change, err := p.Node.NewScript()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	fee, err := p.Node.FeeAtoms(t.PotAsset, 500, rfaPerVb)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	u, err := BuildClaim(ClaimPlan{Swap: s, HTLC: *hc, Pot: *pc, BuyerEnclave: enclaveSPK, PotChange: change, Fee: fee})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	genesis, err := p.gen()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	raw, _ := u.Hex()
 	resp, err := p.Policy.Cosign(CosignRequest{Tx: raw, Asset: p.Asset, SenderAID: t.SellerAID, HTLCInputs: []HTLCInput{{Input: 0}}})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	cl := htlc.Leaves["claim"]
 	psig, _, err := u.CheckedPolicySig(resp, 0, cl.Script, cl.Control, s.PolicyX, genesis)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if err := FinishClaim(u, s, secret, psig, p.Key, genesis); err != nil {
+		return "", "", err
+	}
+	signedHex, err := u.Hex()
+	if err != nil {
+		return "", "", err
+	}
+	return u.Txid(), signedHex, nil
+}
+
+// Claim takes the HTLC and the pot with s: the policy server co-signs the
+// HTLC's input, judged by every rule with the seller as sender; the buyer
+// signs both and adds s. The pot pays the fee.
+func (p *Party) Claim(t SwapTerms, htlcAt, potAt Outpoint, secret []byte, rfaPerVb uint64) (string, error) {
+	_, signedHex, err := p.BuildSignedClaim(t, htlcAt, potAt, secret, rfaPerVb)
+	if err != nil {
 		return "", err
 	}
-	return p.Node.Broadcast(u)
+	return p.Node.Chain.Broadcast(signedHex)
 }
 
 // Outpoint names a coin.
