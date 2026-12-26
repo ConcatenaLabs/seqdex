@@ -368,20 +368,30 @@ func (p *Party) RefundGatedAt(pl *Placed, rfaPerVb uint64) (string, error) {
 		}
 		return "", fmt.Errorf("the refund opens at the expiry %d (median time %d)", pl.Order.Expiry, mtp)
 	}
-	tree, err := pl.Order.Tree()
+	candidates, err := pl.Order.RecoveryTrees()
 	if err != nil {
 		return "", err
 	}
-	legacyTree, err := pl.Order.LegacyTree()
-	if err != nil {
-		return "", err
+	var matchedTree *covenant.GatedTree
+	matchTree := func(spk []byte) *covenant.GatedTree {
+		if matchedTree != nil {
+			if bytes.Equal(spk, matchedTree.ScriptPubKey) {
+				return matchedTree
+			}
+			return nil
+		}
+		for _, cand := range candidates {
+			if bytes.Equal(spk, cand.ScriptPubKey) {
+				matchedTree = cand
+				return cand
+			}
+		}
+		return nil
 	}
 	// A partial fill leaves the remainder at the same script at 2k+1 of the
 	// fill (where k is the order's input index): follow the order's coin down
-	// the chain of fills. Pin the tree variant (current vs pre-issuance-guard
-	// legacy) on the first observed fill leaf or unspent coin so chained
-	// partial fills stay on the same scriptPubKey.
-	var activeTree *covenant.GatedTree
+	// the chain of fills. Pin the tree variant on the first observed fill leaf
+	// or unspent coin so chained partial fills stay on the same scriptPubKey.
 	txid, vout := pl.Txid, pl.Vout
 	fromBlock := ""
 	for i := 0; i < 1000; i++ {
@@ -390,19 +400,8 @@ func (p *Party) RefundGatedAt(pl *Placed, rfaPerVb uint64) (string, error) {
 			return "", err
 		}
 		if c != nil {
-			matchedTree := activeTree
-			if matchedTree != nil {
-				if !bytes.Equal(c.Script, matchedTree.ScriptPubKey) {
-					return "", fmt.Errorf("%s:%d is not the order", txid, vout)
-				}
-			} else if bytes.Equal(c.Script, tree.ScriptPubKey) {
-				matchedTree = tree
-			} else if bytes.Equal(c.Script, legacyTree.ScriptPubKey) {
-				matchedTree = legacyTree
-			} else {
-				return "", fmt.Errorf("%s:%d is not the order", txid, vout)
-			}
-			if c.Asset != pl.Order.AssetA {
+			tree := matchTree(c.Script)
+			if tree == nil || c.Asset != pl.Order.AssetA {
 				return "", fmt.Errorf("%s:%d is not the order", txid, vout)
 			}
 			rates, err := p.Node.FeeRates()
@@ -424,7 +423,7 @@ func (p *Party) RefundGatedAt(pl *Placed, rfaPerVb uint64) (string, error) {
 				reserve = &rc
 			}
 			home := append([]byte{0x51, 0x20}, pl.Order.MakerEnclave[:]...)
-			leaf := covenant.TapLeaf{Script: matchedTree.RefundLeaf, Control: matchedTree.RefundControl}
+			leaf := covenant.TapLeaf{Script: tree.RefundLeaf, Control: tree.RefundControl}
 			rtxid, _, err := p.refundLeg(*c, home, leaf, pl.Order.Expiry, reserve, nil, rates, excludeAssets, skipOutpoints, rfaPerVb)
 			return rtxid, err
 		}
@@ -468,21 +467,32 @@ func (p *Party) RefundGatedAt(pl *Placed, rfaPerVb uint64) (string, error) {
 			}
 			return "", nil
 		}
+		// Identify the exact candidate generation from the fill witness's leaf
+		// and control block (handling an optional taproot annex at the top of
+		// the stack), refusing fills belonging to an unrelated order or a
+		// different covenant generation mid-chain.
+		witLeaf := witness[len(witness)-2]
+		witCtrl := witness[len(witness)-1]
+		if len(witness) >= 4 && len(witness[len(witness)-1]) > 0 && witness[len(witness)-1][0] == 0x50 {
+			witLeaf = witness[len(witness)-3]
+			witCtrl = witness[len(witness)-2]
+		}
 		var hopTree *covenant.GatedTree
-		switch leaf := witness[len(witness)-2]; { // GatedFillPath guarantees len(witness) >= 3
-		case bytes.Equal(leaf, tree.FillLeaf):
-			hopTree = tree
-		case bytes.Equal(leaf, legacyTree.FillLeaf):
-			hopTree = legacyTree
-		default:
+		for _, cand := range candidates {
+			if bytes.Equal(witLeaf, cand.FillLeaf) && bytes.Equal(witCtrl, cand.FillControl) {
+				hopTree = cand
+				break
+			}
+		}
+		if hopTree == nil {
 			return "", fmt.Errorf("spend %s of %s:%d ran an unknown gated fill leaf", spender, txid, vout)
 		}
-		if activeTree == nil {
-			activeTree = hopTree
-		} else if activeTree != hopTree {
+		if matchedTree == nil {
+			matchedTree = hopTree
+		} else if matchedTree != hopTree {
 			return "", fmt.Errorf("spend %s of %s:%d switched gated fill leaf", spender, txid, vout)
 		}
-		next, ok, err := p.remainderOf(spender, info.BlockHash, txid, vout, activeTree.ScriptPubKey, pl.Order.AssetA)
+		next, ok, err := p.remainderOf(spender, info.BlockHash, txid, vout, matchedTree.ScriptPubKey, pl.Order.AssetA)
 		if err != nil {
 			return "", err
 		}

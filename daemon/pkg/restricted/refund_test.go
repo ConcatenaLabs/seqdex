@@ -1751,3 +1751,93 @@ func TestBuildRefundValidationAndFeeOverflow(t *testing.T) {
 		t.Fatal("expected overflow error for unrepresentable fee")
 	}
 }
+
+func TestPartyRefundLegacyMixedAndIndependentLegErrors(t *testing.T) {
+	// 1) Legacy + legacy, legacy + cur, cur + legacy all select the matching
+	// refund leaf and control block for each leg.
+	for _, tc := range []struct {
+		name              string
+		legHTLC, legPot   bool
+	}{
+		{"legacy+legacy", true, true},
+		{"legacy+cur", true, false},
+		{"cur+legacy", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newRefundFixture(t)
+			defer fx.cleanup()
+			fx.node.labels["pot"] = fx.potAssetHex
+			fx.node.rates["pot"] = 100_000_000
+			sw, err := fx.party.Rebuild(fx.locked.Terms)
+			if err != nil {
+				t.Fatal(err)
+			}
+			curH, curP, err := sw.Trees()
+			if err != nil {
+				t.Fatal(err)
+			}
+			legH, legP, err := sw.LegacyTrees()
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantH, wantP := curH, curP
+			if tc.legHTLC {
+				wantH = legH
+			}
+			if tc.legPot {
+				wantP = legP
+			}
+			fx.node.chainUTXOs[outpointKey(fx.locked.Txid, fx.locked.HTLCVout)].ScriptPubKey = hex.EncodeToString(wantH.ScriptPubKey)
+			fx.node.chainUTXOs[outpointKey(fx.locked.Txid, fx.locked.PotVout)].ScriptPubKey = hex.EncodeToString(wantP.ScriptPubKey)
+
+			txids, err := fx.party.Refund(fx.locked, DefaultRefundRfaPerVb)
+			if err != nil {
+				t.Fatalf("Refund failed: %v", err)
+			}
+			if len(txids) != 2 || len(fx.node.broadcastTxs) != 2 {
+				t.Fatalf("expected 2 refund txs, got txids=%d broadcasts=%d", len(txids), len(fx.node.broadcastTxs))
+			}
+			w0 := fx.node.broadcastTxs[0].Inputs[0].Witness
+			w1 := fx.node.broadcastTxs[1].Inputs[0].Witness
+			if !bytes.Equal(w0[0], wantH.Leaves["refund"].Script) || !bytes.Equal(w0[1], wantH.Leaves["refund"].Control) {
+				t.Fatalf("HTLC refund witness did not match expected tree")
+			}
+			if !bytes.Equal(w1[0], wantP.Leaves["refund"].Script) || !bytes.Equal(w1[1], wantP.Leaves["refund"].Control) {
+				t.Fatalf("pot refund witness did not match expected tree")
+			}
+		})
+	}
+
+	// 2) Independent leg errors: an empty/mismatched HTLC script returns an
+	// error without blocking the independent pot refund.
+	t.Run("htlc-mismatch-does-not-block-pot-refund", func(t *testing.T) {
+		fx := newRefundFixture(t)
+		defer fx.cleanup()
+		fx.node.labels["pot"] = fx.potAssetHex
+		fx.node.rates["pot"] = 100_000_000
+		fx.node.chainUTXOs[outpointKey(fx.locked.Txid, fx.locked.HTLCVout)].ScriptPubKey = ""
+		txids, err := fx.party.Refund(fx.locked, DefaultRefundRfaPerVb)
+		if err == nil || !strings.Contains(err.Error(), "empty scriptPubKey") {
+			t.Fatalf("expected empty scriptPubKey error, got %v", err)
+		}
+		if len(txids) != 1 || len(fx.node.broadcastTxs) != 1 {
+			t.Fatalf("expected pot refund to still broadcast despite HTLC error, got txids=%d broadcasts=%d", len(txids), len(fx.node.broadcastTxs))
+		}
+	})
+
+	// 3) Asset/value mismatch on a leg is refused.
+	t.Run("asset-mismatch-refused", func(t *testing.T) {
+		fx := newRefundFixture(t)
+		defer fx.cleanup()
+		fx.node.labels["pot"] = fx.potAssetHex
+		fx.node.rates["pot"] = 100_000_000
+		fx.node.chainUTXOs[outpointKey(fx.locked.Txid, fx.locked.HTLCVout)].Value = 499
+		txids, err := fx.party.Refund(fx.locked, DefaultRefundRfaPerVb)
+		if err == nil || !strings.Contains(err.Error(), "asset/value does not match") {
+			t.Fatalf("expected asset/value mismatch error, got %v", err)
+		}
+		if len(txids) != 1 {
+			t.Fatalf("expected pot leg to still refund, got %d txids", len(txids))
+		}
+	})
+}
