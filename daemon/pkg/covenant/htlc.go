@@ -35,6 +35,7 @@ const MinTimeLock = 500_000_000
 
 const opSize = 0x82
 const opSHA256 = 0xa8
+const opRefundInspectInputIssuance = 0xcc
 
 // SwapHTLC is everything a swap HTLC commits to.
 type SwapHTLC struct {
@@ -128,10 +129,13 @@ func timeLock(t uint32) []byte {
 	return s.b
 }
 
-// home: the coin is input 0, and output 0 pays exactly value of asset to the
-// v1 program.
-func home(program [32]byte, asset [32]byte, value uint64) []byte {
+// homeScript: the coin is input 0, carries no issuance (when guardIssuance is
+// true), and output 0 pays exactly value of asset to the v1 program.
+func homeScript(program [32]byte, asset [32]byte, value uint64, guardIssuance bool) []byte {
 	s := []byte{opPushCurrentInputIndex, op0, opEqualVerify}
+	if guardIssuance {
+		s = append(s, opPushCurrentInputIndex, opRefundInspectInputIssuance, op0, opEqualVerify)
+	}
 	s = append(s, opPushCurrentInputIndex, opDup, opDup, opInspectOutputScriptPubkey, op1, opEqualVerify, 0x20)
 	s = append(s, program[:]...)
 	s = append(s, opEqualVerify, opInspectOutputAsset, op1, opEqualVerify, 0x20)
@@ -153,6 +157,17 @@ func CheckSigPair(a, b [32]byte) []byte {
 
 // Tree builds the HTLC: leaves "claim", "refund" and, with clawback, "claw".
 func (h SwapHTLC) Tree() (*TapTree, error) {
+	return h.tree(true)
+}
+
+// LegacyTree builds the pre-upgrade HTLC without the refund leaf's
+// input-issuance guard, for claiming or refunding pre-upgrade in-flight coins.
+// Never use for new locks.
+func (h SwapHTLC) LegacyTree() (*TapTree, error) {
+	return h.tree(false)
+}
+
+func (h SwapHTLC) tree(guardIssuance bool) (*TapTree, error) {
 	if h.TSeq < MinTimeLock {
 		return nil, fmt.Errorf("T_seq %d is a height: every swap lock is a time (>= %d)", h.TSeq, MinTimeLock)
 	}
@@ -161,7 +176,7 @@ func (h SwapHTLC) Tree() (*TapTree, error) {
 	}
 	leaves := []namedLeaf{
 		{name: "claim", script: append(hashLock(h.Hash), CheckSigPair(h.BuyerX, h.PolicyX)...)},
-		{name: "refund", script: append(timeLock(h.TSeq), home(h.SellerProgram, h.Asset, h.Value)...)},
+		{name: "refund", script: append(timeLock(h.TSeq), homeScript(h.SellerProgram, h.Asset, h.Value, guardIssuance)...)},
 	}
 	if h.IssuerX != nil {
 		leaves = append(leaves, namedLeaf{name: "claw", script: CheckSigPair(*h.IssuerX, h.PolicyX)})
@@ -171,6 +186,17 @@ func (h SwapHTLC) Tree() (*TapTree, error) {
 
 // Tree builds the fee pot: leaves "claim" and "refund".
 func (p FeePot) Tree() (*TapTree, error) {
+	return p.tree(true)
+}
+
+// LegacyTree builds the pre-upgrade fee pot without the refund leaf's
+// input-issuance guard, for claiming or refunding pre-upgrade in-flight coins.
+// Never use for new locks.
+func (p FeePot) LegacyTree() (*TapTree, error) {
+	return p.tree(false)
+}
+
+func (p FeePot) tree(guardIssuance bool) (*TapTree, error) {
 	if p.TSeq < MinTimeLock {
 		return nil, fmt.Errorf("T_seq %d is a height: every swap lock is a time (>= %d)", p.TSeq, MinTimeLock)
 	}
@@ -182,7 +208,7 @@ func (p FeePot) Tree() (*TapTree, error) {
 	claim = append(claim, opChecksig)
 	return buildTree(
 		namedLeaf{name: "claim", script: claim},
-		namedLeaf{name: "refund", script: append(timeLock(p.TSeq), home(p.SellerProgram, p.FeeAsset, p.Value)...)},
+		namedLeaf{name: "refund", script: append(timeLock(p.TSeq), homeScript(p.SellerProgram, p.FeeAsset, p.Value, guardIssuance)...)},
 	)
 }
 
