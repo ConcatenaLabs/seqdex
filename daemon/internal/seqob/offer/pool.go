@@ -25,14 +25,17 @@ import (
 func IsPool(o *seqobv1.Offer) bool { return o.GetPool() != nil }
 
 // PoolOf is the pool a PoolTerms describes, its terms checked
-// (covenant.SimPool.Validate) and its template the one this build pins.
+// (covenant.SimPool.Validate) and its template one of the versions this build
+// pins: seqdex/pool version 2, which every new pool uses, or version 1, for a
+// pool resting from before it.
 func PoolOf(t *seqobv1.PoolTerms) (covenant.SimPool, error) {
 	var p covenant.SimPool
 	if t == nil {
 		return p, fmt.Errorf("no pool terms")
 	}
-	if !strings.EqualFold(t.GetTemplateHash(), covenant.PoolTemplateHash) {
-		return p, fmt.Errorf("template %q is not seqdex/pool %s, the one this build reads", t.GetTemplateHash(), covenant.PoolTemplateHash)
+	tmpl, err := covenant.PoolTemplateOf(t.GetTemplateHash())
+	if err != nil {
+		return p, err
 	}
 	b, err := hex32(t.GetBase())
 	if err != nil {
@@ -46,7 +49,8 @@ func PoolOf(t *seqobv1.PoolTerms) (covenant.SimPool, error) {
 		return p, fmt.Errorf("maker_key must be 32 bytes")
 	}
 	p = covenant.SimPool{Base: b, Quote: q, BidNum: t.GetBidNum(), BidDen: t.GetBidDen(), AskNum: t.GetAskNum(),
-		AskDen: t.GetAskDen(), MinLot: t.GetMinLot(), ReserveBase: t.GetReserveBase(), ReserveQuote: t.GetReserveQuote()}
+		AskDen: t.GetAskDen(), MinLot: t.GetMinLot(), ReserveBase: t.GetReserveBase(), ReserveQuote: t.GetReserveQuote(),
+		Template: tmpl}
 	copy(p.MakerKey[:], t.GetMakerKey())
 	if err := p.Validate(); err != nil {
 		return covenant.SimPool{}, err
@@ -96,12 +100,17 @@ func PoolOwnCoin(o *seqobv1.Offer) (string, uint32, bool) {
 	return qt, qv, true
 }
 
-// PoolKey names the pool an offer belongs to: its terms. Two offers of one
-// pool share it.
+// PoolKey names the pool an offer belongs to: its terms, prefixed with its
+// template version for version 2+ while preserving the legacy "pool:<terms>"
+// key format for existing version 1 pools. Two offers of one pool share it,
+// while version 1 and version 2 pools with identical terms stay distinct.
 func PoolKey(o *seqobv1.Offer) (string, bool) {
 	p, err := PoolOf(o.GetPool())
 	if err != nil {
 		return "", false
+	}
+	if tm := p.Tmpl(); tm.Version > 1 {
+		return fmt.Sprintf("pool:v%d:%x", tm.Version, p.Terms()), true
 	}
 	return fmt.Sprintf("pool:%x", p.Terms()), true
 }

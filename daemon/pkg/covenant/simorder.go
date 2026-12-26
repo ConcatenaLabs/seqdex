@@ -17,14 +17,14 @@ import (
 
 // SimOrder is a resting order under the Simplicity template seqdex/order
 // (sequentia-contracts): one program for every order, the order's terms held
-// as data in a leaf beside it. Two versions of the template exist, each with
-// its own program and so its own addresses: version 2
-// (templates/seqdex_order_2), which every new order uses, and version 1
-// (templates/seqdex_order), the same program without the rule that a spend
-// carries no annex. A fill signs nothing, so an annex on a version 1 fill is
-// bound by nothing: whoever relays the fill can attach one and bring its fee
-// rate down to the relay floor. Orders already resting under version 1 are
-// still derived and filled here until they are gone.
+// as data in a leaf beside it. Three versions of the template exist, each with
+// its own program and so its own addresses: version 3
+// (templates/seqdex_order_3), which every new order uses (refusing both an
+// annex and any asset issuance/reissuance on the order's input); version 2
+// (templates/seqdex_order_2), without the input-issuance guard; and version 1
+// (templates/seqdex_order), without the annex or issuance guards. Orders
+// already resting under version 2 or version 1 are still derived and filled
+// here until they are gone.
 //
 //	P2TR(NUMS, TapBranch(TapLeaf_0xbe(program), H_TapData(terms)))
 //
@@ -37,9 +37,9 @@ import (
 // reaches Expiry, a block height below 500,000,000 or a median time.
 //
 // Every spend's pruned program is one of the constants of the template's
-// fills.json, vendored in seqdex_order_2/ and seqdex_order/ beside its
-// descriptor and vectors (see each PIN.json), so a fill is built here with no
-// compiler. A spend built here carries no annex.
+// fills.json, vendored in seqdex_order_3/, seqdex_order_2/ and seqdex_order/
+// beside its descriptor and vectors (see each PIN.json), so a fill is built
+// here with no compiler. A spend built here carries no annex.
 type SimOrder struct {
 	AssetA      [32]byte // the asset the order sells, internal byte order
 	AssetB      [32]byte // the asset a fill pays in, internal byte order
@@ -49,8 +49,8 @@ type SimOrder struct {
 	MakerScript []byte   // the scriptPubKey every fill pays; the MAKER term is its SHA256
 	Expiry      uint32   // lock time: below 500,000,000 a height, else a median time
 	RefundKey   [32]byte // x-only key that takes the coin back after Expiry
-	// Template is the version of seqdex/order the order is under: SimOrderV2,
-	// or SimOrderV1 for an order resting from before it. nil is SimOrderV2.
+	// Template is the version of seqdex/order the order is under: SimOrderV3,
+	// or SimOrderV2 / SimOrderV1 for an order resting from before it. nil is SimOrderV3.
 	Template *SimTemplate
 }
 
@@ -65,10 +65,14 @@ type SimTemplate struct {
 
 // Name says which version it is, for a book or a log.
 func (t *SimTemplate) Name() string {
-	if t.Version == 1 {
-		return "seqdex/order version 1 (its fills take an annex no one signs)"
+	switch t.Version {
+	case 1:
+		return "seqdex/order version 1 (its fills take an annex no one signs and do not refuse an input issuance)"
+	case 2:
+		return "seqdex/order version 2 (its spends do not refuse an input issuance)"
+	default:
+		return fmt.Sprintf("seqdex/order version %d", t.Version)
 	}
-	return fmt.Sprintf("seqdex/order version %d", t.Version)
 }
 
 // SimTree is a SimOrder's derived output.
@@ -91,6 +95,9 @@ var simFillsV1JSON []byte
 //go:embed seqdex_order_2/fills.json
 var simFillsV2JSON []byte
 
+//go:embed seqdex_order_3/fills.json
+var simFillsV3JSON []byte
+
 type simFillsFile struct {
 	Fills        int    `json:"fills"`
 	TemplateHash string `json:"template_hash"`
@@ -103,17 +110,18 @@ type simFillsFile struct {
 	} `json:"paths"`
 }
 
-// The two versions, from the vendored fills.json files, and version 2's
+// The three versions, from the vendored fills.json files, and version 3's
 // template hash and root, which every new order is under.
 var (
 	SimOrderV1           = loadSimTemplate(1, "seqdex_order", simFillsV1JSON)
 	SimOrderV2           = loadSimTemplate(2, "seqdex_order_2", simFillsV2JSON)
-	SimOrderTemplateHash = SimOrderV2.TemplateHash
-	SimOrderCMR          = SimOrderV2.CMR
+	SimOrderV3           = loadSimTemplate(3, "seqdex_order_3", simFillsV3JSON)
+	SimOrderTemplateHash = SimOrderV3.TemplateHash
+	SimOrderCMR          = SimOrderV3.CMR
 )
 
 // SimTemplates are the versions this build derives and fills, newest first.
-func SimTemplates() []*SimTemplate { return []*SimTemplate{SimOrderV2, SimOrderV1} }
+func SimTemplates() []*SimTemplate { return []*SimTemplate{SimOrderV3, SimOrderV2, SimOrderV1} }
 
 // SimTemplateOf is the version whose template hash is hash.
 func SimTemplateOf(hash string) (*SimTemplate, error) {
@@ -122,8 +130,8 @@ func SimTemplateOf(hash string) (*SimTemplate, error) {
 			return t, nil
 		}
 	}
-	return nil, fmt.Errorf("template %q is not seqdex/order version 2 (%s) or version 1 (%s), the ones this build fills",
-		hash, SimOrderV2.TemplateHash, SimOrderV1.TemplateHash)
+	return nil, fmt.Errorf("template %q is not seqdex/order version 3 (%s), version 2 (%s) or version 1 (%s), the ones this build fills",
+		hash, SimOrderV3.TemplateHash, SimOrderV2.TemplateHash, SimOrderV1.TemplateHash)
 }
 
 func loadSimTemplate(version int, dir string, raw []byte) *SimTemplate {
@@ -142,13 +150,16 @@ func loadSimTemplate(version int, dir string, raw []byte) *SimTemplate {
 	return t
 }
 
-// tmpl is the order's version, SimOrderV2 when it names none.
+// tmpl is the order's version, SimOrderV3 when it names none.
 func (o SimOrder) tmpl() *SimTemplate {
 	if o.Template == nil {
-		return SimOrderV2
+		return SimOrderV3
 	}
 	return o.Template
 }
+
+// Tmpl is the order's version, SimOrderV3 when it names none.
+func (o SimOrder) Tmpl() *SimTemplate { return o.tmpl() }
 
 // Terms is the data leaf: the terms in the template's order, big-endian.
 func (o SimOrder) Terms() []byte {
@@ -272,25 +283,35 @@ func (o SimOrder) RefundWitness(sig [64]byte) ([][]byte, error) {
 	return [][]byte{w, prog, tm.CMR[:], t.ControlBlock}, nil
 }
 
+// FillPath reads the path of a spend from its witness stack against this
+// order's own template version only.
+func (o SimOrder) FillPath(stack [][]byte) (fill, partial bool) {
+	return simFillPathFor(stack, o.tmpl())
+}
+
 // SimFillPath reads the path of a spend from its witness stack: whether it is
-// a fill of either version, and whether a partial one. A stack that is not
+// a fill of any pinned version, and whether a partial one. A stack that is not
 // one of their programs spending (another root or program) is not a fill. A
 // version 1 fill may carry an annex after its four items; the items read are
 // the same.
 func SimFillPath(stack [][]byte) (fill, partial bool) {
-	if len(stack) < 4 || len(stack[0]) != 157 {
+	for _, t := range SimTemplates() {
+		if f, p := simFillPathFor(stack, t); f {
+			return f, p
+		}
+	}
+	return false, false
+}
+
+func simFillPathFor(stack [][]byte, t *SimTemplate) (fill, partial bool) {
+	if len(stack) < 4 || len(stack[0]) != 157 || !bytes.Equal(stack[2], t.CMR[:]) {
 		return false, false
 	}
-	for _, t := range SimTemplates() {
-		if !bytes.Equal(stack[2], t.CMR[:]) {
-			continue
-		}
-		switch {
-		case stack[0][156] == 0x40 && bytes.Equal(stack[1], t.programs["fill"]):
-			return true, true
-		case stack[0][156] == 0x00 && bytes.Equal(stack[1], t.programs["fill_whole"]):
-			return true, false
-		}
+	switch {
+	case stack[0][156] == 0x40 && bytes.Equal(stack[1], t.programs["fill"]):
+		return true, true
+	case stack[0][156] == 0x00 && bytes.Equal(stack[1], t.programs["fill_whole"]):
+		return true, false
 	}
 	return false, false
 }
@@ -401,4 +422,25 @@ func (o SimOrder) CheckFill(coin Output, outs []Output, k uint32, partial bool) 
 	}
 	c.Credited = cr.Value
 	return c, nil
+}
+
+// CheckFillTx parses a raw serialized Sequentia transaction and judges input k
+// as this order's program does, enforcing the version 3+ no-input-issuance rule
+// on input k in addition to CheckFill's output checks.
+func (o SimOrder) CheckFillTx(raw []byte, k uint32, locked uint64, partial bool) (*Checked, error) {
+	inIssuance, outs, err := ReadTx(raw)
+	if err != nil {
+		return nil, err
+	}
+	if uint64(k) >= uint64(len(inIssuance)) {
+		return nil, fmt.Errorf("no input %d in transaction (%d inputs)", k, len(inIssuance))
+	}
+	if o.tmpl().Version >= 3 && inIssuance[k] {
+		return nil, fmt.Errorf("input %d carries an asset issuance; seqdex/order version %d refuses input issuances", k, o.tmpl().Version)
+	}
+	t, err := o.Derive()
+	if err != nil {
+		return nil, err
+	}
+	return o.CheckFill(Explicit(o.AssetA, locked, t.ScriptPubKey), outs, k, partial)
 }

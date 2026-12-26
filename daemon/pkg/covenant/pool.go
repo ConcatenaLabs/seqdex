@@ -5,14 +5,20 @@ import (
 	_ "embed"
 	"encoding/binary"
 	"fmt"
+	"strings"
 
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 )
 
 // SimPool is a maker's two-sided pool under the Simplicity template
-// seqdex/pool (sequentia-contracts, templates/seqdex_pool): two coins at one
-// address, one of Base and one of Quote, which anyone fills from either side at
-// the pool's quotes and which only MakerKey withdraws.
+// seqdex/pool (sequentia-contracts): two coins at one address, one of Base and
+// one of Quote, which anyone fills from either side at the pool's quotes and
+// which only MakerKey withdraws. Two versions exist, each with its own program
+// and addresses: version 2 (templates/seqdex_pool_2), which every new pool
+// uses (refusing both an annex and any asset issuance/reissuance on either
+// pool input), and version 1 (templates/seqdex_pool), without the input
+// issuance guard. Pools already resting under version 1 are still derived and
+// filled here until they are gone.
 //
 //	P2TR(NUMS, TapBranch(TapLeaf_0xbe(program), H_TapData(terms)))
 //
@@ -22,7 +28,7 @@ import (
 // a buy takes in db of Base for at most floor(db * BidNum / BidDen) of Quote,
 // keeping ReserveQuote; db is at least MinLot and one atom. Products are
 // compared at 128 bits. Every path's pruned program is a constant of the
-// vendored seqdex_pool/fills.json (see seqdex_pool/PIN.json).
+// vendored seqdex_pool_2/fills.json and seqdex_pool/fills.json (see each PIN.json).
 type SimPool struct {
 	Base, Quote               [32]byte // internal byte order
 	BidNum, BidDen            uint64   // the pool pays at most BidNum of Quote per BidDen of Base
@@ -30,18 +36,69 @@ type SimPool struct {
 	MinLot                    uint64   // the least Base a fill moves
 	ReserveBase, ReserveQuote uint64   // what a fill paying that asset out must leave
 	MakerKey                  [32]byte // x-only: the only key that withdraws
+	// Template is the version of seqdex/pool the pool is under: SimPoolV2,
+	// or SimPoolV1 for a pool resting from before it. nil is SimPoolV2.
+	Template *PoolTemplate
+}
+
+// PoolTemplate is one version of seqdex/pool: its template hash, which an
+// offer signs, its commitment root and its pruned programs.
+type PoolTemplate struct {
+	Version      int
+	TemplateHash string
+	CMR          [32]byte
+	programs     map[string][]byte
+}
+
+// Name says which version it is, for a book or a log.
+func (t *PoolTemplate) Name() string {
+	if t.Version == 1 {
+		return "seqdex/pool version 1 (its spends do not refuse an input issuance)"
+	}
+	return fmt.Sprintf("seqdex/pool version %d", t.Version)
 }
 
 //go:embed seqdex_pool/fills.json
-var poolFillsJSON []byte
+var poolFillsV1JSON []byte
 
-var poolTemplate = loadFills("seqdex_pool", poolFillsJSON, "sell", "buy", "pair", "withdraw")
+//go:embed seqdex_pool_2/fills.json
+var poolFillsV2JSON []byte
 
-// PoolTemplateHash and PoolCMR are the vendored template's.
+func loadPoolTemplate(version int, dir string, raw []byte) *PoolTemplate {
+	f := loadFills(dir, raw, "sell", "buy", "pair", "withdraw")
+	return &PoolTemplate{Version: version, TemplateHash: f.TemplateHash, CMR: f.CMR, programs: f.Programs}
+}
+
+// The two versions, from the vendored fills.json files, and version 2's
+// template hash and root, which every new pool is under.
 var (
-	PoolTemplateHash = poolTemplate.TemplateHash
-	PoolCMR          = poolTemplate.CMR
+	SimPoolV1        = loadPoolTemplate(1, "seqdex_pool", poolFillsV1JSON)
+	SimPoolV2        = loadPoolTemplate(2, "seqdex_pool_2", poolFillsV2JSON)
+	PoolTemplateHash = SimPoolV2.TemplateHash
+	PoolCMR          = SimPoolV2.CMR
 )
+
+// PoolTemplates are the versions this build derives and fills, newest first.
+func PoolTemplates() []*PoolTemplate { return []*PoolTemplate{SimPoolV2, SimPoolV1} }
+
+// PoolTemplateOf is the version whose template hash is hash.
+func PoolTemplateOf(hash string) (*PoolTemplate, error) {
+	for _, t := range PoolTemplates() {
+		if strings.EqualFold(hash, t.TemplateHash) {
+			return t, nil
+		}
+	}
+	return nil, fmt.Errorf("template %q is not seqdex/pool version 2 (%s) or version 1 (%s), the ones this build reads",
+		hash, SimPoolV2.TemplateHash, SimPoolV1.TemplateHash)
+}
+
+// Tmpl is the pool's version, SimPoolV2 when it names none.
+func (p SimPool) Tmpl() *PoolTemplate {
+	if p.Template == nil {
+		return SimPoolV2
+	}
+	return p.Template
+}
 
 // PoolTermsLen is the data leaf's size.
 const PoolTermsLen = 152
@@ -59,7 +116,9 @@ func (p SimPool) Terms() []byte {
 	return append(b, p.MakerKey[:]...)
 }
 
-// PoolFromTerms reads a pool's data leaf.
+// PoolFromTerms reads a pool's data leaf. The data leaf does not encode the
+// template version, so the returned SimPool has Template == nil (defaulting to
+// SimPoolV2); callers decoding a legacy version 1 pool must set Template = SimPoolV1.
 func PoolFromTerms(t []byte) (SimPool, error) {
 	var p SimPool
 	if len(t) != PoolTermsLen {
@@ -101,8 +160,8 @@ func (p SimPool) Validate() error {
 	return nil
 }
 
-// Derive computes the pool's output from its terms and the pinned root.
-func (p SimPool) Derive() (*SimTree, error) { return deriveDataTree(PoolCMR, p.Terms()) }
+// Derive computes the pool's output from its terms and its version's pinned root.
+func (p SimPool) Derive() (*SimTree, error) { return deriveDataTree(p.Tmpl().CMR, p.Terms()) }
 
 // Script is the pool's scriptPubKey.
 func (p SimPool) Script() ([]byte, error) {
@@ -118,7 +177,8 @@ func (p SimPool) stack(path string, w []byte) ([][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return [][]byte{w, poolTemplate.Programs[path], PoolCMR[:], t.ControlBlock}, nil
+	tm := p.Tmpl()
+	return [][]byte{w, tm.programs[path], tm.CMR[:], t.ControlBlock}, nil
 }
 
 // FillWitness is the Base coin's witness stack for a fill: sell is true when the
@@ -154,14 +214,29 @@ func (p SimPool) WithdrawWitness(sig [64]byte) ([][]byte, error) {
 	return p.stack("withdraw", w.b)
 }
 
-// PoolPath reads which path a pool coin's witness stack takes: "sell", "buy",
-// "pair", "withdraw", or "" for a stack that is not this template's.
+// Path reads which path a pool coin's witness stack takes against this pool's
+// own template version only: "sell", "buy", "pair", "withdraw", or "".
+func (p SimPool) Path(stack [][]byte) string {
+	return poolPathFor(stack, p.Tmpl())
+}
+
+// PoolPath reads which path a pool coin's witness stack takes across any
+// pinned version: "sell", "buy", "pair", "withdraw", or "".
 func PoolPath(stack [][]byte) string {
-	if len(stack) < 4 || !bytes.Equal(stack[2], PoolCMR[:]) || len(stack[0]) < PoolTermsLen+1 {
+	for _, tm := range PoolTemplates() {
+		if path := poolPathFor(stack, tm); path != "" {
+			return path
+		}
+	}
+	return ""
+}
+
+func poolPathFor(stack [][]byte, tm *PoolTemplate) string {
+	if len(stack) < 4 || !bytes.Equal(stack[2], tm.CMR[:]) || len(stack[0]) < PoolTermsLen+1 {
 		return ""
 	}
 	for _, path := range []string{"sell", "buy", "pair", "withdraw"} {
-		if bytes.Equal(stack[1], poolTemplate.Programs[path]) {
+		if bytes.Equal(stack[1], tm.programs[path]) {
 			return path
 		}
 	}

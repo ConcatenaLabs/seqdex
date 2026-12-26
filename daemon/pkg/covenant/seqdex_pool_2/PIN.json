@@ -1,0 +1,10 @@
+{
+  "repository": "https://github.com/ConcatenaLabs/sequentia-contracts",
+  "commit": "0e3a31e9e17c72c8318044f6cd76440708e228f1",
+  "path": "templates/seqdex_pool_2",
+  "sha256": {
+    "descriptor.json": "2ae725646cfbe526051e2d1fff4e196d69cb8768d8986d94bbd057b24f6272f9",
+    "fills.json": "2e7257f24ca4d8306db5ec6904ce5412c2b8e26efc11c7dd81fa16ea35e8ffcd",
+    "vectors.json": "ab1c64afbfff83df8323efa726bdd4bc2e7a638d41b79a11cf077877815b9cc3"
+  }
+}

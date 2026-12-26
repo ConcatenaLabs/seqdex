@@ -40,9 +40,13 @@ type coin struct {
 func (c coin) op() string { return fmt.Sprintf("%s:%d", c.txid, c.vout) }
 
 func newPoolRig(t *testing.T) *poolRig {
+	return newPoolRigWithTemplate(t, covenant.SimPoolV2)
+}
+
+func newPoolRigWithTemplate(t *testing.T, tmpl *covenant.PoolTemplate) *poolRig {
 	t.Helper()
 	mk, _ := btcec.NewPrivateKey()
-	p := covenant.SimPool{BidNum: 9, BidDen: 10, AskNum: 11, AskDen: 10, MinLot: 1000, ReserveBase: 5000, ReserveQuote: 5000}
+	p := covenant.SimPool{BidNum: 9, BidDen: 10, AskNum: 11, AskDen: 10, MinLot: 1000, ReserveBase: 5000, ReserveQuote: 5000, Template: tmpl}
 	p.Base[0], p.Quote[0] = 0xa1, 0xb2
 	copy(p.MakerKey[:], schnorr.SerializePubKey(mk.PubKey()))
 	if err := p.Validate(); err != nil {
@@ -69,7 +73,7 @@ func newPoolRig(t *testing.T) *poolRig {
 				BaseTxid: "b1", BaseVout: 0, QuoteTxid: "q1", QuoteVout: 0,
 				Base: hex.EncodeToString(p.Base[:]), Quote: hex.EncodeToString(p.Quote[:]),
 				BidNum: p.BidNum, BidDen: p.BidDen, AskNum: p.AskNum, AskDen: p.AskDen, MinLot: p.MinLot,
-				ReserveBase: p.ReserveBase, ReserveQuote: p.ReserveQuote, MakerKey: p.MakerKey[:], TemplateHash: covenant.PoolTemplateHash,
+				ReserveBase: p.ReserveBase, ReserveQuote: p.ReserveQuote, MakerKey: p.MakerKey[:], TemplateHash: p.Tmpl().TemplateHash,
 			}},
 		}
 		if err := offer.SignOffer(o, k); err != nil {
@@ -424,4 +428,30 @@ func TestPoolFillWaitsForTheQuoteCoinToBeRead(t *testing.T) {
 	r.chain.errs = nil
 	r.pass()
 	r.want("read", x, y, 85_000, 106_000)
+}
+
+// Legacy version 1 pools are still followed through fills and distinguish their
+// witness version strictly from version 2.
+func TestLegacyPoolV1FillAndCrossVersionRejection(t *testing.T) {
+	r := newPoolRigWithTemplate(t, covenant.SimPoolV1)
+	if want := fmt.Sprintf("pool:%x", r.pool.Terms()); r.key != want {
+		t.Fatalf("legacy v1 PoolKey = %q, want %q", r.key, want)
+	}
+	r.pass()
+	x, y := r.fill("f1", 0, b1, q1, true, 10_000, 11_000)
+	r.pass()
+	r.want("v1 fill", x, y, 85_000, 106_000)
+	if m := r.move("f1"); m.Withdrawn || !m.Sell || m.Base != 10_000 {
+		t.Fatalf("v1 move = %+v, want sell 10000", m)
+	}
+	// A version 2 witness on a version 1 pool must not classify as a fill.
+	p2 := r.pool
+	p2.Template = covenant.SimPoolV2
+	w2, err := p2.FillWitness(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.pool.Path(w2); got != "" {
+		t.Fatalf("v1 pool accepted v2 witness path %q", got)
+	}
 }

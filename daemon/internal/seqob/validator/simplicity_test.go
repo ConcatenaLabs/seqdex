@@ -53,7 +53,10 @@ func TestSimplicityCovenantOffer(t *testing.T) {
 	}
 	check("consistent, beyond the tapscript bound", nil, "")
 	check("a median-time and a height expiry", func(st *seqobv1.SimplicityCovenantTerms, _ *seqobv1.Offer) { st.ExpiryLocktime = 499_999_999 }, "")
-	// An order resting under version 1, from before version 2, is still taken.
+	// Orders resting under legacy versions 2 and 1 are still taken.
+	check("an order under seqdex/order version 2", func(st *seqobv1.SimplicityCovenantTerms, _ *seqobv1.Offer) {
+		st.TemplateHash = covenant.SimOrderV2.TemplateHash
+	}, "")
 	check("an order under seqdex/order version 1", func(st *seqobv1.SimplicityCovenantTerms, _ *seqobv1.Offer) {
 		st.TemplateHash = covenant.SimOrderV1.TemplateHash
 	}, "")

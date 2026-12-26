@@ -62,36 +62,123 @@ func u64hex(t *testing.T, s string) uint64 {
 	return binary.BigEndian.Uint64(b)
 }
 
-// Every golden vector of seqdex/pool: the terms, the script and the control
-// block this package derives are the template's.
+var poolDirs = map[*PoolTemplate]string{SimPoolV2: "seqdex_pool_2", SimPoolV1: "seqdex_pool"}
+
+// Every golden vector of seqdex/pool (version 2 and legacy version 1): the
+// terms, the script, the control block and descriptor hashes match the
+// template's pinned files.
 func TestPoolVectors(t *testing.T) {
-	v := readVectors(t, "seqdex_pool")
-	if v.TemplateHash != PoolTemplateHash {
-		t.Fatalf("vectors for %s, fills for %s", v.TemplateHash, PoolTemplateHash)
+	if PoolTemplateHash != SimPoolV2.TemplateHash || PoolCMR != SimPoolV2.CMR || SimPoolV1.CMR == SimPoolV2.CMR {
+		t.Fatal("new pools are not version 2's, or the versions share a root")
 	}
-	for _, a := range v.Addresses {
-		p := SimPool{Base: h32(t, a.Params["BASE"]), Quote: h32(t, a.Params["QUOTE"]),
-			BidNum: u64hex(t, a.Params["BID_NUM"]), BidDen: u64hex(t, a.Params["BID_DEN"]),
-			AskNum: u64hex(t, a.Params["ASK_NUM"]), AskDen: u64hex(t, a.Params["ASK_DEN"]),
-			MinLot: u64hex(t, a.Params["MIN_LOT"]), ReserveBase: u64hex(t, a.Params["RESERVE_BASE"]),
-			ReserveQuote: u64hex(t, a.Params["RESERVE_QUOTE"]), MakerKey: h32(t, a.Params["MAKER_KEY"])}
-		tr, err := p.Derive()
-		if err != nil {
-			t.Fatal(err)
+	for tm, dir := range poolDirs {
+		poolTemplateIsPinned(t, tm, dir)
+		v := readVectors(t, dir)
+		if v.TemplateHash != tm.TemplateHash {
+			t.Fatalf("%s: vectors for %s, fills for %s", dir, v.TemplateHash, tm.TemplateHash)
 		}
-		if hex.EncodeToString(tr.Terms) != a.Leaves["terms"].Data {
-			t.Errorf("%s: terms differ", a.Name)
+		for _, a := range v.Addresses {
+			p := SimPool{Base: h32(t, a.Params["BASE"]), Quote: h32(t, a.Params["QUOTE"]),
+				BidNum: u64hex(t, a.Params["BID_NUM"]), BidDen: u64hex(t, a.Params["BID_DEN"]),
+				AskNum: u64hex(t, a.Params["ASK_NUM"]), AskDen: u64hex(t, a.Params["ASK_DEN"]),
+				MinLot: u64hex(t, a.Params["MIN_LOT"]), ReserveBase: u64hex(t, a.Params["RESERVE_BASE"]),
+				ReserveQuote: u64hex(t, a.Params["RESERVE_QUOTE"]), MakerKey: h32(t, a.Params["MAKER_KEY"]),
+				Template: tm}
+			tr, err := p.Derive()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hex.EncodeToString(tr.Terms) != a.Leaves["terms"].Data {
+				t.Errorf("%s/%s: terms differ", dir, a.Name)
+			}
+			if hex.EncodeToString(tr.ScriptPubKey) != a.ScriptPubKey {
+				t.Errorf("%s/%s: script %x, vector %s", dir, a.Name, tr.ScriptPubKey, a.ScriptPubKey)
+			}
+			if hex.EncodeToString(tr.ControlBlock) != a.Leaves["pool"].ControlBlock {
+				t.Errorf("%s/%s: control block differs", dir, a.Name)
+			}
+			back, err := PoolFromTerms(tr.Terms)
+			back.Template = tm
+			if err != nil || back != p {
+				t.Errorf("%s/%s: terms do not read back", dir, a.Name)
+			}
 		}
-		if hex.EncodeToString(tr.ScriptPubKey) != a.ScriptPubKey {
-			t.Errorf("%s: script %x, vector %s", a.Name, tr.ScriptPubKey, a.ScriptPubKey)
-		}
-		if hex.EncodeToString(tr.ControlBlock) != a.Leaves["pool"].ControlBlock {
-			t.Errorf("%s: control block differs", a.Name)
-		}
-		back, err := PoolFromTerms(tr.Terms)
-		if err != nil || back != p {
-			t.Errorf("%s: terms do not read back", a.Name)
-		}
+	}
+	// Default (nil Template) derives version 2; version 1 derives a distinct script,
+	// and per-pool Path rejects a witness from the other version.
+	p2, spk2 := testPool(t)
+	p1 := p2
+	p1.Template = SimPoolV1
+	spk1, err := p1.Script()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(spk1, spk2) {
+		t.Fatal("version 1 and version 2 pools derived the same address")
+	}
+	w1, err := p1.FillWitness(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w2, err := p2.FillWitness(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if PoolPath(w1) != "sell" || PoolPath(w2) != "sell" {
+		t.Fatalf("PoolPath v1=%q v2=%q, want sell", PoolPath(w1), PoolPath(w2))
+	}
+	if p2.Path(w1) != "" || p1.Path(w2) != "" || p2.Path(w2) != "sell" || p1.Path(w1) != "sell" {
+		t.Fatalf("per-pool Path cross-version check failed")
+	}
+	if _, err := PoolTemplateOf("deadbeef"); err == nil {
+		t.Fatal("unknown pool template hash accepted")
+	}
+	// Withdraw sighash and witness bind to each pool's own CMR & control block.
+	tx := transaction.NewTx(2)
+	tx.AddInput(transaction.NewTxInput(make([]byte, 32), 0))
+	tx.AddOutput(transaction.NewTxOutput(append([]byte{0x01}, p2.Base[:]...), []byte{0x01, 0, 0, 0, 0, 0, 0, 0x27, 0x10}, []byte{0x51}))
+	tr1, _ := p1.Derive()
+	tr2, _ := p2.Derive()
+	h1, err1 := SimSigAllHash([32]byte{1}, tx, []SpentCoin{ExplicitCoin(p1.Base, 10_000, tr1.ScriptPubKey)}, 0, p1.Tmpl().CMR, tr1.ControlBlock)
+	h2, err2 := SimSigAllHash([32]byte{1}, tx, []SpentCoin{ExplicitCoin(p2.Base, 10_000, tr2.ScriptPubKey)}, 0, p2.Tmpl().CMR, tr2.ControlBlock)
+	if err1 != nil || err2 != nil || h1 == h2 {
+		t.Fatalf("v1/v2 withdraw sighash: err1=%v err2=%v equal=%v", err1, err2, h1 == h2)
+	}
+	ww1, err1 := p1.WithdrawWitness([64]byte{1})
+	ww2, err2 := p2.WithdrawWitness([64]byte{1})
+	if err1 != nil || err2 != nil || p1.Path(ww1) != "withdraw" || p2.Path(ww2) != "withdraw" || p1.Path(ww2) != "" || p2.Path(ww1) != "" {
+		t.Fatalf("v1/v2 withdraw witness mismatch: %v %v", err1, err2)
+	}
+}
+
+func poolTemplateIsPinned(t *testing.T, tm *PoolTemplate, dir string) {
+	t.Helper()
+	var d struct {
+		Template     map[string]interface{} `json:"template"`
+		TemplateHash string                 `json:"template_hash"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(readJSONIn(t, dir, "descriptor.json", nil)))
+	dec.UseNumber()
+	if err := dec.Decode(&d); err != nil {
+		t.Fatal(err)
+	}
+	h := sha256.Sum256(canonical(t, d.Template))
+	if hex.EncodeToString(h[:]) != d.TemplateHash {
+		t.Fatalf("%s: descriptor.json's template hashes to %x, it says %s", dir, h, d.TemplateHash)
+	}
+	if d.TemplateHash != tm.TemplateHash {
+		t.Fatalf("%s: descriptor %s, fills.json %s", dir, d.TemplateHash, tm.TemplateHash)
+	}
+	if v, _ := d.Template["version"].(json.Number).Int64(); v != int64(tm.Version) || d.Template["name"] != "seqdex/pool" {
+		t.Fatalf("%s: template %v version %v", dir, d.Template["name"], d.Template["version"])
+	}
+	if got, err := PoolTemplateOf(strings.ToUpper(d.TemplateHash)); err != nil || got != tm {
+		t.Fatalf("%s: PoolTemplateOf %v %v", dir, got, err)
+	}
+	tree := d.Template["tree"].(map[string]interface{})["branch"].([]interface{})
+	cmr := tree[0].(map[string]interface{})["simplicity"].(map[string]interface{})["cmr"].(string)
+	if cmr != hex.EncodeToString(tm.CMR[:]) {
+		t.Fatalf("%s: descriptor root %s, fills.json %x", dir, cmr, tm.CMR)
 	}
 }
 
@@ -375,7 +462,7 @@ func TestBuildRound(t *testing.T) {
 
 // The vendored pool and round-order templates are the ones their PIN.json names.
 func TestPoolAndRoundOrderPin(t *testing.T) {
-	for _, dir := range []string{"seqdex_pool", "seqdex_round_order"} {
+	for _, dir := range []string{"seqdex_pool_2", "seqdex_pool", "seqdex_round_order"} {
 		pinned(t, dir)
 	}
 }
