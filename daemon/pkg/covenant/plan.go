@@ -2,6 +2,11 @@ package covenant
 
 import "fmt"
 
+// MaxInputIndex is the largest covenant input index k accepted by
+// OP_PUSHCURRENTINPUTINDEX (Sequentia MAX_SIZE = 0x02000000); its output slots
+// 2k and 2k+1 also stay well within Tapscript's 4-byte signed CScriptNum range.
+const MaxInputIndex = 0x02000000
+
 // FillPlan is the covenant-specific recipe a taker (or an always-online settler)
 // needs to assemble the permissionless FILL spend for one covenant input. The
 // caller supplies the ordinary tx scaffolding (its own payment/fee inputs, its
@@ -41,6 +46,9 @@ func (p *FillPlan) Witness() [][]byte {
 // remainder >= min_lot) so a plan that the interpreter would reject is caught
 // here rather than on broadcast.
 func (o Order) PlanFill(locked, filled uint64, k uint32) (*FillPlan, error) {
+	if k > MaxInputIndex {
+		return nil, fmt.Errorf("input index %d overflows output slot 2k+1", k)
+	}
 	if filled == 0 || filled > locked {
 		return nil, fmt.Errorf("filled %d out of range (locked %d)", filled, locked)
 	}

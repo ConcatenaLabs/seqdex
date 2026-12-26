@@ -171,14 +171,31 @@ func ReadRoundFill(o covenant.RoundOrder, sp *SpenderTx, locked uint64) (FillRea
 // ReadGatedFill reads what sp did to a gated order it spent, which held locked
 // atoms of asset A: a fill through the policy gate (the credit at 2k, a partial
 // fill's rest at 2k+1, at the order's own script), or anything else (the
-// keyless refund home, or a claw), which is no fill.
+// keyless refund home, or a claw), which is no fill. It matches the executed
+// fill leaf against both the current and pre-issuance-guard legacy trees so
+// historical partial fills are classified accurately across an upgrade.
 func ReadGatedFill(o covenant.GatedOrder, sp *SpenderTx, locked uint64) (FillReading, error) {
 	r := FillReading{Input: sp.Input}
 	t, err := o.Tree()
 	if err != nil {
 		return r, err
 	}
-	if !covenant.GatedFillPath(sp.Witness, o.PolicyX) {
+	legacy, err := o.LegacyTree()
+	if err != nil {
+		return r, err
+	}
+	w := sp.Witness
+	var spk []byte
+	if len(w) >= 3 {
+		switch leaf := w[len(w)-2]; {
+		case bytes.Equal(leaf, t.FillLeaf):
+			spk = t.ScriptPubKey
+		case bytes.Equal(leaf, legacy.FillLeaf):
+			spk = legacy.ScriptPubKey
+			r.Legacy = true
+		}
+	}
+	if spk == nil {
 		r.Refund = true
 		return r, nil
 	}
@@ -191,7 +208,7 @@ func ReadGatedFill(o covenant.GatedOrder, sp *SpenderTx, locked uint64) (FillRea
 	if 2*k+1 < uint64(len(outs)) {
 		at := outs[2*k+1]
 		fo := fillOutput(uint32(2*k+1), at)
-		if at.AssetExplicit && at.Asset == o.AssetA && bytes.Equal(at.Script, t.ScriptPubKey) {
+		if at.AssetExplicit && at.Asset == o.AssetA && bytes.Equal(at.Script, spk) {
 			r.Rest, r.Remainder, r.Partial = &fo, at.Value, true
 		} else {
 			r.Gap = &fo

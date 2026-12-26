@@ -154,7 +154,8 @@ half-signed swap is worthless, and the worst outcome is a session timeout.
 **Covenant resting orders (passive).** The maker locks the offered asset in one
 taproot UTXO with a NUMS internal key and a `{FILL, REFUND}` leaf tree; the FILL
 leaf bakes in the asset pair, price, payout program and minimum lot, enforced by
-the node's tapscript introspection opcodes. The relay only advertises the
+the node's tapscript introspection opcodes, and requires the covenant input to
+carry no asset issuance or reissuance (`OP_INSPECTINPUTISSUANCE`). The relay only advertises the
 outpoint (`CovenantTerms`); a taker re-derives the output key and verifies it
 against the chain, then spends the UTXO in a fill that pays the maker its pinned
 price. The order *is* the coin, so oversell is impossible and the maker can be
@@ -193,8 +194,8 @@ so any 64-bit amount and price fills, where the tapscript leaf must keep
 (the Go builder, the validator and the web wallet refuse such terms). Every spend's pruned program is a constant of
 the template, so Go builds each fill's witness with no compiler too; a refund
 needs the refund key's signature over the transaction's Simplicity
-`sig_all_hash`. A fill in the same layout costs more: 921 vB against 668 vB for
-a partial fill, 814 vB against 590 vB for a whole one (version 1: 917 and 811).
+`sig_all_hash`. A fill in the same layout costs more: 921 vB against 669 vB for
+a partial fill, 814 vB against 591 vB for a whole one (version 1: 917 and 811).
 
 Such an order rests in the book under its own settlement member,
 `SimplicityCovenantTerms` (`offer.proto`), its outpoint outside the signed

@@ -8,10 +8,11 @@
 //
 //   - FILL is permissionless (NO maker signature, zero witness data beyond
 //     [leaf, control_block]). It enforces, entirely from transaction
-//     introspection, that the covenant input at consensus index k credits the
-//     maker at output 2k (asset == B, spk == maker_prog, value >=
-//     ceil(filled*num/den)) and, for a partial fill, re-pays the remainder of
-//     asset A to the SAME covenant scriptPubKey at output 2k+1 (>= min_lot).
+//     introspection, that the covenant input carries no asset issuance or
+//     reissuance, and that at consensus index k it credits the maker at output
+//     2k (asset == B, spk == maker_prog, value >= ceil(filled*num/den)) and,
+//     for a partial fill, re-pays the remainder of asset A to the SAME
+//     covenant scriptPubKey at output 2k+1 (>= min_lot).
 //   - REFUND is <expiry> CLTV DROP <P_maker> CHECKSIG: the maker reclaims after
 //     the absolute-locktime expiry, a block height or (from 500,000,000) a
 //     median time past.
@@ -67,6 +68,7 @@ const (
 	opCheckLockTimeVerify       = 0xb1
 	opInspectInputValue         = 0xc9
 	opInspectInputScriptPubkey  = 0xca
+	opInspectInputIssuance      = 0xcc
 	opPushCurrentInputIndex     = 0xcd
 	opInspectOutputAsset        = 0xce
 	opInspectOutputValue        = 0xcf
@@ -165,14 +167,7 @@ func le8(n uint64) []byte {
 	return b[:]
 }
 
-// BuildFillLeaf returns the permissionless FILL tapscript for one resting order.
-//
-// assetA/assetB are 32-byte INTERNAL-order asset ids (the resting asset and the
-// payment asset), matching what OP_INSPECTOUTPUTASSET returns on-chain.
-// makerProg is the maker credit output's witness program (32 bytes for the v1
-// taproot payout this builder pins). required_B = ceil(filled*rateNum/rateDen);
-// minLot floors both `filled` and any remainder.
-func BuildFillLeaf(assetA, assetB [32]byte, rateNum, rateDen, minLot uint64, makerProg []byte, makerVer int) ([]byte, error) {
+func buildFillLeaf(assetA, assetB [32]byte, rateNum, rateDen, minLot uint64, makerProg []byte, makerVer int, guardIssuance bool) ([]byte, error) {
 	if rateNum < 1 || rateDen < 1 || minLot < 1 {
 		return nil, fmt.Errorf("rateNum, rateDen, minLot must be >= 1")
 	}
@@ -186,6 +181,13 @@ func BuildFillLeaf(assetA, assetB [32]byte, rateNum, rateDen, minLot uint64, mak
 		return nil, fmt.Errorf("makerProg must be 32 bytes for a v1 taproot payout (got %d)", len(makerProg))
 	}
 	s := &scriptBuilder{}
+
+	if guardIssuance {
+		// Refuse any asset issuance or reissuance on this covenant input:
+		// OP_INSPECTINPUTISSUANCE pushes empty bytes (OP_0) iff the input carries
+		// no issuance, and ends with a 32-byte blinding nonce when it does.
+		s.ops(opPushCurrentInputIndex, opInspectInputIssuance, op0, opEqualVerify)
+	}
 
 	// locked = this covenant input's own value (must be explicit).
 	s.ops(opPushCurrentInputIndex, opInspectInputValue) // [locked8, prefix]
@@ -253,6 +255,25 @@ func BuildFillLeaf(assetA, assetB [32]byte, rateNum, rateDen, minLot uint64, mak
 	s.ops(opInspectOutputValue, op1, opEqualVerify)
 	s.ops(opSwap, opGreaterThanOrEqual64)
 	return s.b, nil
+}
+
+// BuildFillLeaf returns the permissionless FILL tapscript for one resting order.
+//
+// assetA/assetB are 32-byte INTERNAL-order asset ids (the resting asset and the
+// payment asset), matching what OP_INSPECTOUTPUTASSET returns on-chain.
+// makerProg is the maker credit output's witness program (32 bytes for the v1
+// taproot payout this builder pins). required_B = ceil(filled*rateNum/rateDen);
+// minLot floors both `filled` and any remainder.
+func BuildFillLeaf(assetA, assetB [32]byte, rateNum, rateDen, minLot uint64, makerProg []byte, makerVer int) ([]byte, error) {
+	return buildFillLeaf(assetA, assetB, rateNum, rateDen, minLot, makerProg, makerVer, true)
+}
+
+// BuildLegacyFillLeaf returns the pre-issuance-guard FILL tapscript (without
+// the leading OP_INSPECTINPUTISSUANCE check), solely for refunding or
+// recovering orders already funded under that leaf. Every new order uses
+// BuildFillLeaf.
+func BuildLegacyFillLeaf(assetA, assetB [32]byte, rateNum, rateDen, minLot uint64, makerProg []byte, makerVer int) ([]byte, error) {
+	return buildFillLeaf(assetA, assetB, rateNum, rateDen, minLot, makerProg, makerVer, false)
 }
 
 // BuildRefundLeaf returns the REFUND tapscript: absolute-CLTV reclaim by the

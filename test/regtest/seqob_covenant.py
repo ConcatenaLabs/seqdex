@@ -23,6 +23,10 @@ Design points enforced by the FILL leaf (see
 docs/simplicity-dex-covenant-offers-design.md, sections 1-2, and
 section 6 of DESIGN.md in the openamp repository):
 
+  * No issuance on the covenant input. On Sequentia, spending an explicit
+    reissuance token authorizes reissuance of the underlying asset; the leaf
+    checks OP_PUSHCURRENTINPUTINDEX OP_INSPECTINPUTISSUANCE OP_0 OP_EQUALVERIFY
+    so no filler can attach a reissuance or new issuance to the order input.
   * Explicit-only. Every introspected asset/value prefix must be 0x01. A blinded
     (confidential) credit output the covenant cannot read is rejected.
   * Input-bound output map (anti-aliasing). The covenant input at consensus index
@@ -54,10 +58,11 @@ below it (u256 jets would lift it, unnecessary here).
 import seqob_env  # noqa: F401  (puts the node's test_framework on sys.path)
 from test_framework.script import (
     CScript, taproot_construct,
-    OP_1, OP_1ADD, OP_ADD, OP_CHECKLOCKTIMEVERIFY, OP_CHECKSIG, OP_DROP, OP_DUP,
+    OP_0, OP_1, OP_1ADD, OP_ADD, OP_CHECKLOCKTIMEVERIFY, OP_CHECKSIG, OP_DROP, OP_DUP,
     OP_ELSE, OP_ENDIF, OP_EQUAL, OP_EQUALVERIFY, OP_IF, OP_LESSTHAN, OP_NIP,
     OP_ROT, OP_SWAP, OP_VERIFY,
-    OP_INSPECTINPUTVALUE, OP_INSPECTINPUTSCRIPTPUBKEY, OP_PUSHCURRENTINPUTINDEX,
+    OP_INSPECTINPUTVALUE, OP_INSPECTINPUTSCRIPTPUBKEY, OP_INSPECTINPUTISSUANCE,
+    OP_PUSHCURRENTINPUTINDEX,
     OP_INSPECTOUTPUTASSET, OP_INSPECTOUTPUTVALUE, OP_INSPECTOUTPUTSCRIPTPUBKEY,
     OP_INSPECTNUMOUTPUTS,
     OP_ADD64, OP_SUB64, OP_MUL64, OP_DIV64, OP_GREATERTHANOREQUAL64,
@@ -100,6 +105,9 @@ def build_fill_leaf(asset_a, asset_b, rate_num, rate_den, maker_prog, min_lot,
     assert maker_ver == 1, "this builder pins a v1 taproot maker payout"
 
     s = []
+    # ---- refuse any issuance or reissuance on this covenant input ----
+    s += [OP_PUSHCURRENTINPUTINDEX, OP_INSPECTINPUTISSUANCE, OP_0, OP_EQUALVERIFY]
+
     # ---- locked = this covenant input's own value (must be explicit) ----
     s += [OP_PUSHCURRENTINPUTINDEX, OP_INSPECTINPUTVALUE]   # [locked8, prefix]
     s += [OP_1, OP_EQUALVERIFY]                             # [locked8]

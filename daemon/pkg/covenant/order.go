@@ -78,12 +78,26 @@ func DefaultOrder(assetA, assetB [32]byte, rateNum, rateDen, minLot uint64, make
 // leaf order [fill, refund], TapBranch over the two leaf hashes sorted
 // ascending, TapTweak/elements over (internal_key || root).
 func (o Order) Derive() (*Taptree, error) {
-	if o.InternalKey == ([32]byte{}) {
-		o.InternalKey = NUMS
-	}
 	fill, err := BuildFillLeaf(o.AssetA, o.AssetB, o.RateNum, o.RateDen, o.MinLot, o.MakerProg, o.MakerVer)
 	if err != nil {
 		return nil, err
+	}
+	return o.deriveWithFill(fill)
+}
+
+// DeriveLegacy builds the pre-issuance-guard {FILL, REFUND} taptree solely for
+// refunding or recovering orders already funded under that leaf.
+func (o Order) DeriveLegacy() (*Taptree, error) {
+	fill, err := BuildLegacyFillLeaf(o.AssetA, o.AssetB, o.RateNum, o.RateDen, o.MinLot, o.MakerProg, o.MakerVer)
+	if err != nil {
+		return nil, err
+	}
+	return o.deriveWithFill(fill)
+}
+
+func (o Order) deriveWithFill(fill []byte) (*Taptree, error) {
+	if o.InternalKey == ([32]byte{}) {
+		o.InternalKey = NUMS
 	}
 	refund, err := BuildRefundLeaf(o.ExpiryLocktime, o.MakerX)
 	if err != nil {
@@ -124,6 +138,17 @@ func (t *Taptree) ControlBlock(internalKey [32]byte) []byte {
 	cb = append(cb, byte(leafVersion)+t.Negflag)
 	cb = append(cb, internalKey[:]...)
 	cb = append(cb, t.FillMerkleBranch...)
+	return cb
+}
+
+// RefundControlBlock returns the taproot control block for a REFUND
+// script-path spend: (leaf_version | parity) || internal_key || fill_leaf_hash.
+// 65 bytes for the two-leaf tree.
+func (t *Taptree) RefundControlBlock(internalKey [32]byte) []byte {
+	cb := make([]byte, 0, 1+32+32)
+	cb = append(cb, byte(leafVersion)+t.Negflag)
+	cb = append(cb, internalKey[:]...)
+	cb = append(cb, t.FillLeafHash[:]...)
 	return cb
 }
 

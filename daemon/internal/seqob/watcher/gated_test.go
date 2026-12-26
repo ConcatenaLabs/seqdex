@@ -54,6 +54,226 @@ func TestReadGatedFill(t *testing.T) {
 	if err != nil || exp.MinLot != 10 || !strings.EqualFold(exp.OrderSPKHex, hexOf(tr.ScriptPubKey)) {
 		t.Fatalf("expect: %v %+v", err, exp)
 	}
+
+	// Historical legacy fills (pre-issuance-guard leaf) are still classified
+	// accurately rather than dropped as refunds or miscounted as whole fills.
+	legacyTr, err := o.LegacyTree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyOuts := []covenant.Output{
+		covenant.Explicit(o.AssetB, 200_000, append([]byte{0x51, 0x20}, o.MakerProg...)),
+		covenant.Explicit(o.AssetA, 400, legacyTr.ScriptPubKey),
+	}
+	legacyFill := [][]byte{make([]byte, 64), legacyTr.FillLeaf, legacyTr.FillControl}
+	lr, err := ReadGatedFill(o, &SpenderTx{Txid: "t-leg", Witness: legacyFill, Outputs: legacyOuts}, 600)
+	if err != nil || lr.Refund || !lr.Legacy || !lr.Partial || lr.Filled != 200 || lr.Remainder != 400 {
+		t.Fatalf("legacy gated partial fill: %v %+v", err, lr)
+	}
+
+	plain := covenant.DefaultOrder(o.AssetA, o.AssetB, o.RateNum, o.RateDen, o.MinLot, o.MakerProg, int64(o.Expiry), o.PolicyX)
+	legacyPlain, err := plain.DeriveLegacy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainOuts := []covenant.Output{
+		covenant.Explicit(o.AssetB, 200_000, append([]byte{0x51, 0x20}, o.MakerProg...)),
+		covenant.Explicit(o.AssetA, 400, legacyPlain.ScriptPubKey),
+	}
+	pr, err := ReadFill(plain, &SpenderTx{Txid: "t-plain-leg", Witness: legacyPlain.FillWitness(covenant.NUMS), Outputs: plainOuts}, 600)
+	if err != nil || pr.Refund || !pr.Legacy || !pr.Partial || pr.Filled != 200 || pr.Remainder != 400 {
+		t.Fatalf("legacy plain partial fill: %v %+v", err, pr)
+	}
+}
+
+// A clawback spend when IssuerX == PolicyX shares the <PolicyX> OP_CHECKSIGVERIFY
+// prefix with the gated fill leaf, so exact leaf matching is required to classify
+// it as a non-fill (Refund) rather than a fill.
+func TestReadGatedFillSameKeyClawNotFill(t *testing.T) {
+	gt := gatedTerms()
+	gt.IssuerX = append([]byte(nil), gt.PolicyX...) // IssuerX == PolicyX
+	o, err := offer.GatedOrderOf(gt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := o.Tree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !covenant.GatedFillPath([][]byte{make([]byte, 64), make([]byte, 64), tr.ClawLeaf, tr.FillControl}, o.PolicyX) {
+		t.Fatal("precondition: same-key ClawLeaf shares GatedFillPrefix")
+	}
+	outs := []covenant.Output{
+		covenant.Explicit(o.AssetB, 100_000, append([]byte{0x51, 0x20}, o.MakerProg...)),
+		covenant.Explicit(o.AssetA, 400, tr.ScriptPubKey),
+	}
+	clawWitness := [][]byte{make([]byte, 64), make([]byte, 64), tr.ClawLeaf, tr.FillControl}
+	r, err := ReadGatedFill(o, &SpenderTx{Txid: "t-claw", Witness: clawWitness, Outputs: outs}, 500)
+	if err != nil {
+		t.Fatalf("ReadGatedFill on same-key clawback: %v", err)
+	}
+	if !r.Refund || r.Filled != 0 || r.Partial {
+		t.Fatalf("same-key clawback misclassified as fill: %+v", r)
+	}
+}
+
+// A pre-upgrade legacy partial fill (both gated and plain covenant) must record
+// the historical fill event without repointing the deprecated unguarded remainder
+// onto the live book, and retire cleanly via RemoveFilled once final (never
+// trapping in HoldGhost).
+func TestWatcherLegacyPartialFillRetiresWithoutRepointOrHoldGhost(t *testing.T) {
+	checkNoRepointOrHoldGhost := func(t *testing.T, ops []string) {
+		t.Helper()
+		for _, op := range ops {
+			if op == "repoint" || op == "holdghost" {
+				t.Fatalf("unexpected %q in watcher ops %v", op, ops)
+			}
+		}
+	}
+
+	t.Run("legacy-gated-partial-fill", func(t *testing.T) {
+		gt := gatedTerms()
+		o, err := offer.GatedOrderOf(gt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacyTr, err := o.LegacyTree()
+		if err != nil {
+			t.Fatal(err)
+		}
+		off := &seqobv1.Offer{
+			OfferId: "G-leg", MakerPubkey: "m", MinAnchorDepth: 1,
+			Pair:       &seqobv1.AssetPair{BaseAsset: "A", QuoteAsset: "B"},
+			Settlement: &seqobv1.Offer_GatedOrder{GatedOrder: gt},
+		}
+		key := offerstore.Key{MakerPubkey: "m", OfferID: "G-leg"}
+		spendTx := strings.Repeat("cc", 32)
+		outs := []covenant.Output{
+			covenant.Explicit(o.AssetB, 200_000, append([]byte{0x51, 0x20}, o.MakerProg...)),
+			covenant.Explicit(o.AssetA, 400, legacyTr.ScriptPubKey),
+		}
+		fc := newFakeChain()
+		fc.height = 100
+		fc.anchor = AnchorTip{Anchored: true, Height: 100, Status: "ok"}
+		fc.states[gt.CovenantTxid+":0"] = CovState{
+			Unspent: false, SpenderTxid: spendTx, SpenderConfirmed: true,
+			Spender: &SpenderTx{
+				Txid: spendTx, Input: 0, PrevValue: 600,
+				Witness: [][]byte{make([]byte, 64), legacyTr.FillLeaf, legacyTr.FillControl},
+				Outputs: outs,
+			},
+		}
+		// Pass 1: confirmed at anchor height 100 (depth 0 < required 1).
+		fc.txs[spendTx] = TxStatus{InChain: true, Block: "b1", Height: 100, CertPresent: true, Certified: true, BlockAnchor: 100}
+
+		book := newFakeBook(CovEntry{Key: key, Offer: off, Gated: gt, Active: 600})
+		w := New(mtpChain{fc, int64(gt.Expiry) - 86400}, book, nil)
+
+		if _, err := w.ReconcileOnce(); err != nil {
+			t.Fatalf("pass 1: %v", err)
+		}
+		fills := book.fillsOf("G-leg")
+		if len(fills) != 1 || fills[0].Filled != 200 || fills[0].Remainder != 400 || fills[0].Rest == nil || fills[0].State != offerstore.FillConfirmed {
+			t.Fatalf("pass 1 fills = %+v", fills)
+		}
+		if e, ok := book.entry("G-leg"); !ok || e.Active != 0 {
+			t.Fatalf("pass 1 entry = %+v (ok=%v), want held with Active=0", e, ok)
+		}
+		checkNoRepointOrHoldGhost(t, book.ops("G-leg"))
+
+		// Pass 2: anchor advances to 101 (depth 1 == required 1 -> final).
+		fc.anchor = AnchorTip{Anchored: true, Height: 102, Status: "ok"}
+		if _, err := w.ReconcileOnce(); err != nil {
+			t.Fatalf("pass 2: %v", err)
+		}
+		fills = book.fillsOf("G-leg")
+		if len(fills) != 1 || fills[0].State != offerstore.FillFinal {
+			t.Fatalf("pass 2 fills = %+v, want single FillFinal", fills)
+		}
+		if _, ok := book.entry("G-leg"); ok {
+			t.Fatal("pass 2: legacy gated order still in book after final spend")
+		}
+		ops := book.ops("G-leg")
+		checkNoRepointOrHoldGhost(t, ops)
+		if ops[len(ops)-1] != "filled" {
+			t.Fatalf("pass 2 ops = %v, want terminal RemoveFilled ('filled')", ops)
+		}
+	})
+
+	t.Run("legacy-plain-partial-fill", func(t *testing.T) {
+		ct := &seqobv1.CovenantTerms{
+			CovenantTxid: strings.Repeat("de", 32), CovenantVout: 0,
+			AssetA: strings.Repeat("0a", 32), AssetB: strings.Repeat("0b", 32),
+			RateNum: 1000, RateDen: 1, MinLot: 10,
+			MakerProg: bytes.Repeat([]byte{0xc3}, 32), MakerProgVer: 1,
+			ExpiryLocktime: 1000, MakerX: bytes.Repeat([]byte{0x02}, 32),
+			InternalKey: covenant.NUMS[:],
+		}
+		var aA, aB, mx [32]byte
+		copy(aA[:], bytes.Repeat([]byte{0x0a}, 32))
+		copy(aB[:], bytes.Repeat([]byte{0x0b}, 32))
+		copy(mx[:], bytes.Repeat([]byte{0x02}, 32))
+		plain := covenant.DefaultOrder(aA, aB, 1000, 1, 10, bytes.Repeat([]byte{0xc3}, 32), 1000, mx)
+		legacyTap, err := plain.DeriveLegacy()
+		if err != nil {
+			t.Fatal(err)
+		}
+		off := &seqobv1.Offer{
+			OfferId: "P-leg", MakerPubkey: "m", MinAnchorDepth: 1,
+			Pair:       &seqobv1.AssetPair{BaseAsset: "A", QuoteAsset: "B"},
+			Settlement: &seqobv1.Offer_Covenant{Covenant: ct},
+		}
+		key := offerstore.Key{MakerPubkey: "m", OfferID: "P-leg"}
+		spendTx := strings.Repeat("dd", 32)
+		outs := []covenant.Output{
+			covenant.Explicit(plain.AssetB, 200_000, append([]byte{0x51, 0x20}, plain.MakerProg...)),
+			covenant.Explicit(plain.AssetA, 400, legacyTap.ScriptPubKey),
+		}
+		fc := newFakeChain()
+		fc.height = 100
+		fc.anchor = AnchorTip{Anchored: true, Height: 100, Status: "ok"}
+		fc.states[ct.CovenantTxid+":0"] = CovState{
+			Unspent: false, SpenderTxid: spendTx, SpenderConfirmed: true,
+			Spender: &SpenderTx{
+				Txid: spendTx, Input: 0, PrevValue: 600,
+				Witness: legacyTap.FillWitness(covenant.NUMS),
+				Outputs: outs,
+			},
+		}
+		fc.txs[spendTx] = TxStatus{InChain: true, Block: "b1", Height: 100, CertPresent: true, Certified: true, BlockAnchor: 100}
+
+		book := newFakeBook(CovEntry{Key: key, Offer: off, Terms: ct, Active: 600})
+		w := New(fc, book, nil)
+
+		if _, err := w.ReconcileOnce(); err != nil {
+			t.Fatalf("pass 1: %v", err)
+		}
+		fills := book.fillsOf("P-leg")
+		if len(fills) != 1 || fills[0].Filled != 200 || fills[0].Remainder != 400 || fills[0].Rest == nil || fills[0].State != offerstore.FillConfirmed {
+			t.Fatalf("pass 1 fills = %+v", fills)
+		}
+		if e, ok := book.entry("P-leg"); !ok || e.Active != 0 {
+			t.Fatalf("pass 1 entry = %+v (ok=%v), want held with Active=0", e, ok)
+		}
+		checkNoRepointOrHoldGhost(t, book.ops("P-leg"))
+
+		fc.anchor = AnchorTip{Anchored: true, Height: 102, Status: "ok"}
+		if _, err := w.ReconcileOnce(); err != nil {
+			t.Fatalf("pass 2: %v", err)
+		}
+		fills = book.fillsOf("P-leg")
+		if len(fills) != 1 || fills[0].State != offerstore.FillFinal {
+			t.Fatalf("pass 2 fills = %+v, want single FillFinal", fills)
+		}
+		if _, ok := book.entry("P-leg"); ok {
+			t.Fatal("pass 2: legacy plain order still in book after final spend")
+		}
+		ops := book.ops("P-leg")
+		checkNoRepointOrHoldGhost(t, ops)
+		if ops[len(ops)-1] != "filled" {
+			t.Fatalf("pass 2 ops = %v, want terminal RemoveFilled ('filled')", ops)
+		}
+	})
 }
 
 func hexOf(b []byte) string {

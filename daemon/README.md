@@ -630,17 +630,20 @@ risk is its own fronted inventory, bounded by the per-offer 0-conf cap.
 
 ### `cmd/seqob-covenant`: the covenant builder CLI
 
-`derive` prints a resting order's leaves, merkle data, output key and
-scriptPubKey, and refuses a `rate_num`, `rate_den` or `min_lot` of 2^63 or
+`derive` prints a resting order's leaves, merkle data, output key,
+scriptPubKey, and both fill and refund control blocks (`-legacy` derives the
+pre-issuance-guard tree for refunding existing orders), and refuses a
+`rate_num`, `rate_den` or `min_lot` of 2^63 or
 more: the FILL leaf's signed 64-bit opcodes would read it as negative and fill
 the order for any credit (the relay's validator refuses it too, and an order
 that needs such a term is a Simplicity order, `simderive`); `fill` prints the permissionless FILL spend of an order at input
 `k` (credit index `2k`, remainder index `2k+1`, witness, control block);
 `filltx` lays out a transaction filling several orders, order `k` at input
-`k`, from a JSON spec on stdin, and runs every order's leaf over it; `check`
-judges a transaction as an order's FILL leaf at input `k` would, reading the
-raw transaction with `covenant.ReadOutputs` rather than go-elements, which
-cannot read a Sequentia asset issuance (an Arca round issues its batch token). The scripts
+`k`, from a JSON spec on stdin, and runs every order's leaf over it; `check` judges a transaction as an order's FILL leaf at input `k` would
+(`covenant.CheckFillTx`, reading the raw transaction with `covenant.ReadTx`
+rather than go-elements, which cannot read a Sequentia asset issuance, and
+enforcing that input `k` carries no asset issuance alongside the output
+layout). The scripts
 are byte-identical to the Python builder in `../test/regtest`, pinned by
 `pkg/covenant/leaf_test.go`; the multi-order layout is pinned by
 `pkg/covenant/testdata/fill_vectors.json`, which the web wallet's

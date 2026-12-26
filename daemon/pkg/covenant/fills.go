@@ -121,10 +121,28 @@ type Checked struct {
 	Credited       uint64 // what output 2k pays the maker (>= Required)
 }
 
-// CheckFill judges outs as the FILL leaf of this order spent at input k, the
-// order's output holding locked atoms of asset A. It returns nil error exactly
-// when the leaf's script succeeds, and otherwise names the step that fails,
-// in the leaf's own order:
+// CheckFillTx judges a raw serialized Sequentia transaction as the FILL leaf
+// of this order spent at input k, including the leaf's no-issuance rule on
+// input k.
+func (o Order) CheckFillTx(raw []byte, k uint32, locked uint64) (*Checked, error) {
+	inIssuance, outs, err := ReadTx(raw)
+	if err != nil {
+		return nil, err
+	}
+	if uint64(k) >= uint64(len(inIssuance)) {
+		return nil, fmt.Errorf("no input %d in transaction (%d inputs)", k, len(inIssuance))
+	}
+	if inIssuance[k] {
+		return nil, fmt.Errorf("input %d carries an asset issuance, which the FILL leaf refuses", k)
+	}
+	return o.CheckFill(outs, k, locked)
+}
+
+// CheckFill judges the output layout outs as the FILL leaf of this order spent
+// at input k, assuming the caller has verified the coin holds locked atoms of
+// asset A explicitly and carries no issuance on input k (raw-transaction
+// callers should use CheckFillTx, which also checks input k's issuance flag).
+// It names the step that fails, in the leaf's own order:
 //
 //   - at 2k+1, when that output exists: its asset must be explicit; in asset A
 //     it is the remainder, which must pay the order's own script, show its
@@ -134,6 +152,12 @@ type Checked struct {
 //   - output 2k must exist, hold asset B explicitly, pay OP_1 <maker_prog>,
 //     and show a value of at least the ceiling price.
 func (o Order) CheckFill(outs []Output, k uint32, locked uint64) (*Checked, error) {
+	if k > MaxInputIndex {
+		return nil, fmt.Errorf("input index %d overflows output slot 2k+1", k)
+	}
+	if locked > MaxLeafProduct {
+		return nil, fmt.Errorf("locked %d exceeds the leaf's signed 64-bit arithmetic bound (%d)", locked, uint64(MaxLeafProduct))
+	}
 	tap, err := o.Derive()
 	if err != nil {
 		return nil, err
@@ -151,6 +175,9 @@ func (o Order) CheckFill(outs []Output, k uint32, locked uint64) (*Checked, erro
 			}
 			if !r.ValueExplicit {
 				return nil, fmt.Errorf("output %d rests the order again but hides its value", ri)
+			}
+			if r.Value > MaxLeafProduct {
+				return nil, fmt.Errorf("output %d remainder %d exceeds the leaf's signed 64-bit arithmetic bound (%d)", ri, r.Value, uint64(MaxLeafProduct))
 			}
 			if r.Value < o.MinLot {
 				return nil, fmt.Errorf("output %d rests %d atoms again, below min_lot %d", ri, r.Value, o.MinLot)
@@ -180,6 +207,9 @@ func (o Order) CheckFill(outs []Output, k uint32, locked uint64) (*Checked, erro
 	}
 	if !cr.ValueExplicit {
 		return nil, fmt.Errorf("output %d hides the maker's credit", ci)
+	}
+	if cr.Value > MaxLeafProduct {
+		return nil, fmt.Errorf("output %d credit %d exceeds the leaf's signed 64-bit arithmetic bound (%d)", ci, cr.Value, uint64(MaxLeafProduct))
 	}
 	if cr.Value < c.Required {
 		return nil, fmt.Errorf("output %d credits the maker %d atoms, below the ceiling price %d", ci, cr.Value, c.Required)
