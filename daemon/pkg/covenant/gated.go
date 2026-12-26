@@ -65,6 +65,16 @@ func (g GatedOrder) Tree() (*GatedTree, error) {
 	return GatedTreeFromFill(g.PolicyX, fill, g.IssuerX, g.Expiry, g.MakerEnclave, g.AssetA)
 }
 
+// LegacyTree builds the order using BuildLegacyFillLeaf, solely for refunding
+// or recovering gated orders already funded under that leaf.
+func (g GatedOrder) LegacyTree() (*GatedTree, error) {
+	fill, err := BuildLegacyFillLeaf(g.AssetA, g.AssetB, g.RateNum, g.RateDen, g.MinLot, g.MakerProg, 1)
+	if err != nil {
+		return nil, err
+	}
+	return GatedTreeFromFill(g.PolicyX, fill, g.IssuerX, g.Expiry, g.MakerEnclave, g.AssetA)
+}
+
 // LegacyRefundTree builds the pre-upgrade order without the refund leaf's
 // input-issuance guard, using the current fill covenant. Named separately from
 // LegacyTree (legacy fill leaf) to avoid ambiguity; prefer RecoveryTrees()
@@ -87,12 +97,9 @@ func (g GatedOrder) RecoveryTrees() ([]*GatedTree, error) {
 	if err != nil {
 		return nil, err
 	}
-	guard := []byte{opPushCurrentInputIndex, opRefundInspectInputIssuance, op0, opEqualVerify}
-	var altFill []byte
-	if bytes.HasPrefix(fill, guard) {
-		altFill = append([]byte(nil), fill[len(guard):]...)
-	} else {
-		altFill = append(append([]byte(nil), guard...), fill...)
+	legacyFill, err := BuildLegacyFillLeaf(g.AssetA, g.AssetB, g.RateNum, g.RateDen, g.MinLot, g.MakerProg, 1)
+	if err != nil {
+		return nil, err
 	}
 	specs := []struct {
 		fill          []byte
@@ -100,8 +107,8 @@ func (g GatedOrder) RecoveryTrees() ([]*GatedTree, error) {
 	}{
 		{fill, true},
 		{fill, false},
-		{altFill, false},
-		{altFill, true},
+		{legacyFill, false},
+		{legacyFill, true},
 	}
 	var out []*GatedTree
 	seen := make(map[string]bool, len(specs))

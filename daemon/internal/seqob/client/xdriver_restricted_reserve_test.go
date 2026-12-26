@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -610,4 +611,157 @@ func TestRunTakerRestrictedSellChecksAndReleasesBeforeTermsRequest(t *testing.T)
 	if n.lockedCount() != 0 {
 		t.Fatalf("locked wallet coins after taker abort = %d, want 0", n.lockedCount())
 	}
+}
+
+func TestRestrictedSwapRefusesPotNotCoveringClaimFee(t *testing.T) {
+	// Rate is 1:1 with RFA and RfaPerVb=2, so a 500-vB claim costs 1000 atoms.
+	// Any pot <= 1000 must be refused before locking funds or sending terms.
+	for _, pot := range []uint64{500, 1000} {
+		t.Run(fmt.Sprintf("taker_buy_pot_%d", pot), func(t *testing.T) {
+			n, party := newRestrictedTestParty(t)
+			_, tc := restrictedTestCrypters(t)
+			r := newTestRestrictedSwap(party, tc, n.potAssetHex)
+			r.Ops = noOps{}
+			r.PotAmount = pot
+			secret := make([]byte, 32)
+			refundKey, err := xchain.NewKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			sent := 0
+			_, err = RunTakerRestrictedBuy(r, n.sellerAID, secret, refundKey, func([]byte) error {
+				sent++
+				return nil
+			}, func(time.Duration) ([]byte, error) {
+				t.Fatal("recv must not be called when pot cannot pay claim fee")
+				return nil, nil
+			})
+			if !errors.Is(err, ErrXcBadTerms) || !strings.Contains(err.Error(), "does not fit in the pot") {
+				t.Fatalf("RunTakerRestrictedBuy(pot=%d) err = %v, want does not fit in the pot", pot, err)
+			}
+			if sent != 0 {
+				t.Fatalf("taker buy sent %d messages despite undersized pot", sent)
+			}
+		})
+
+		t.Run(fmt.Sprintf("taker_sell_pot_%d", pot), func(t *testing.T) {
+			n, party := newRestrictedTestParty(t)
+			n.addEnclave(strings.Repeat("52", 32), 0, 100)
+			n.addWallet(strings.Repeat("62", 32), 0, 50000)
+			_, tc := restrictedTestCrypters(t)
+			r := newTestRestrictedSwap(party, tc, n.potAssetHex)
+			r.Ops = noOps{}
+			r.PotAmount = pot
+			sent := 0
+			updates := 0
+			r.OnUpdate = func(*RestrictedResult) { updates++ }
+			_, err := RunTakerRestrictedSell(r, n.buyerAID, func([]byte) error {
+				sent++
+				return nil
+			}, func(time.Duration) ([]byte, error) {
+				t.Fatal("recv must not be called when pot cannot pay claim fee")
+				return nil, nil
+			})
+			if !errors.Is(err, ErrXcBadTerms) || !strings.Contains(err.Error(), "does not fit in the pot") {
+				t.Fatalf("RunTakerRestrictedSell(pot=%d) err = %v, want does not fit in the pot", pot, err)
+			}
+			if sent != 0 || updates != 0 || n.lockedCount() != 0 || n.lockCalls != 0 {
+				t.Fatalf("sent=%d updates=%d locked=%d, want 0/0/0", sent, updates, n.lockedCount())
+			}
+		})
+
+		t.Run(fmt.Sprintf("maker_sell_pot_%d", pot), func(t *testing.T) {
+			n, party := newRestrictedTestParty(t)
+			n.addEnclave(strings.Repeat("53", 32), 0, 100)
+			n.addWallet(strings.Repeat("63", 32), 0, 50000)
+			mc, tc := restrictedTestCrypters(t)
+			r := newTestRestrictedSwap(party, mc, n.potAssetHex)
+			r.PotAmount = pot
+			in := make(chan []byte, 1)
+			out := make(chan []byte, 2)
+			reqBytes, err := (&XcMsg{Type: XcTermsRequest, TakerAID: n.buyerAID}).Seal(tc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			in <- reqBytes
+			_, err = RunMakerRestrictedSell(r, nil, in, func(b []byte) error { out <- b; return nil })
+			if !errors.Is(err, ErrXcBadTerms) || !strings.Contains(err.Error(), "does not fit in the pot") {
+				t.Fatalf("RunMakerRestrictedSell(pot=%d) err = %v, want does not fit in the pot", pot, err)
+			}
+			if n.lockedCount() != 0 || n.lockCalls != 0 {
+				t.Fatalf("locked=%d lockCalls=%d, want 0/0", n.lockedCount(), n.lockCalls)
+			}
+			select {
+			case raw := <-out:
+				msg, oerr := OpenXcMsg(raw, tc)
+				if oerr != nil || msg.Type != XcFail || msg.Code != "unavailable" {
+					t.Fatalf("expected XcFail(unavailable) to taker, got %+v (err=%v)", msg, oerr)
+				}
+			default:
+				t.Fatal("maker sell did not send XcFail to taker")
+			}
+		})
+
+		t.Run(fmt.Sprintf("maker_buy_pot_%d", pot), func(t *testing.T) {
+			n, party := newRestrictedTestParty(t)
+			mc, tc := restrictedTestCrypters(t)
+			r := newTestRestrictedSwap(party, mc, n.potAssetHex)
+			r.PotAmount = pot
+			in := make(chan []byte, 1)
+			out := make(chan []byte, 2)
+			claimKey, err := xchain.NewKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			reqBytes, err := (&XcMsg{
+				Type:             XcTermsRequest,
+				TakerAID:         n.buyerAID,
+				TakerBtcClaimPub: hex.EncodeToString(claimKey.PubKey()),
+			}).Seal(tc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			in <- reqBytes
+			_, err = RunMakerRestrictedBuy(r, nil, in, func(b []byte) error { out <- b; return nil })
+			if !errors.Is(err, ErrXcBadTerms) || !strings.Contains(err.Error(), "does not fit in the pot") {
+				t.Fatalf("RunMakerRestrictedBuy(pot=%d) err = %v, want does not fit in the pot", pot, err)
+			}
+			select {
+			case raw := <-out:
+				msg, oerr := OpenXcMsg(raw, tc)
+				if oerr != nil || msg.Type != XcFail || msg.Code != "unavailable" {
+					t.Fatalf("expected XcFail(unavailable) to taker, got %+v (err=%v)", msg, oerr)
+				}
+			default:
+				t.Fatal("maker buy did not send XcFail to taker")
+			}
+		})
+	}
+
+	// Boundary: pot == claimFee + 1 (1001) passes checkPotCoversClaim and proceeds to send terms request.
+	t.Run("taker_buy_pot_1001_passes", func(t *testing.T) {
+		n, party := newRestrictedTestParty(t)
+		_, tc := restrictedTestCrypters(t)
+		r := newTestRestrictedSwap(party, tc, n.potAssetHex)
+		r.Ops = noOps{}
+		r.PotAmount = 1001
+		secret := make([]byte, 32)
+		refundKey, err := xchain.NewKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		sent := 0
+		_, err = RunTakerRestrictedBuy(r, n.sellerAID, secret, refundKey, func([]byte) error {
+			sent++
+			return nil
+		}, func(time.Duration) ([]byte, error) {
+			return nil, fmt.Errorf("stop after terms request")
+		})
+		if err == nil || !strings.Contains(err.Error(), "stop after terms request") {
+			t.Fatalf("RunTakerRestrictedBuy(pot=1001) err = %v, want stop after terms request", err)
+		}
+		if sent != 1 {
+			t.Fatalf("sent = %d, want 1", sent)
+		}
+	})
 }

@@ -211,6 +211,112 @@ func TestRefundGatedUsesReserveWhenFeeAssetAccepted(t *testing.T) {
 	}
 }
 
+func TestRefundGatedLegacyFillLeaf(t *testing.T) {
+	fx := newGatedRefundFixture(t)
+	defer fx.cleanup()
+
+	legacyTree, err := fx.placed.Order.LegacyTree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(legacyTree.ScriptPubKey, fx.tree.ScriptPubKey) {
+		t.Fatal("legacy gated tree must have a distinct scriptPubKey")
+	}
+	// Replace the chain coin with one funded under the pre-upgrade legacy tree.
+	fx.node.addChainUTXO(Coin{
+		Txid:   fx.placed.Txid,
+		Vout:   fx.placed.Vout,
+		Asset:  fx.placed.Order.AssetA,
+		Value:  600,
+		Script: legacyTree.ScriptPubKey,
+	})
+	fx.node.labels["fee"] = fx.feeAssetHex
+	fx.node.rates["fee"] = 100_000_000
+
+	txid, err := fx.party.RefundGated(fx.placed)
+	if err != nil {
+		t.Fatalf("RefundGated on legacy gated order failed: %v", err)
+	}
+	if txid == "" || len(fx.node.broadcastTxs) != 1 {
+		t.Fatalf("expected 1 broadcast tx, got txid=%q broadcasts=%d", txid, len(fx.node.broadcastTxs))
+	}
+	tx := fx.node.broadcastTxs[0]
+	if len(tx.Inputs[0].Witness) != 2 ||
+		!bytes.Equal(tx.Inputs[0].Witness[0], legacyTree.RefundLeaf) ||
+		!bytes.Equal(tx.Inputs[0].Witness[1], legacyTree.RefundControl) {
+		t.Fatalf("input 0 did not use legacy refund leaf and control block")
+	}
+
+	t.Run("follows-chained-legacy-partial-fills-at-k0-and-k1", func(t *testing.T) {
+		fx2 := newGatedRefundFixture(t)
+		defer fx2.cleanup()
+
+		lt, err := fx2.placed.Order.LegacyTree()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Hop 1: original legacy placement spent at input k=0 -> remainder at vout 1 (400 atoms).
+		fill1 := strings.Repeat("e1", 32)
+		// Hop 2: hop-1 remainder spent at input k=1 -> remainder at vout 3 (250 atoms),
+		// with a decoy matching script at vout 1.
+		fill2 := strings.Repeat("e2", 32)
+		delete(fx2.node.chainUTXOs, outpointKey(fx2.placed.Txid, fx2.placed.Vout))
+		fx2.node.mempool = []string{fill1, fill2}
+		fx2.node.rawTxs[fill1] = map[string]interface{}{
+			"vin": []map[string]interface{}{
+				{"txid": fx2.placed.Txid, "vout": fx2.placed.Vout, "txinwitness": fillWitnessHex(lt)},
+			},
+			"vout": []map[string]interface{}{
+				{"n": 0, "asset": fx2.feeAssetHex, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(p2trSPK(0x99))}},
+				{"n": 1, "asset": fx2.assetHex, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(lt.ScriptPubKey)}},
+			},
+		}
+		fx2.node.rawTxs[fill2] = map[string]interface{}{
+			"vin": []map[string]interface{}{
+				{"txid": strings.Repeat("09", 32), "vout": 0, "txinwitness": []string{}},
+				{"txid": fill1, "vout": 1, "txinwitness": fillWitnessHex(lt)},
+			},
+			"vout": []map[string]interface{}{
+				{"n": 0, "asset": fx2.feeAssetHex, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(p2trSPK(0x90))}},
+				{"n": 1, "asset": fx2.assetHex, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(lt.ScriptPubKey)}},
+				{"n": 2, "asset": fx2.feeAssetHex, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(p2trSPK(0x91))}},
+				{"n": 3, "asset": fx2.assetHex, "scriptPubKey": map[string]interface{}{"hex": hex.EncodeToString(lt.ScriptPubKey)}},
+			},
+		}
+		fx2.node.addChainUTXO(Coin{
+			Txid:   fill2,
+			Vout:   3,
+			Asset:  fx2.placed.Order.AssetA,
+			Value:  250,
+			Script: lt.ScriptPubKey,
+		})
+		fx2.node.labels["fee"] = fx2.feeAssetHex
+		fx2.node.rates["fee"] = 100_000_000
+
+		rtxid, err := fx2.party.RefundGated(fx2.placed)
+		if err != nil {
+			t.Fatalf("RefundGated after chained legacy partial fills failed: %v", err)
+		}
+		if rtxid == "" || len(fx2.node.broadcastTxs) != 1 {
+			t.Fatalf("expected 1 broadcast tx, got txid=%q broadcasts=%d", rtxid, len(fx2.node.broadcastTxs))
+		}
+		rtx := fx2.node.broadcastTxs[0]
+		if op0 := InputOutpoint(rtx.Inputs[0]); op0.Txid != fill2 || op0.Vout != 3 {
+			t.Fatalf("input 0 = %+v, want chained remainder %s:3", op0, fill2)
+		}
+		if len(rtx.Inputs[0].Witness) != 2 ||
+			!bytes.Equal(rtx.Inputs[0].Witness[0], lt.RefundLeaf) ||
+			!bytes.Equal(rtx.Inputs[0].Witness[1], lt.RefundControl) {
+			t.Fatalf("input 0 did not use legacy refund leaf and control block")
+		}
+		wantHome := append([]byte{0x51, 0x20}, fx2.placed.Order.MakerEnclave[:]...)
+		a0, v0 := outputAssetAndValue(t, rtx.Outputs[0])
+		if a0 != fx2.assetHex || v0 != 250 || !bytes.Equal(rtx.Outputs[0].Script, wantHome) {
+			t.Fatalf("output 0 = (%s, %d), want (%s, 250)", a0, v0, fx2.assetHex)
+		}
+	})
+}
+
 func TestRefundGatedFallbackWhenFeeAssetDropped(t *testing.T) {
 	fx := newGatedRefundFixture(t)
 	defer fx.cleanup()

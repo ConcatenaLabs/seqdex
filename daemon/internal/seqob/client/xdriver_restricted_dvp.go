@@ -42,8 +42,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/aejkcs50/seqdex/daemon/pkg/restricted"
 	"github.com/aejkcs50/seqdex/daemon/pkg/xchain"
@@ -292,6 +295,138 @@ func inputsAt(u *restricted.Unsigned, spk []byte) []int {
 	return ins
 }
 
+const (
+	dvpGenericEligibilityRefusal = "the asset's policy server does not admit this trade now"
+	dvpMaxPolicyReasonRunes      = 300
+	dvpMaxOnboardingNameRunes    = 80
+	dvpMaxOnboardingURLBytes     = 512
+)
+
+// sanitizePolicyText collapses whitespace onto a single line, strips control
+// and Unicode format (bidi/invisible) characters, and caps the rune length.
+func sanitizePolicyText(s string, maxRunes int) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	lastSpace := true
+	runes := 0
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			if !lastSpace && runes < maxRunes {
+				b.WriteByte(' ')
+				runes++
+				lastSpace = true
+			}
+			continue
+		}
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		if runes >= maxRunes {
+			break
+		}
+		b.WriteRune(r)
+		runes++
+		lastSpace = false
+	}
+	return strings.TrimRight(b.String(), " ")
+}
+
+// parseOnboardingURL validates an onboarding link from the policy server:
+// bounded length, no control/whitespace chars, no userinfo, non-empty host,
+// and https scheme (or http for loopback only).
+func parseOnboardingURL(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > dvpMaxOnboardingURLBytes {
+		return "", false
+	}
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return "", false
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" || u.User != nil {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", false
+	}
+	switch scheme {
+	case "https":
+		return s, true
+	case "http":
+		if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+			return s, true
+		}
+		return "", false
+	default:
+		return "", false
+	}
+}
+
+// formatPolicyRefusalText formats a sanitized policy server reason and the
+// first valid onboarding link (preferring asset Onboarding over
+// OperatorOnboarding).
+func formatPolicyRefusalText(e *restricted.Eligibility) string {
+	if e == nil {
+		return ""
+	}
+	msg := sanitizePolicyText(e.Reason, dvpMaxPolicyReasonRunes)
+	if msg == "" {
+		return ""
+	}
+	for _, ob := range []*restricted.Onboarding{e.Onboarding, e.OperatorOnboarding} {
+		if ob == nil {
+			continue
+		}
+		if u, ok := parseOnboardingURL(ob.URL); ok {
+			if name := sanitizePolicyText(ob.Name, dvpMaxOnboardingNameRunes); name != "" {
+				return fmt.Sprintf("%s — see %s: %s", msg, name, u)
+			}
+			return fmt.Sprintf("%s — see %s", msg, u)
+		}
+	}
+	return msg
+}
+
+// takerSideEligibilityCode reports whether a policy server refusal code
+// pertains to the taker (or an asset-wide lock-in) rather than maker-private
+// state. Unknown or empty codes fail closed (false) so maker status is never
+// leaked across future policy server additions.
+func takerSideEligibilityCode(sell bool, code string) bool {
+	c := strings.ToLower(strings.TrimSpace(code))
+	if sell {
+		// Maker is the seller, taker is the buyer.
+		switch c {
+		case "frozen", "category", "category_denied", "holder_cap", "lockin":
+			return true
+		}
+		return false
+	}
+	// Maker is the buyer, taker is the seller.
+	switch c {
+	case "sender_frozen", "velocity", "vesting", "pledged", "lockin":
+		return true
+	}
+	return false
+}
+
+// formatDvpEligibilityRefusal turns a policy server Eligibility refusal into a
+// taker-facing sentence (including the onboarding link when present), using a
+// fail-closed allowlist so maker-private rules and unclassified codes always
+// fall back to dvpGenericEligibilityRefusal.
+func formatDvpEligibilityRefusal(sell bool, e *restricted.Eligibility) string {
+	if e == nil || !takerSideEligibilityCode(sell, e.Code) {
+		return dvpGenericEligibilityRefusal
+	}
+	if msg := formatPolicyRefusalText(e); msg != "" {
+		return msg
+	}
+	return dvpGenericEligibilityRefusal
+}
+
 // RunMakerRestrictedDvP serves one lift of a maker's asset quote. sell: the
 // maker sells the restricted asset, paid to recv; otherwise it buys it, paying
 // from its wallet. It returns the trade's txid once mined.
@@ -309,9 +444,28 @@ func RunMakerRestrictedDvP(d *RestrictedDvP, sell bool, recv []byte, in <-chan [
 		sendXcFail(d.Crypter, send, "whole_fill_only", fmt.Sprintf("this quote trades %d", d.Value))
 		return "", fmt.Errorf("%w: amount %d", ErrXcBadTerms, req.SeqAmount)
 	}
+	if req.TakerAID == "" || req.TakerAID == p.AID {
+		sendXcFail(d.Crypter, send, "not_eligible", "invalid taker account")
+		return "", fmt.Errorf("%w: invalid taker aid %q", ErrXcBadTerms, req.TakerAID)
+	}
 	takerEnclave, err := p.Policy.EnclaveScript(req.TakerAID, p.Asset)
 	if err != nil {
-		sendXcFail(d.Crypter, send, "not_eligible", "your account is not known to the asset's policy server")
+		var ref *restricted.Refusal
+		if errors.As(err, &ref) && ref.Status == http.StatusNotFound {
+			msg := "your account is not known to the asset's policy server"
+			// Query registration status only (unregistered is checked before
+			// sender/recipient direction in openampd) and surface only an
+			// explicit "unregistered" refusal.
+			if e, eerr := p.Policy.Eligible(p.Asset, req.TakerAID, "", d.Value); eerr == nil && e != nil && !e.Eligible &&
+				strings.EqualFold(strings.TrimSpace(e.Code), "unregistered") {
+				if formatted := formatPolicyRefusalText(e); formatted != "" {
+					msg = formatted
+				}
+			}
+			sendXcFail(d.Crypter, send, "not_eligible", msg)
+		} else {
+			sendXcFail(d.Crypter, send, "unavailable", "the asset's policy server could not verify your account right now")
+		}
 		return "", err
 	}
 	myEnclave, _, _, err := p.Enclave()
@@ -322,9 +476,14 @@ func RunMakerRestrictedDvP(d *RestrictedDvP, sell bool, recv []byte, in <-chan [
 	if !sell {
 		seller, buyer = req.TakerAID, p.AID
 	}
-	if e, err := p.Policy.Eligible(p.Asset, buyer, seller, d.Value); err != nil || !e.Eligible {
-		sendXcFail(d.Crypter, send, "not_eligible", "the asset's policy server does not admit this trade now")
-		return "", fmt.Errorf("not eligible: %v %+v", err, e)
+	e, err := p.Policy.Eligible(p.Asset, buyer, seller, d.Value)
+	if err != nil || e == nil {
+		sendXcFail(d.Crypter, send, "unavailable", "the asset's policy server could not verify eligibility right now")
+		return "", fmt.Errorf("eligibility check failed: %v %+v", err, e)
+	}
+	if !e.Eligible {
+		sendXcFail(d.Crypter, send, "not_eligible", formatDvpEligibilityRefusal(sell, e))
+		return "", fmt.Errorf("not eligible: %+v", e)
 	}
 	var mine []restricted.Coin
 	var change []byte

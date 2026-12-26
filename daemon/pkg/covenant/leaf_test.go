@@ -17,13 +17,13 @@ import (
 //	rate_num=3, rate_den=7, min_lot=500000000
 //	maker_prog = 0x11*32, expiry=400, maker_x = 0x22*32, internal_key = NUMS
 const (
-	goldFillLeaf   = "cdc95188cd76938bd59f63cd76938bce518820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f8763cd76938bd1cdca7b8888cd76938bcf518876080065cd1d00000000df6967080000000000000000686708000000000000000068d86976080065cd1d00000000df69080300000000000000d969080600000000000000d769080700000000000000da6977cd7693ce518820202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f88cd7693d1518820111111111111111111111111111111111111111111111111111111111111111188cd7693cf51887cdf"
+	goldFillLeaf   = "cdcc0088cdc95188cd76938bd59f63cd76938bce518820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f8763cd76938bd1cdca7b8888cd76938bcf518876080065cd1d00000000df6967080000000000000000686708000000000000000068d86976080065cd1d00000000df69080300000000000000d969080600000000000000d769080700000000000000da6977cd7693ce518820202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f88cd7693d1518820111111111111111111111111111111111111111111111111111111111111111188cd7693cf51887cdf"
 	goldRefundLeaf = "029001b175202222222222222222222222222222222222222222222222222222222222222222ac"
-	goldFillHash   = "4d1a21f10826870560f07e69520416221c532fb8744bc0a0b2bf38032cd03343"
+	goldFillHash   = "a55d235d2b6f845f9a9b6bd00cf700755a155c1aa6ceba16c83c7628af5355ab"
 	goldRefundHash = "b36045e27b7a5812d8d7339811db86ef98751c7e382a84a1d34949a83b4ae920"
-	goldMerkleRoot = "224a2849e4419e6a81593dad51e14766083c08e31081f0aecaea3d1dc7daf3c3"
-	goldOutputKey  = "b22544534c99090050a06eece12231a2321f4144661ab3964408d5780821afaa"
-	goldSPK        = "5120b22544534c99090050a06eece12231a2321f4144661ab3964408d5780821afaa"
+	goldMerkleRoot = "3a778767f49bf142c1236e38b0f8a18c6cd44fed29ee6adb1a66d543feb2b53d"
+	goldOutputKey  = "e2efa7e374b19b18b9ec28957013aa2dd746e581e2ba83e850607e0f8f45f15d"
+	goldSPK        = "5120e2efa7e374b19b18b9ec28957013aa2dd746e581e2ba83e850607e0f8f45f15d"
 	goldNegflag    = 1
 	goldCtrlBlock  = "c550929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0b36045e27b7a5812d8d7339811db86ef98751c7e382a84a1d34949a83b4ae920"
 )
@@ -47,6 +47,10 @@ func TestFillLeafBytesMatchPython(t *testing.T) {
 	fill, err := BuildFillLeaf(o.AssetA, o.AssetB, o.RateNum, o.RateDen, o.MinLot, o.MakerProg, o.MakerVer)
 	if err != nil {
 		t.Fatal(err)
+	}
+	wantPrefix := []byte{opPushCurrentInputIndex, opInspectInputIssuance, op0, opEqualVerify}
+	if len(fill) < len(wantPrefix) || hex.EncodeToString(fill[:len(wantPrefix)]) != hex.EncodeToString(wantPrefix) {
+		t.Fatalf("FILL leaf must start with OP_PUSHCURRENTINPUTINDEX OP_INSPECTINPUTISSUANCE OP_0 OP_EQUALVERIFY (%x), got %x", wantPrefix, fill)
 	}
 	if got := hex.EncodeToString(fill); got != goldFillLeaf {
 		t.Fatalf("FILL leaf mismatch\n got %s\nwant %s", got, goldFillLeaf)
@@ -162,5 +166,28 @@ func TestRefundOpen(t *testing.T) {
 	}
 	if open, _ := tl.RefundOpen(1, 1792611632); !open {
 		t.Fatal("a median time past the lock opens it")
+	}
+}
+
+func TestLegacyOrderRecovery(t *testing.T) {
+	o := fixedOrder()
+	cur, err := o.Derive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	leg, err := o.DeriveLegacy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wantLegacyFill = "cdc95188cd76938bd59f63cd76938bce518820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f8763cd76938bd1cdca7b8888cd76938bcf518876080065cd1d00000000df6967080000000000000000686708000000000000000068d86976080065cd1d00000000df69080300000000000000d969080600000000000000d769080700000000000000da6977cd7693ce518820202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f88cd7693d1518820111111111111111111111111111111111111111111111111111111111111111188cd7693cf51887cdf"
+	const wantLegacySPK = "5120b22544534c99090050a06eece12231a2321f4144661ab3964408d5780821afaa"
+	if got := hex.EncodeToString(leg.FillLeaf); got != wantLegacyFill {
+		t.Fatalf("legacy fill leaf mismatch\n got %s\nwant %s", got, wantLegacyFill)
+	}
+	if got := hex.EncodeToString(leg.ScriptPubKey); got != wantLegacySPK {
+		t.Fatalf("legacy spk mismatch\n got %s\nwant %s", got, wantLegacySPK)
+	}
+	if hex.EncodeToString(cur.ScriptPubKey) == wantLegacySPK {
+		t.Fatal("guarded order spk must differ from legacy spk")
 	}
 }

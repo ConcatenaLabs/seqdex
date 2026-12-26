@@ -9,6 +9,7 @@ bridge. The node is the environment they run in, not the subject.
 | Proof | What it establishes |
 |---|---|
 | `feature_seqob_covenant_fill.py` | The FILL/REFUND covenant itself: 11 scenarios against the script interpreter, no Go, no relay. An offline maker's terms are enforced by consensus alone. |
+| `feature_seqob_covenant_issuance.py` | The FILL leaf's no-issuance rule (`OP_PUSHCURRENTINPUTINDEX OP_INSPECTINPUTISSUANCE OP_0 OP_EQUALVERIFY`) driven through Go `seqob-covenant` and checked byte-for-byte against `seqob_covenant.py`: full and partial fills of an explicit reissuance-token order without issuance pass; reissuances attached to a full or partial fill and new asset issuances attached to an ordinary order are refused by `seqob-covenant check`, the mempool, and forced consensus blocks (`generateblock`); a multi-order fill with an issuance on a separate non-covenant input passes. |
 | `feature_seqob_matcher_covenant.py` | The relay's matcher crosses a covenant-funded resting order against an incoming one, and it settles with the maker offline. |
 | `feature_seqob_joint_covenant.py` | Two covenant orders, **both** makers offline, settled against each other in one transaction by an untrusted settler that holds no funds. |
 | `feature_seqob_watcher.py` | The chain-watcher reconciles the keyless relay's book to chain state: full fill, partial re-rest, unconfirmed, and the ghost-funding case a Bitcoin-driven reorg creates. |
