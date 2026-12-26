@@ -184,6 +184,23 @@ func (r *RestrictedSwap) defaults() error {
 	return nil
 }
 
+// checkPotCoversClaim refuses a swap whose fee pot cannot cover a claim
+// transaction (500 vB, matching BuildSignedClaim) at this party's own fee rate
+// (matching restricted.BuildClaim's Fee < PotValue requirement).
+func (r *RestrictedSwap) checkPotCoversClaim() error {
+	if r.Party == nil || r.Party.Node == nil || r.Party.Node.Chain == nil {
+		return errors.New("restricted swap: node chain required to check pot fee")
+	}
+	claimFee, err := r.Party.Node.FeeAtoms(r.PotAsset, 500, r.RfaPerVb)
+	if err != nil {
+		return err
+	}
+	if claimFee >= r.PotAmount {
+		return fmt.Errorf("%w: the claim fee %d in %s does not fit in the pot %d", ErrXcBadTerms, claimFee, r.PotAsset, r.PotAmount)
+	}
+	return nil
+}
+
 // checkTBtc is what the BTC payer's counterparty and the BTC payer each check
 // of T_btc before anything is locked: far enough ahead for a T_seq at least
 // MinTSeqAhead ahead and a day before T_btc, with an hour to spare for the BTC
@@ -1385,6 +1402,11 @@ func RunTakerRestrictedBuy(r *RestrictedSwap, makerAID string, secret []byte, bt
 	}
 	h := sha256.Sum256(secret)
 	res := &RestrictedResult{Role: "buyer", Asset: r.Party.Asset, HashH: hex.EncodeToString(h[:]), Secret: hex.EncodeToString(secret), BtcKeyHex: hex.EncodeToString(btcRefund.Bytes())}
+	// Refuse a pot that cannot pay the claim fee at our own rate before any
+	// courier exchange or BTC lock.
+	if err := r.checkPotCoversClaim(); err != nil {
+		return res, err
+	}
 	// Approved before anything moves: never lock BTC for an asset we could not receive.
 	if err := r.eligible(r.Party.AID, makerAID); err != nil {
 		return res, err
@@ -1483,6 +1505,10 @@ func RunMakerRestrictedSell(r *RestrictedSwap, newOps func(hashH []byte) (XcOps,
 	if err != nil {
 		return res, err
 	}
+	if err := r.checkPotCoversClaim(); err != nil {
+		sendXcFail(r.Crypter, send, "unavailable", "the swap's fee pot does not cover the claim fee")
+		return res, err
+	}
 	if err := r.eligible(req.TakerAID, r.Party.AID); err != nil {
 		sendXcFail(r.Crypter, send, "not_eligible", err.Error())
 		return res, err
@@ -1577,6 +1603,9 @@ func RunMakerRestrictedSell(r *RestrictedSwap, newOps func(hashH []byte) (XcOps,
 // whose account is makerAID; the maker holds s.
 func RunTakerRestrictedSell(r *RestrictedSwap, makerAID string, send XcSend, recv XcRecv) (res *RestrictedResult, retErr error) {
 	if err := r.defaults(); err != nil {
+		return nil, err
+	}
+	if err := r.checkPotCoversClaim(); err != nil {
 		return nil, err
 	}
 	claimKey, err := xchain.NewKey()
@@ -1712,6 +1741,10 @@ func RunMakerRestrictedBuy(r *RestrictedSwap, newOps func(hashH []byte) (XcOps, 
 	recv := chanRecvCtx(r.Ctx, in)
 	req, err := recvXcType(recv, r.Crypter, XcTermsRequest, r.Timing.TermsReqWait)
 	if err != nil {
+		return nil, err
+	}
+	if err := r.checkPotCoversClaim(); err != nil {
+		sendXcFail(r.Crypter, send, "unavailable", "the swap's fee pot does not cover the claim fee")
 		return nil, err
 	}
 	if err := r.eligible(r.Party.AID, req.TakerAID); err != nil {
