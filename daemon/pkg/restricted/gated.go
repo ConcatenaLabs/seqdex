@@ -167,7 +167,7 @@ func (p *Party) PlaceGatedWithHook(t GatedTerms, rfaPerVb uint64, beforeBroadcas
 		return nil, err
 	}
 	fail := func(err error) (*Placed, error) {
-		_ = p.Node.Unlock(feeCoins)
+		_ = p.Node.UnlockEach(feeCoins)
 		return nil, err
 	}
 	var haveF uint64
@@ -270,7 +270,7 @@ func (p *Party) PlaceGatedWithHook(t GatedTerms, rfaPerVb uint64, beforeBroadcas
 	}()
 	if broadcastErr != nil {
 		if p.Node.Chain.IsDefiniteBroadcastRejectionWithInputs(txid, xInputs, broadcastErr) {
-			if uerr := p.Node.Unlock(feeCoins); uerr != nil {
+			if uerr := p.Node.UnlockEach(feeCoins); uerr != nil {
 				// Keep the error non-definite if unlocking failed so callers
 				// retain state to reconcile the still-locked coins.
 				return nil, fmt.Errorf("%w (unlock fee coins failed: %v)", broadcastErr, uerr)

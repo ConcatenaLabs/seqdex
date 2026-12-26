@@ -639,6 +639,48 @@ func TestResumeRestrictedSellerCrashBeforeAndAfterBroadcast(t *testing.T) {
 			t.Fatalf("expected crash-after-broadcast to claim BTC and settle, got (%+v, %v, claims=%d)", out, err, fx.ops.btcClaimCalls)
 		}
 	})
+
+	t.Run("crash_after_broadcast_reserve_lock_error_does_not_block_secret_claim", func(t *testing.T) {
+		fx := newRestrictedSettleFixture(t, 1_700_000_000-600)
+		// Lock IS on-chain, ReserveLockPending=true, reserve coin is unspent in gettxout
+		// (e.g. after evicted 0-conf refund) while wallet lockunspent rejects it with -8 expected unspent output.
+		// ResumeRestricted must NOT hard-abort: it must still run sellerResumeOnce and claim BTC!
+		enclaveIn := restricted.Outpoint{Txid: strings.Repeat("75", 32), Vout: 0}
+		feeIn := restricted.Outpoint{Txid: strings.Repeat("76", 32), Vout: 0}
+		delete(fx.chain.utxos, fmt.Sprintf("%s:%d", fx.locked.Txid, 0))
+		delete(fx.chain.utxos, fmt.Sprintf("%s:%d", fx.locked.Txid, 1))
+		fx.chain.walletTxs[fx.locked.Txid] = map[string]interface{}{"blockhash": "blk-10", "confirmations": 5}
+		fx.chain.tipHeight = 15
+		fx.chain.headersByBH["blk-10"] = map[string]interface{}{"height": 10, "confirmations": 6}
+		fx.chain.blocksByH[11] = settleBlock{
+			hash: "blk-11",
+			txs: []map[string]interface{}{
+				{
+					"txid": strings.Repeat("cd", 32),
+					"vin": []map[string]interface{}{
+						{"txid": fx.locked.Txid, "vout": 0, "txinwitness": []string{"aabb", hex.EncodeToString(fx.secret)}},
+					},
+				},
+			},
+		}
+		fx.chain.lockFalseErr = "Invalid parameter, expected unspent output"
+
+		st := fx.sellerState()
+		st.ReserveLockPending = true
+		st.Locked.Inputs = []restricted.Outpoint{enclaveIn, feeIn}
+		st.Locked.FeeInputs = []restricted.Outpoint{feeIn}
+
+		r := &RestrictedSwap{
+			Party:         fx.sellerParty,
+			BtcMedianTime: func() (int64, error) { return int64(fx.tSeq) - 300, nil },
+			RfaPerVb:      2,
+			BtcFee:        1000,
+		}
+		out, err := ResumeRestricted(r, st, func([]byte) (XcOps, error) { return fx.ops, nil })
+		if err != nil || !out.Settled || fx.ops.btcClaimCalls != 1 {
+			t.Fatalf("reserve lock failure must NOT block seller BTC claim, got (%+v, %v, claims=%d)", out, err, fx.ops.btcClaimCalls)
+		}
+	})
 }
 
 // --- Buyer BTC lock pre-broadcast persist + resume reconciliation tests ---
@@ -654,6 +696,8 @@ type fakeBuyerBTCRPC struct {
 	blocks          map[int64]string
 	blockBodies     map[string]map[string]interface{}
 	tip             int64
+	locked          map[string]bool
+	knownWalletTxs  map[string]bool
 	broadcastCnt    int
 	broadcastErr    string
 	broadcastCode   int
@@ -676,10 +720,13 @@ func newFakeBuyerBTC(t *testing.T) (*fakeBuyerBTCRPC, *xchain.BitcoinChain) {
 		mempool:       map[string]bool{},
 		rawTxs:        map[string]map[string]interface{}{},
 		walletTxs:     map[string]map[string]interface{}{},
-		blocks:        map[int64]string{},
-		blockBodies:   map[string]map[string]interface{}{},
-		tip:           100,
+		blocks:         map[int64]string{},
+		blockBodies:    map[string]map[string]interface{}{},
+		tip:            100,
+		locked:         map[string]bool{},
+		knownWalletTxs: map[string]bool{},
 	}
+	f.knownWalletTxs[f.fundingInTxid] = true
 	f.utxos[fmt.Sprintf("%s:%d", f.fundingInTxid, f.fundingInVout)] = map[string]interface{}{"confirmations": 10, "value": json.Number("0.01000000")}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -860,9 +907,23 @@ func newFakeBuyerBTC(t *testing.T) (*fakeBuyerBTCRPC, *xchain.BitcoinChain) {
 			}
 			reply(nil, -5, "Invalid or non-wallet transaction id")
 		case "abandontransaction":
-			reply(nil, -5, "Invalid or non-wallet transaction id")
+			var txid string
+			_ = json.Unmarshal(req.Params[0], &txid)
+			wt, ok := f.walletTxs[txid]
+			if !ok {
+				reply(nil, -5, "Invalid or non-wallet transaction id")
+				return
+			}
+			confs, _ := wt["confirmations"].(int)
+			if confs != 0 {
+				reply(nil, -5, "Transaction not eligible for abandonment")
+				return
+			}
+			reply(nil, 0, "")
 		case "getblockcount":
 			reply(f.tip, 0, "")
+		case "getbestblockhash":
+			reply(fmt.Sprintf("btc-tip-%d", f.tip), 0, "")
 		case "getblockhash":
 			var h int64
 			_ = json.Unmarshal(req.Params[0], &h)
@@ -880,6 +941,36 @@ func newFakeBuyerBTC(t *testing.T) (*fakeBuyerBTCRPC, *xchain.BitcoinChain) {
 			}
 			reply(map[string]interface{}{"hash": bh, "tx": []interface{}{}}, 0, "")
 		case "lockunspent":
+			var unlock bool
+			var ops []struct {
+				TxID string `json:"txid"`
+				Vout uint32 `json:"vout"`
+			}
+			_ = json.Unmarshal(req.Params[0], &unlock)
+			_ = json.Unmarshal(req.Params[1], &ops)
+			for _, op := range ops {
+				k := fmt.Sprintf("%s:%d", op.TxID, op.Vout)
+				if !f.knownWalletTxs[op.TxID] && f.walletTxs[op.TxID] == nil {
+					reply(nil, -8, "Invalid parameter, unknown transaction")
+					return
+				}
+				if f.utxos[k] == nil {
+					reply(nil, -8, "Invalid parameter, expected unspent output")
+					return
+				}
+				if unlock && !f.locked[k] {
+					reply(nil, -8, "Invalid parameter, expected locked output")
+					return
+				}
+			}
+			for _, op := range ops {
+				k := fmt.Sprintf("%s:%d", op.TxID, op.Vout)
+				if unlock {
+					delete(f.locked, k)
+				} else {
+					f.locked[k] = true
+				}
+			}
 			reply(true, 0, "")
 		case "listtransactions":
 			reply([]interface{}{}, 0, "")
@@ -1116,6 +1207,64 @@ func TestBuyerLockBTCPersistsBeforeBroadcastAndResumeReconciles(t *testing.T) {
 		}
 		if fOff.refundBroadcast != 0 {
 			t.Fatalf("must not attempt BTC refund on non-existent lock, got %d refunds", fOff.refundBroadcast)
+		}
+	})
+
+	t.Run("buyer_conflicting_spend_unlocks_remaining_inputs_and_handles_conflicted_abandon", func(t *testing.T) {
+		f, bc := newFakeBuyerBTC(t)
+		ops := &LiveXcOps{Swap: xchain.NewSwapBitcoin(bc, nil, xchain.NewHashLock(secret)), BTC: bc}
+		fxSeq := newRestrictedSettleFixture(t, int64(tBtc)+600)
+
+		in0 := xchain.Outpoint{TxID: f.fundingInTxid, Vout: 0}
+		in1 := xchain.Outpoint{TxID: strings.Repeat("22", 32), Vout: 0}
+		f.knownWalletTxs[in1.TxID] = true
+		f.utxos[fmt.Sprintf("%s:%d", in1.TxID, in1.Vout)] = map[string]interface{}{"confirmations": 10, "value": json.Number("0.00500000")}
+		f.locked[fmt.Sprintf("%s:%d", in0.TxID, in0.Vout)] = true
+		f.locked[fmt.Sprintf("%s:%d", in1.TxID, in1.Vout)] = true
+
+		delete(f.utxos, fmt.Sprintf("%s:%d", in0.TxID, in0.Vout))
+		lockTxid := strings.Repeat("a9", 32)
+		respendTxid := strings.Repeat("b9", 32)
+		f.walletTxs[lockTxid] = map[string]interface{}{"confirmations": -2}
+		f.tip = 105
+		f.blocks[100] = "blk-100"
+		f.blockBodies["blk-100"] = map[string]interface{}{
+			"hash": "blk-100",
+			"tx": []map[string]interface{}{
+				{"txid": respendTxid, "vin": []map[string]interface{}{{"txid": in0.TxID, "vout": in0.Vout}}},
+			},
+		}
+		respendTx := wire.NewMsgTx(2)
+		inHash, _ := chainhash.NewHashFromStr(in0.TxID)
+		respendTx.AddTxIn(wire.NewTxIn(wire.NewOutPoint(inHash, in0.Vout), nil, nil))
+		respendTx.AddTxOut(wire.NewTxOut(900_000, append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x11}, 20)...)))
+		var buf bytes.Buffer
+		_ = respendTx.Serialize(&buf)
+		f.rawTxs[respendTxid] = map[string]interface{}{"hex": hex.EncodeToString(buf.Bytes()), "confirmations": MinBTCLegDepth}
+
+		script, _ := xchain.NewBitcoinLeg(xchain.NewHashLock(secret), bc.Params()).HTLCScript(claimKey.PubKey(), refundKey.PubKey(), tBtc)
+		st := &RestrictedResult{
+			Role:           "buyer",
+			Asset:          fxSeq.chain.assetHex,
+			HashH:          hex.EncodeToString(hash[:]),
+			Secret:         hex.EncodeToString(secret),
+			BtcKeyHex:      hex.EncodeToString(refundKey.Bytes()),
+			TBtc:           tBtc,
+			BtcLeg:         &xchain.LegLock{Script: script, Funded: &xchain.FundedHTLC{TxID: lockTxid, Vout: 0, Amount: 50_000}, Locktime: tBtc, Inputs: []xchain.Outpoint{in0, in1}},
+			FundingStarted: true,
+		}
+		r := &RestrictedSwap{
+			Party:         fxSeq.buyerParty,
+			BtcMedianTime: func() (int64, error) { return int64(tBtc) + 60, nil },
+			RfaPerVb:      2,
+			BtcFee:        1000,
+		}
+		out, err := ResumeRestricted(r, st, func([]byte) (XcOps, error) { return ops, nil })
+		if err != nil || out.Pending() || !strings.Contains(out.Ended, "never landed") {
+			t.Fatalf("expected clean Ended with in1 unlocked, got (%+v, %v)", out, err)
+		}
+		if f.locked[fmt.Sprintf("%s:%d", in1.TxID, in1.Vout)] {
+			t.Fatal("in1 remained locked in bitcoind after BTCTxAbsenceConflictingSpend ended the swap")
 		}
 	})
 }

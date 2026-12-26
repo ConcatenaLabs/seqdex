@@ -361,6 +361,7 @@ func TestNodeAbandonTransaction(t *testing.T) {
 	var mu sync.Mutex
 	var abandoned []string
 	var rpcErr string
+	txConfs := map[string]int{"tx3": 1, "tx4": -1}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ID     interface{}       `json:"id"`
@@ -370,6 +371,22 @@ func TestNodeAbandonTransaction(t *testing.T) {
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		mu.Lock()
 		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if req.Method == "gettransaction" {
+			var id string
+			_ = json.Unmarshal(req.Params[0], &id)
+			confs, ok := txConfs[id]
+			if !ok {
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"id": req.ID, "error": map[string]interface{}{"code": -5, "message": "Invalid or non-wallet transaction id"},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id": req.ID, "result": map[string]interface{}{"confirmations": confs},
+			})
+			return
+		}
 		if req.Method != "abandontransaction" {
 			t.Errorf("unexpected method %s", req.Method)
 			return
@@ -377,7 +394,6 @@ func TestNodeAbandonTransaction(t *testing.T) {
 		var id string
 		_ = json.Unmarshal(req.Params[0], &id)
 		abandoned = append(abandoned, id)
-		w.Header().Set("Content-Type", "application/json")
 		if rpcErr != "" {
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"id": req.ID, "error": map[string]interface{}{"code": -5, "message": rpcErr},
@@ -405,12 +421,15 @@ func TestNodeAbandonTransaction(t *testing.T) {
 	rpcErr = "Transaction not eligible for abandonment"
 	mu.Unlock()
 	if err := n.AbandonTransaction("tx3"); err == nil || !strings.Contains(err.Error(), "not eligible") {
-		t.Fatalf("ineligible tx should return error, got %v", err)
+		t.Fatalf("ineligible active tx should return error, got %v", err)
+	}
+	if err := n.AbandonTransaction("tx4"); err != nil {
+		t.Fatalf("conflicted tx (confirmations < 0) should be treated as already invalidated, got %v", err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(abandoned) != 3 {
-		t.Fatalf("expected 3 abandontransaction calls, got %d", len(abandoned))
+	if len(abandoned) != 4 {
+		t.Fatalf("expected 4 abandontransaction calls, got %d", len(abandoned))
 	}
 }
 

@@ -63,6 +63,12 @@ func (c *BitcoinChain) BlockCount() (int64, error) {
 	return n, c.rpc.Call(&n, "getblockcount")
 }
 
+// BestBlockHash returns the current Bitcoin active-chain tip hash.
+func (c *BitcoinChain) BestBlockHash() (string, error) {
+	var h string
+	return h, c.rpc.Call(&h, "getbestblockhash")
+}
+
 // RawTx fetches a transaction's raw (Bitcoin-serialized) hex via
 // getrawtransaction <txid> false. Works for any tx the node has indexed
 // (txindex) or that is in a wallet/mempool — including the taker-funded HTLC the
@@ -193,17 +199,62 @@ func (c *BitcoinChain) IsDefiniteBroadcastRejectionWithInputs(txid string, input
 	return true
 }
 
+// isBenignUnlockErr reports whether a lockunspent(true, ...) RPC error means
+// the outpoint is already unlocked, already spent, or unknown to the wallet
+// (all three are -8 checks in bitcoind/sequentiad coins.cpp before unlock).
+func isBenignUnlockErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "expected locked output") ||
+		strings.Contains(msg, "expected unspent output") ||
+		strings.Contains(msg, "unknown transaction")
+}
+
+// UnlockOutpoints unlocks wallet outpoints individually, treating already-
+// unlocked, already-spent, and unknown-transaction errors as benign no-ops
+// while returning any unexpected RPC error.
+func (c *BitcoinChain) UnlockOutpoints(ops []Outpoint) error {
+	var firstErr error
+	for _, op := range ops {
+		if op.TxID == "" {
+			continue
+		}
+		var ok bool
+		if err := c.rpc.Call(&ok, "lockunspent", true, []map[string]interface{}{{"txid": op.TxID, "vout": op.Vout}}); err != nil {
+			if isBenignUnlockErr(err) {
+				continue
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
 // AbandonTransaction marks an unconfirmed, non-mempool wallet transaction as
-// abandoned. Returns nil if the wallet does not hold txid.
+// abandoned. Returns nil if the wallet does not hold txid or if the tx is
+// already marked conflicted by a mined conflicting spend (confirmations < 0).
 func (c *BitcoinChain) AbandonTransaction(txid string) error {
 	var nothing interface{}
-	if err := c.rpc.Call(&nothing, "abandontransaction", txid); err != nil {
-		if strings.Contains(err.Error(), "Invalid or non-wallet transaction id") {
+	err := c.rpc.Call(&nothing, "abandontransaction", txid)
+	if err == nil {
+		return nil
+	}
+	if strings.Contains(err.Error(), "Invalid or non-wallet transaction id") {
+		return nil
+	}
+	if strings.Contains(err.Error(), "Transaction not eligible for abandonment") {
+		var wtx struct {
+			Confirmations int64 `json:"confirmations"`
+		}
+		if gerr := c.rpc.Call(&wtx, "gettransaction", txid, true); gerr == nil && wtx.Confirmations < 0 {
 			return nil
 		}
-		return err
 	}
-	return nil
+	return err
 }
 
 // RespendBestInput selects the largest still-unspent wallet funding input from
@@ -414,12 +465,18 @@ func (c *BitcoinChain) CheckTxAbsence(txid string, vout uint32, redeemScript []b
 		return BTCTxAbsenceUnknown, fmt.Errorf("gettransaction %s: %w", txid, err)
 	}
 
-	// 5) Consensus proof via funding inputs (txindex-independent).
+	// 5) Consensus proof via funding inputs (txindex-independent), bracketed
+	// by active-chain tip stability so a mid-scan block/reorg fails closed.
+	tipBefore, err := c.BestBlockHash()
+	if err != nil {
+		return BTCTxAbsenceUnknown, fmt.Errorf("getbestblockhash before absence check for %s: %w", txid, err)
+	}
 	anyInputUnspent := false
 	anyConflictingBuried := false
 	anyConflictingUnconfirmed := false
 	var gettxoutErr error
-	var spendErr error
+	var rpcErr error
+	var scanMissErr error
 	for _, in := range inputs {
 		if in.TxID == "" {
 			continue
@@ -437,17 +494,22 @@ func (c *BitcoinChain) CheckTxAbsence(txid string, vout uint32, redeemScript []b
 			anyInputUnspent = true
 			continue
 		}
-		// Input is spent: locate spender and propagate lookup failures.
+		// Input is spent: locate spender and distinguish clean scan-window
+		// misses from real RPC failures.
 		spender, serr := c.findSpender(in.TxID, in.Vout)
 		if serr != nil {
-			if spendErr == nil {
-				spendErr = fmt.Errorf("find spender of input %s:%d: %w", in.TxID, in.Vout, serr)
+			if strings.Contains(serr.Error(), "is spent but its spender was not found") {
+				if scanMissErr == nil {
+					scanMissErr = fmt.Errorf("find spender of input %s:%d: %w", in.TxID, in.Vout, serr)
+				}
+			} else if rpcErr == nil {
+				rpcErr = fmt.Errorf("find spender of input %s:%d: %w", in.TxID, in.Vout, serr)
 			}
 			continue
 		}
 		if spender == "" {
-			if spendErr == nil {
-				spendErr = fmt.Errorf("input %s:%d is spent by an unknown tx", in.TxID, in.Vout)
+			if scanMissErr == nil {
+				scanMissErr = fmt.Errorf("input %s:%d is spent by an unknown tx", in.TxID, in.Vout)
 			}
 			continue
 		}
@@ -457,8 +519,8 @@ func (c *BitcoinChain) CheckTxAbsence(txid string, vout uint32, redeemScript []b
 		if len(redeemScript) > 0 {
 			loc, lerr := c.locateInTx(spender, redeemScript)
 			if lerr != nil {
-				if spendErr == nil {
-					spendErr = fmt.Errorf("inspect conflicting spender %s of input %s:%d: %w", spender, in.TxID, in.Vout, lerr)
+				if rpcErr == nil {
+					rpcErr = fmt.Errorf("inspect conflicting spender %s of input %s:%d: %w", spender, in.TxID, in.Vout, lerr)
 				}
 				continue
 			}
@@ -474,20 +536,30 @@ func (c *BitcoinChain) CheckTxAbsence(txid string, vout uint32, redeemScript []b
 			anyConflictingUnconfirmed = true
 		}
 	}
+	tipAfter, err := c.BestBlockHash()
+	if err != nil {
+		return BTCTxAbsenceUnknown, fmt.Errorf("getbestblockhash after absence check for %s: %w", txid, err)
+	}
+	if tipBefore != tipAfter {
+		return BTCTxAbsenceUnknown, fmt.Errorf("chain tip changed during absence check for %s (%s -> %s)", txid, tipBefore, tipAfter)
+	}
 	if gettxoutErr != nil {
 		return BTCTxAbsenceUnknown, gettxoutErr
 	}
-	if anyConflictingBuried && spendErr == nil {
+	if rpcErr != nil {
+		return BTCTxAbsenceUnknown, rpcErr
+	}
+	if anyConflictingBuried {
 		return BTCTxAbsenceConflictingSpend, nil
 	}
-	if anyConflictingUnconfirmed && spendErr == nil {
+	if anyConflictingUnconfirmed {
 		return BTCTxAbsenceConflictingUnconfirmed, nil
-	}
-	if spendErr != nil {
-		return BTCTxAbsenceUnknown, spendErr
 	}
 	if anyInputUnspent {
 		return BTCTxAbsenceInputsUnspent, nil
+	}
+	if scanMissErr != nil {
+		return BTCTxAbsenceUnknown, scanMissErr
 	}
 	return BTCTxAbsenceUnknown, fmt.Errorf("cannot verify disposition of BTC lock %s", txid)
 }

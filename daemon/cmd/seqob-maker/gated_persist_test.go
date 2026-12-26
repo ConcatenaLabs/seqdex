@@ -50,6 +50,9 @@ type gatedPlaceFakeEnv struct {
 	addrSPKs      map[string]string
 	broadcastTxs  []*transaction.Transaction
 	rawTxs        map[string]map[string]interface{}
+	walletTxs     map[string]map[string]interface{}
+	knownWalletTx map[string]bool
+	lockFalseErr  string
 	blocks        map[int64]string
 	blockHeaders  map[string]map[string]interface{}
 	blockBodies   map[string]map[string]interface{}
@@ -82,11 +85,14 @@ func newGatedPlaceFakeEnv(t *testing.T) (*gatedPlaceFakeEnv, *restricted.Party) 
 		mempool:       map[string]bool{},
 		addrSPKs:      map[string]string{},
 		rawTxs:        map[string]map[string]interface{}{},
+		walletTxs:     map[string]map[string]interface{}{},
+		knownWalletTx: map[string]bool{},
 		blocks:        map[int64]string{},
 		blockHeaders:  map[string]map[string]interface{}{},
 		blockBodies:   map[string]map[string]interface{}{},
 		tip:           20,
 	}
+	e.knownWalletTx[e.feeInTxid] = true
 	e.utxos[fmt.Sprintf("%s:0", e.enclaveInTxid)] = map[string]interface{}{
 		"value":        json.Number("0.00000600"),
 		"asset":        e.assetHex,
@@ -218,6 +224,25 @@ func newGatedPlaceFakeEnv(t *testing.T) (*gatedPlaceFakeEnv, *restricted.Party) 
 			}
 			_ = json.Unmarshal(req.Params[0], &unlock)
 			_ = json.Unmarshal(req.Params[1], &ops)
+			if !unlock && e.lockFalseErr != "" {
+				reply(nil, -8, e.lockFalseErr)
+				return
+			}
+			for _, op := range ops {
+				k := fmt.Sprintf("%s:%d", op.Txid, op.Vout)
+				if !e.knownWalletTx[op.Txid] && e.walletTxs[op.Txid] == nil {
+					reply(nil, -8, "Invalid parameter, unknown transaction")
+					return
+				}
+				if e.utxos[k] == nil {
+					reply(nil, -8, "Invalid parameter, expected unspent output")
+					return
+				}
+				if unlock && !e.locked[k] {
+					reply(nil, -8, "Invalid parameter, expected locked output")
+					return
+				}
+			}
 			for _, op := range ops {
 				k := fmt.Sprintf("%s:%d", op.Txid, op.Vout)
 				if unlock {
@@ -303,6 +328,7 @@ func newGatedPlaceFakeEnv(t *testing.T) (*gatedPlaceFakeEnv, *restricted.Party) 
 				return
 			}
 			e.mempool[txid] = true
+			e.knownWalletTx[txid] = true
 			e.broadcastTxs = append(e.broadcastTxs, tx)
 			var vins []map[string]interface{}
 			for _, in := range tx.Inputs {
@@ -356,6 +382,8 @@ func newGatedPlaceFakeEnv(t *testing.T) (*gatedPlaceFakeEnv, *restricted.Party) 
 			reply(nil, -5, "No such mempool or blockchain transaction")
 		case "getblockcount":
 			reply(e.tip, 0, "")
+		case "getbestblockhash":
+			reply(fmt.Sprintf("seq-tip-%d", e.tip), 0, "")
 		case "getblockheader":
 			var bh string
 			_ = json.Unmarshal(req.Params[0], &bh)
@@ -373,9 +401,27 @@ func newGatedPlaceFakeEnv(t *testing.T) (*gatedPlaceFakeEnv, *restricted.Party) 
 			}
 			reply(map[string]interface{}{"hash": bh, "tx": []interface{}{}}, 0, "")
 		case "gettransaction":
+			var txid string
+			_ = json.Unmarshal(req.Params[0], &txid)
+			if wt, ok := e.walletTxs[txid]; ok {
+				reply(wt, 0, "")
+				return
+			}
 			reply(nil, -5, "Invalid or non-wallet transaction id")
 		case "abandontransaction":
-			reply(nil, -5, "Invalid or non-wallet transaction id")
+			var txid string
+			_ = json.Unmarshal(req.Params[0], &txid)
+			wt, ok := e.walletTxs[txid]
+			if !ok {
+				reply(nil, -5, "Invalid or non-wallet transaction id")
+				return
+			}
+			confs, _ := wt["confirmations"].(int)
+			if confs != 0 {
+				reply(nil, -5, "Transaction not eligible for abandonment")
+				return
+			}
+			reply(nil, 0, "")
 		default:
 			reply(nil, -32601, "unsupported: "+req.Method)
 		}
@@ -563,6 +609,38 @@ func TestPlaceGatedOrderPersistsBeforeBroadcastAndResumeReconciles(t *testing.T)
 		_ = json.Unmarshal(raw, &st)
 		if st.Refund == "" || st.Ended == "" {
 			t.Fatalf("expected refund txid + ended, got %+v", st)
+		}
+	})
+
+	t.Run("reserve_lock_failure_on_resume_does_not_block_gated_refund", func(t *testing.T) {
+		e, party := newGatedPlaceFakeEnv(t)
+		dir := t.TempDir()
+		terms := makeTerms(e)
+		cfg := gatedMakerConfig{stateDir: dir, rfaPerVb: 2}
+		pl, _, err := placeGatedOrder(cfg, party, terms, "offer-res-lock-fail")
+		if err != nil || pl == nil {
+			t.Fatalf("placeGatedOrder: %v", err)
+		}
+		// Simulate crash between broadcast and persistent reserve lock (ReserveLockPending=true)
+		// followed by lockunspent(false) failing with -8 expected unspent output on resume.
+		p := filepath.Join(dir, "gated-"+pl.Txid+".json")
+		raw, _ := os.ReadFile(p)
+		var st gatedState
+		_ = json.Unmarshal(raw, &st)
+		st.ReserveLockPending = true
+		if err := writeGatedState(dir, &st); err != nil {
+			t.Fatal(err)
+		}
+		e.mu.Lock()
+		e.lockFalseErr = "Invalid parameter, expected unspent output"
+		e.medianTime = int64(terms.Expiry) + 600
+		e.mu.Unlock()
+
+		if owed := resumeGated(cfg, party); owed != 0 {
+			t.Fatalf("resumeGated must proceed to RefundGatedAt when reserve lock fails, got owed=%d", owed)
+		}
+		if len(e.broadcastTxs) != 2 {
+			t.Fatalf("expected 2 broadcasts (placement + refund), got %d", len(e.broadcastTxs))
 		}
 	})
 }

@@ -32,6 +32,11 @@ type fakeBTCLockRPC struct {
 	blocks          map[int64]string
 	blockBodies     map[string]map[string]interface{}
 	tip             int64
+	bestBlockHash   string
+	flipTipOnCall   int
+	bestHashCalls   int
+	locked          map[string]bool
+	knownWalletTxs  map[string]bool
 	broadcastCount  int
 	broadcastErr    string
 	broadcastCode   int
@@ -55,10 +60,14 @@ func newFakeBTCLockRPC(t *testing.T) (*fakeBTCLockRPC, *BitcoinChain) {
 		mempool:       map[string]bool{},
 		rawTxs:        map[string]map[string]interface{}{},
 		walletTxs:     map[string]map[string]interface{}{},
-		blocks:        map[int64]string{},
-		blockBodies:   map[string]map[string]interface{}{},
-		tip:           100,
+		blocks:         map[int64]string{},
+		blockBodies:    map[string]map[string]interface{}{},
+		tip:            100,
+		bestBlockHash:  "tip-hash-100",
+		locked:         map[string]bool{},
+		knownWalletTxs: map[string]bool{},
 	}
+	f.knownWalletTxs[f.fundingInTxid] = true
 	f.utxos[fmt.Sprintf("%s:%d", f.fundingInTxid, f.fundingInVout)] = map[string]interface{}{"confirmations": 10, "value": json.Number("0.01000000")}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -132,7 +141,11 @@ func newFakeBTCLockRPC(t *testing.T) (*fakeBTCLockRPC, *BitcoinChain) {
 			reply(hex.EncodeToString(buf.Bytes()), 0, "")
 		case "fundrawtransaction":
 			var rawHex string
+			var opts map[string]interface{}
 			_ = json.Unmarshal(req.Params[0], &rawHex)
+			if len(req.Params) > 1 {
+				_ = json.Unmarshal(req.Params[1], &opts)
+			}
 			rawB, _ := hex.DecodeString(rawHex)
 			var tx wire.MsgTx
 			_ = tx.DeserializeNoWitness(bytes.NewReader(rawB))
@@ -140,6 +153,9 @@ func newFakeBTCLockRPC(t *testing.T) (*fakeBTCLockRPC, *BitcoinChain) {
 			txin := wire.NewTxIn(wire.NewOutPoint(h, f.fundingInVout), nil, nil)
 			txin.Sequence = 0xfffffffe
 			tx.AddTxIn(txin)
+			if lu, _ := opts["lockUnspents"].(bool); lu {
+				f.locked[fmt.Sprintf("%s:%d", f.fundingInTxid, f.fundingInVout)] = true
+			}
 			var buf bytes.Buffer
 			_ = tx.Serialize(&buf)
 			reply(map[string]interface{}{"hex": hex.EncodeToString(buf.Bytes())}, 0, "")
@@ -235,6 +251,27 @@ func newFakeBTCLockRPC(t *testing.T) (*fakeBTCLockRPC, *BitcoinChain) {
 			reply(nil, -5, "Invalid or non-wallet transaction id")
 		case "getblockcount":
 			reply(f.tip, 0, "")
+		case "getbestblockhash":
+			f.bestHashCalls++
+			if f.flipTipOnCall > 0 && f.bestHashCalls >= f.flipTipOnCall {
+				reply(f.bestBlockHash+"-reorged", 0, "")
+				return
+			}
+			reply(f.bestBlockHash, 0, "")
+		case "abandontransaction":
+			var txid string
+			_ = json.Unmarshal(req.Params[0], &txid)
+			wt, ok := f.walletTxs[txid]
+			if !ok {
+				reply(nil, -5, "Invalid or non-wallet transaction id")
+				return
+			}
+			confs, _ := wt["confirmations"].(int)
+			if confs != 0 {
+				reply(nil, -5, "Transaction not eligible for abandonment")
+				return
+			}
+			reply(nil, 0, "")
 		case "getblockhash":
 			var h int64
 			_ = json.Unmarshal(req.Params[0], &h)
@@ -252,6 +289,38 @@ func newFakeBTCLockRPC(t *testing.T) (*fakeBTCLockRPC, *BitcoinChain) {
 			}
 			reply(map[string]interface{}{"hash": bh, "tx": []interface{}{}}, 0, "")
 		case "lockunspent":
+			var unlock bool
+			var ops []struct {
+				TxID string `json:"txid"`
+				Vout uint32 `json:"vout"`
+			}
+			_ = json.Unmarshal(req.Params[0], &unlock)
+			_ = json.Unmarshal(req.Params[1], &ops)
+			// Enforce real bitcoind coins.cpp validation order:
+			// unknown transaction -> expected unspent output -> expected locked output.
+			for _, op := range ops {
+				k := fmt.Sprintf("%s:%d", op.TxID, op.Vout)
+				if !f.knownWalletTxs[op.TxID] && f.walletTxs[op.TxID] == nil {
+					reply(nil, -8, "Invalid parameter, unknown transaction")
+					return
+				}
+				if f.utxos[k] == nil {
+					reply(nil, -8, "Invalid parameter, expected unspent output")
+					return
+				}
+				if unlock && !f.locked[k] {
+					reply(nil, -8, "Invalid parameter, expected locked output")
+					return
+				}
+			}
+			for _, op := range ops {
+				k := fmt.Sprintf("%s:%d", op.TxID, op.Vout)
+				if unlock {
+					delete(f.locked, k)
+				} else {
+					f.locked[k] = true
+				}
+			}
 			reply(true, 0, "")
 		case "listtransactions":
 			reply([]interface{}{}, 0, "")
@@ -444,6 +513,76 @@ func TestBitcoinChainCheckTxAbsence(t *testing.T) {
 		abs, err := bc.CheckTxAbsence(lockTxid, 0, nil, inputs, 2)
 		if err == nil || abs != BTCTxAbsenceUnknown {
 			t.Fatalf("got (%v, %v), want (BTCTxAbsenceUnknown, error)", abs, err)
+		}
+	})
+
+	t.Run("txindex0_old_spent_input_does_not_wedge_when_other_input_unspent_or_buried", func(t *testing.T) {
+		oldIn := Outpoint{TxID: strings.Repeat("91", 32), Vout: 0}
+		liveIn := Outpoint{TxID: inTxid, Vout: 0}
+
+		f, bc := newFakeBTCLockRPC(t)
+		f.tip = 1000
+		abs, err := bc.CheckTxAbsence(lockTxid, 0, nil, []Outpoint{oldIn, liveIn}, 2)
+		if err != nil || abs != BTCTxAbsenceInputsUnspent {
+			t.Fatalf("expected BTCTxAbsenceInputsUnspent despite old spent input, got (%v, %v)", abs, err)
+		}
+
+		delete(f.utxos, fmt.Sprintf("%s:%d", liveIn.TxID, liveIn.Vout))
+		otherTxid := strings.Repeat("ee", 32)
+		f.blocks[995] = "blk-995"
+		f.blockBodies["blk-995"] = map[string]interface{}{
+			"hash": "blk-995",
+			"tx": []map[string]interface{}{
+				{"txid": otherTxid, "vin": []map[string]interface{}{{"txid": liveIn.TxID, "vout": liveIn.Vout}}},
+			},
+		}
+		f.rawTxs[otherTxid] = map[string]interface{}{"confirmations": 6}
+		abs, err = bc.CheckTxAbsence(lockTxid, 0, nil, []Outpoint{oldIn, liveIn}, 2)
+		if err != nil || abs != BTCTxAbsenceConflictingSpend {
+			t.Fatalf("expected BTCTxAbsenceConflictingSpend despite old spent input, got (%v, %v)", abs, err)
+		}
+	})
+
+	t.Run("tip_change_mid_scan_fails_closed", func(t *testing.T) {
+		f, bc := newFakeBTCLockRPC(t)
+		f.flipTipOnCall = 2
+		abs, err := bc.CheckTxAbsence(lockTxid, 0, nil, inputs, 2)
+		if err == nil || abs != BTCTxAbsenceUnknown || !strings.Contains(err.Error(), "chain tip changed") {
+			t.Fatalf("expected tip-change fail-closed error, got (%v, %v)", abs, err)
+		}
+	})
+}
+
+func TestBitcoinChainAbandonAndUnlockOutpointsRealRPCBehavior(t *testing.T) {
+	t.Run("abandon_conflicted_tx_succeeds_but_active_tx_fails_closed", func(t *testing.T) {
+		f, bc := newFakeBTCLockRPC(t)
+		conflictedTx := strings.Repeat("c1", 32)
+		activeTx := strings.Repeat("c2", 32)
+		f.walletTxs[conflictedTx] = map[string]interface{}{"confirmations": -2}
+		f.walletTxs[activeTx] = map[string]interface{}{"confirmations": 1}
+
+		if err := bc.AbandonTransaction(conflictedTx); err != nil {
+			t.Fatalf("AbandonTransaction on conflicted tx (confirmations=-2) failed: %v", err)
+		}
+		if err := bc.AbandonTransaction(activeTx); err == nil {
+			t.Fatal("AbandonTransaction on active confirmed tx must fail closed")
+		}
+	})
+
+	t.Run("unlock_outpoints_handles_spent_unknown_and_locked_individually", func(t *testing.T) {
+		f, bc := newFakeBTCLockRPC(t)
+		spentIn := Outpoint{TxID: strings.Repeat("d1", 32), Vout: 0}
+		lockedIn := Outpoint{TxID: f.fundingInTxid, Vout: f.fundingInVout}
+		unknownIn := Outpoint{TxID: strings.Repeat("d2", 32), Vout: 0}
+
+		f.knownWalletTxs[spentIn.TxID] = true
+		f.locked[fmt.Sprintf("%s:%d", lockedIn.TxID, lockedIn.Vout)] = true
+
+		if err := bc.UnlockOutpoints([]Outpoint{spentIn, lockedIn, unknownIn}); err != nil {
+			t.Fatalf("UnlockOutpoints failed on mixed spent/locked/unknown outpoints: %v", err)
+		}
+		if f.locked[fmt.Sprintf("%s:%d", lockedIn.TxID, lockedIn.Vout)] {
+			t.Fatal("lockedIn was not unlocked")
 		}
 	})
 }

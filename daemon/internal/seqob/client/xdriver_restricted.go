@@ -121,7 +121,12 @@ type RestrictedResult struct {
 	// lock (HTLC+pot for seller, BTC leg for buyer) so ResumeRestricted can
 	// distinguish a clean pre-funding abort from a crash during lock broadcast.
 	FundingStarted bool `json:",omitempty"`
-	Settled        bool
+	// ReserveLockPending is persisted true before broadcasting a seller lock
+	// and cleared once the refund reserve outputs are persistently locked in
+	// the wallet, so resume retries locking only when needed without spamming
+	// lockunspent or blocking settlement.
+	ReserveLockPending bool `json:",omitempty"`
+	Settled            bool
 	// Role is this side's part: "seller" (it locks the asset and claims the
 	// BTC) or "buyer" (it locks the BTC and claims the asset).
 	Role string
@@ -264,6 +269,7 @@ func (r *RestrictedSwap) sellerLockReserved(res *RestrictedResult, terms restric
 	terms.TSeq = tSeq
 	prevTSeq, prevLocked, prevTerms := res.TSeq, res.Locked, res.Terms
 	prevHTLCAt, prevPotAt, prevStarted := res.HTLCAt, res.PotAt, res.FundingStarted
+	prevReservePending := res.ReserveLockPending
 	var builtLocked *restricted.Locked
 	beforeBroadcast := func(l *restricted.Locked) error {
 		termsCopy := l.Terms
@@ -273,9 +279,11 @@ func (r *RestrictedSwap) sellerLockReserved(res *RestrictedResult, terms restric
 		res.HTLCAt = &restricted.Outpoint{Txid: l.Txid, Vout: l.HTLCVout}
 		res.PotAt = &restricted.Outpoint{Txid: l.Txid, Vout: l.PotVout}
 		res.FundingStarted = true
+		res.ReserveLockPending = true
 		if uerr := r.updateErr(res); uerr != nil {
 			res.TSeq, res.Locked, res.Terms = prevTSeq, prevLocked, prevTerms
 			res.HTLCAt, res.PotAt, res.FundingStarted = prevHTLCAt, prevPotAt, prevStarted
+			res.ReserveLockPending = prevReservePending
 			return fmt.Errorf("persist lock before broadcast: %w", uerr)
 		}
 		builtLocked = l
@@ -287,9 +295,11 @@ func (r *RestrictedSwap) sellerLockReserved(res *RestrictedResult, terms restric
 	} else {
 		locked, err = r.Party.LockWithHook(terms, r.RfaPerVb, beforeBroadcast)
 	}
+	reserveLockFailed := false
 	if err != nil {
 		var rle *restricted.ReserveLockError
 		if locked != nil && errors.As(err, &rle) {
+			reserveLockFailed = true
 			r.logf("warning: %v (lock %s is broadcast; continuing)", rle, locked.Txid)
 		} else {
 			var defRej *xchain.DefiniteBroadcastRejectionError
@@ -302,12 +312,14 @@ func (r *RestrictedSwap) sellerLockReserved(res *RestrictedResult, terms restric
 				}
 				res.TSeq, res.Locked, res.Terms = prevTSeq, prevLocked, prevTerms
 				res.HTLCAt, res.PotAt, res.FundingStarted = prevHTLCAt, prevPotAt, prevStarted
+				res.ReserveLockPending = prevReservePending
 				if rerr := r.updateErr(res); rerr != nil {
 					termsCopy := builtLocked.Terms
 					res.TSeq, res.Locked, res.Terms = tSeq, builtLocked, &termsCopy
 					res.HTLCAt = &restricted.Outpoint{Txid: builtLocked.Txid, Vout: builtLocked.HTLCVout}
 					res.PotAt = &restricted.Outpoint{Txid: builtLocked.Txid, Vout: builtLocked.PotVout}
 					res.FundingStarted = true
+					res.ReserveLockPending = true
 					return nil, "", fmt.Errorf("lock: %w (rollback state write failed: %v)", err, rerr)
 				}
 			}
@@ -318,6 +330,7 @@ func (r *RestrictedSwap) sellerLockReserved(res *RestrictedResult, terms restric
 	res.TSeq, res.Locked, res.Terms = tSeq, locked, &termsCopy
 	res.HTLCAt = &restricted.Outpoint{Txid: locked.Txid, Vout: locked.HTLCVout}
 	res.PotAt = &restricted.Outpoint{Txid: locked.Txid, Vout: locked.PotVout}
+	res.ReserveLockPending = reserveLockFailed
 	r.update(res)
 	r.logf("locked %d of %s in the HTLC %s:%d, T_seq %d", r.Value, r.Party.Asset, locked.Txid, locked.HTLCVout, tSeq)
 	for {
@@ -550,6 +563,13 @@ type btcInputRespender interface {
 	RespendBTCInputs(inputs []xchain.Outpoint) (string, error)
 }
 
+// btcInputUnlocker is an optional capability on XcOps (implemented by
+// LiveXcOps) that unlocks remaining wallet funding inputs once an absent BTC
+// lock has been permanently invalidated by a buried conflicting spend.
+type btcInputUnlocker interface {
+	UnlockBTCInputs(inputs []xchain.Outpoint) error
+}
+
 // buyerLockBTC builds, persists (fail-closed before broadcast), and broadcasts
 // the buyer's BTC HTLC leg. On definite Bitcoin RPC broadcast rejection it
 // rolls back res.BtcLeg and res.FundingStarted; on ambiguous transport errors
@@ -626,7 +646,10 @@ func unlockReserveCoins(node *restricted.Node, reserve []restricted.Coin, logf f
 			}
 		}
 		if uerr := node.UnlockUnreserved([]restricted.Coin{c}); uerr != nil {
-			if strings.Contains(uerr.Error(), "expected locked output") {
+			msg := uerr.Error()
+			if strings.Contains(msg, "expected locked output") ||
+				strings.Contains(msg, "expected unspent output") ||
+				strings.Contains(msg, "unknown transaction") {
 				continue
 			}
 			if logf != nil {

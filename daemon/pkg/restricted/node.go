@@ -701,16 +701,26 @@ func (n *Node) certifiedAbove(height, confirmations int64) (bool, error) {
 
 // AbandonTransaction marks an unconfirmed, non-mempool wallet transaction as
 // abandoned so the wallet stops hiding its inputs and stops rebroadcasting it.
-// Returns nil if the wallet does not hold txid.
+// Returns nil if the wallet does not hold txid or if the tx is already marked
+// conflicted by a mined conflicting spend (confirmations < 0).
 func (n *Node) AbandonTransaction(txid string) error {
 	var nothing interface{}
-	if err := n.rpc().Call(&nothing, "abandontransaction", txid); err != nil {
-		if strings.Contains(err.Error(), "Invalid or non-wallet transaction id") {
+	err := n.rpc().Call(&nothing, "abandontransaction", txid)
+	if err == nil {
+		return nil
+	}
+	if strings.Contains(err.Error(), "Invalid or non-wallet transaction id") {
+		return nil
+	}
+	if strings.Contains(err.Error(), "Transaction not eligible for abandonment") {
+		var wtx struct {
+			Confirmations int64 `json:"confirmations"`
+		}
+		if gerr := n.rpc().Call(&wtx, "gettransaction", txid); gerr == nil && wtx.Confirmations < 0 {
 			return nil
 		}
-		return err
 	}
-	return nil
+	return err
 }
 
 // TxAbsence classifies whether a persisted pre-broadcast Sequentia transaction
@@ -791,12 +801,18 @@ func (n *Node) CheckTxAbsence(txid string, outputs []uint32, inputs []Outpoint) 
 		return TxAbsenceUnknown, fmt.Errorf("gettransaction %s: %w", txid, err)
 	}
 
-	// 5) Consensus proof via funding inputs (txindex-independent).
+	// 5) Consensus proof via funding inputs (txindex-independent), bracketed
+	// by active-chain tip stability so a mid-scan block/reorg fails closed.
+	tipBefore, err := n.Chain.BestBlockHash()
+	if err != nil {
+		return TxAbsenceUnknown, fmt.Errorf("getbestblockhash before absence check for %s: %w", txid, err)
+	}
 	anyInputUnspent := false
 	anyConflictingBuried := false
 	anyConflictingUnconfirmed := false
 	var gettxoutErr error
-	var spendErr error
+	var rpcErr error
+	var scanMissErr error
 	for _, in := range inputs {
 		if in.Txid == "" {
 			continue
@@ -816,14 +832,18 @@ func (n *Node) CheckTxAbsence(txid string, outputs []uint32, inputs []Outpoint) 
 		}
 		info, serr := n.Chain.SpenderInfo(in.Txid, in.Vout)
 		if serr != nil {
-			if spendErr == nil {
-				spendErr = fmt.Errorf("find spender of input %s:%d: %w", in.Txid, in.Vout, serr)
+			if strings.Contains(serr.Error(), "is spent but spender not found in mempool or") {
+				if scanMissErr == nil {
+					scanMissErr = fmt.Errorf("find spender of input %s:%d: %w", in.Txid, in.Vout, serr)
+				}
+			} else if rpcErr == nil {
+				rpcErr = fmt.Errorf("find spender of input %s:%d: %w", in.Txid, in.Vout, serr)
 			}
 			continue
 		}
 		if info == nil || info.TxID == "" {
-			if spendErr == nil {
-				spendErr = fmt.Errorf("input %s:%d is spent by an unknown tx", in.Txid, in.Vout)
+			if scanMissErr == nil {
+				scanMissErr = fmt.Errorf("input %s:%d is spent by an unknown tx", in.Txid, in.Vout)
 			}
 			continue
 		}
@@ -836,8 +856,8 @@ func (n *Node) CheckTxAbsence(txid string, outputs []uint32, inputs []Outpoint) 
 		}
 		buried, berr := n.BlockBuried(info.BlockHash, RefundDepth)
 		if berr != nil {
-			if spendErr == nil {
-				spendErr = fmt.Errorf("check burial of conflicting spend %s (%s): %w", info.TxID, info.BlockHash, berr)
+			if rpcErr == nil {
+				rpcErr = fmt.Errorf("check burial of conflicting spend %s (%s): %w", info.TxID, info.BlockHash, berr)
 			}
 			continue
 		}
@@ -847,20 +867,30 @@ func (n *Node) CheckTxAbsence(txid string, outputs []uint32, inputs []Outpoint) 
 			anyConflictingUnconfirmed = true
 		}
 	}
+	tipAfter, err := n.Chain.BestBlockHash()
+	if err != nil {
+		return TxAbsenceUnknown, fmt.Errorf("getbestblockhash after absence check for %s: %w", txid, err)
+	}
+	if tipBefore != tipAfter {
+		return TxAbsenceUnknown, fmt.Errorf("chain tip changed during absence check for %s (%s -> %s)", txid, tipBefore, tipAfter)
+	}
 	if gettxoutErr != nil {
 		return TxAbsenceUnknown, gettxoutErr
 	}
-	if anyConflictingBuried && spendErr == nil {
+	if rpcErr != nil {
+		return TxAbsenceUnknown, rpcErr
+	}
+	if anyConflictingBuried {
 		return TxAbsenceConflictingSpend, nil
 	}
-	if anyConflictingUnconfirmed && spendErr == nil {
+	if anyConflictingUnconfirmed {
 		return TxAbsenceConflictingUnconfirmed, nil
-	}
-	if spendErr != nil {
-		return TxAbsenceUnknown, spendErr
 	}
 	if anyInputUnspent {
 		return TxAbsenceInputsUnspent, nil
+	}
+	if scanMissErr != nil {
+		return TxAbsenceUnknown, scanMissErr
 	}
 	return TxAbsenceUnknown, fmt.Errorf("cannot verify disposition of %s", txid)
 }
@@ -902,9 +932,57 @@ func (n *Node) CancelAbsentTx(txid string, feeInputs []Outpoint, feeAsset string
 	return rtxid, nil
 }
 
+// isBenignUnlockErr reports whether a lockunspent(true, ...) RPC error means
+// the outpoint is already unlocked, already spent, or unknown to the wallet
+// (all three are -8 checks in bitcoind/sequentiad coins.cpp before unlock).
+func isBenignUnlockErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "expected locked output") ||
+		strings.Contains(msg, "expected unspent output") ||
+		strings.Contains(msg, "unknown transaction")
+}
+
+// UnlockEach unlocks wallet coins, using a single batch RPC in the common
+// case and falling back to per-outpoint unlocking whenever any coin in the
+// batch returns a benign error (already unlocked, already spent, or unknown
+// transaction) so one spent input never leaks locks on the remaining coins.
+func (n *Node) UnlockEach(cs []Coin) error {
+	if n == nil || n.Chain == nil || len(cs) == 0 {
+		return nil
+	}
+	err := n.Unlock(cs)
+	if err == nil {
+		return nil
+	}
+	if !isBenignUnlockErr(err) {
+		return err
+	}
+	if len(cs) == 1 {
+		return nil
+	}
+	var firstErr error
+	for _, c := range cs {
+		if c.Txid == "" {
+			continue
+		}
+		if uerr := n.Unlock([]Coin{c}); uerr != nil {
+			if isBenignUnlockErr(uerr) {
+				continue
+			}
+			if firstErr == nil {
+				firstErr = uerr
+			}
+		}
+	}
+	return firstErr
+}
+
 // UnlockOutpoints unlocks any non-reserved wallet outpoints individually,
-// ignoring "expected locked output" (already unlocked or already spent) and
-// returning any unexpected RPC error.
+// ignoring already-unlocked, already-spent, and unknown-transaction errors
+// and returning any unexpected RPC error.
 func (n *Node) UnlockOutpoints(ops []Outpoint) error {
 	if n == nil || n.Chain == nil || len(ops) == 0 {
 		return nil
@@ -915,7 +993,7 @@ func (n *Node) UnlockOutpoints(ops []Outpoint) error {
 			continue
 		}
 		if uerr := n.UnlockUnreserved([]Coin{{Txid: op.Txid, Vout: op.Vout}}); uerr != nil {
-			if strings.Contains(uerr.Error(), "expected locked output") {
+			if isBenignUnlockErr(uerr) {
 				continue
 			}
 			if firstErr == nil {

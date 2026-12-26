@@ -193,6 +193,7 @@ type settleFakeChain struct {
 	broadcastErrCode int
 	broadcastErrMsg  string
 	broadcastDrop    bool // drop TCP connection to simulate ambiguous transport error
+	lockFalseErr     string
 	getTxOutHook     func(txid string, vout uint32)
 	blockHeaderHook  func(bh string, confs int64)
 	mempoolPollHook  func()
@@ -383,6 +384,10 @@ func (f *settleFakeChain) start(t *testing.T) *xchain.Chain {
 			}
 			_ = json.Unmarshal(req.Params[0], &unlock)
 			_ = json.Unmarshal(req.Params[1], &ops)
+			if !unlock && f.lockFalseErr != "" {
+				reply(nil, -8, f.lockFalseErr)
+				return
+			}
 			for _, op := range ops {
 				k := fmt.Sprintf("%s:%d", op.Txid, op.Vout)
 				if unlock {

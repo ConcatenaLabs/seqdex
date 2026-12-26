@@ -336,21 +336,20 @@ func resumeGated(cfg gatedMakerConfig, party *restricted.Party) int {
 		if st.ReserveLockPending && st.Placed.Reserve.Txid != "" {
 			rc, cerr := party.Node.CoinAt(st.Placed.Reserve.Txid, st.Placed.Reserve.Vout)
 			if cerr != nil {
-				fmt.Printf("resume %s: checking pending reserve lock: %v\n", st.Placed.Txid, cerr)
-				owed++
-				continue
-			}
-			if rc != nil {
+				fmt.Printf("resume %s: warning: checking pending reserve lock: %v (continuing)\n", st.Placed.Txid, cerr)
+			} else if rc != nil {
 				if lerr := party.Node.Lock([]restricted.Coin{st.Placed.Reserve}); lerr != nil {
-					fmt.Printf("resume %s: locking pending refund reserve: %v\n", st.Placed.Txid, lerr)
-					owed++
-					continue
+					fmt.Printf("resume %s: warning: locking pending refund reserve: %v (continuing)\n", st.Placed.Txid, lerr)
+				} else {
+					st.ReserveLockPending = false
+					if werr := writeGatedState(cfg.stateDir, &st); werr != nil {
+						fmt.Printf("resume %s: warning: clearing ReserveLockPending: %v\n", st.Placed.Txid, werr)
+					}
 				}
+			} else {
 				st.ReserveLockPending = false
 				if werr := writeGatedState(cfg.stateDir, &st); werr != nil {
-					fmt.Printf("resume %s: clearing ReserveLockPending: %v\n", st.Placed.Txid, werr)
-					owed++
-					continue
+					fmt.Printf("resume %s: warning: clearing ReserveLockPending: %v\n", st.Placed.Txid, werr)
 				}
 			}
 		}

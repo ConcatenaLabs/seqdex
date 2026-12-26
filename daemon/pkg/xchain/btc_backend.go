@@ -362,24 +362,7 @@ func (b *bitcoinBTCBackend) LockBTCLegWithHook(script []byte, amountCoins string
 			}
 		}
 	}
-	unlockInputs := func(ops []Outpoint) error {
-		var firstErr error
-		for _, op := range ops {
-			if op.TxID == "" {
-				continue
-			}
-			var ok bool
-			if err := b.chain.RPC().Call(&ok, "lockunspent", true, []map[string]interface{}{{"txid": op.TxID, "vout": op.Vout}}); err != nil {
-				if strings.Contains(err.Error(), "expected locked output") {
-					continue
-				}
-				if firstErr == nil {
-					firstErr = err
-				}
-			}
-		}
-		return firstErr
-	}
+	unlockInputs := b.chain.UnlockOutpoints
 	var signed struct {
 		Hex      string `json:"hex"`
 		Complete bool   `json:"complete"`

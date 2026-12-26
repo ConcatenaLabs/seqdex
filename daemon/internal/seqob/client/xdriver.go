@@ -125,6 +125,12 @@ func (o *LiveXcOps) RespendBTCInputs(inputs []xchain.Outpoint) (string, error) {
 	}
 	return o.BTC.RespendBestInput(inputs)
 }
+func (o *LiveXcOps) UnlockBTCInputs(inputs []xchain.Outpoint) error {
+	if o.BTC == nil {
+		return nil
+	}
+	return o.BTC.UnlockOutpoints(inputs)
+}
 func (o *LiveXcOps) VerifyBTCLeg(hashH, makerClaimPub, takerRefundPub, providedScript []byte, btcLocktime uint32,
 	txid string, vout uint32, amount uint64, minConf int) (*xchain.VerifiedBTCLeg, error) {
 	// assetID "" = real BTC on the parent chain.

@@ -180,11 +180,15 @@ func TestNodeCheckTxAbsenceAndRefundGatedNeverLanded(t *testing.T) {
 		mempool         map[string]bool
 		rawTxs          map[string]map[string]interface{}
 		walletTxs       map[string]map[string]interface{}
+		knownWalletTxs  map[string]bool
 		locked          map[string]bool
 		blocks          map[int64]string
 		blockHeaders    map[string]map[string]interface{}
 		blockBodies     map[string]map[string]interface{}
 		tip             int64
+		bestBlockHash   string
+		flipTipOnCall   int
+		bestHashCalls   int
 		mempoolEntryErr string
 	}
 
@@ -245,7 +249,19 @@ func TestNodeCheckTxAbsenceAndRefundGatedNeverLanded(t *testing.T) {
 				}
 				reply(nil, -5, "Invalid or non-wallet transaction id")
 			case "abandontransaction":
-				reply(nil, -5, "Invalid or non-wallet transaction id")
+				var txid string
+				_ = json.Unmarshal(req.Params[0], &txid)
+				wt, ok := st.walletTxs[txid]
+				if !ok {
+					reply(nil, -5, "Invalid or non-wallet transaction id")
+					return
+				}
+				confs, _ := wt["confirmations"].(int)
+				if confs != 0 {
+					reply(nil, -5, "Transaction not eligible for abandonment")
+					return
+				}
+				reply(nil, 0, "")
 			case "lockunspent":
 				var unlock bool
 				var ops []struct {
@@ -254,6 +270,23 @@ func TestNodeCheckTxAbsenceAndRefundGatedNeverLanded(t *testing.T) {
 				}
 				_ = json.Unmarshal(req.Params[0], &unlock)
 				_ = json.Unmarshal(req.Params[1], &ops)
+				// Enforce real sequentiad coins.cpp validation order:
+				// unknown transaction -> expected unspent output -> expected locked output.
+				for _, op := range ops {
+					k := fmt.Sprintf("%s:%d", op.Txid, op.Vout)
+					if !st.knownWalletTxs[op.Txid] && st.walletTxs[op.Txid] == nil {
+						reply(nil, -8, "Invalid parameter, unknown transaction")
+						return
+					}
+					if st.utxos[k] == nil {
+						reply(nil, -8, "Invalid parameter, expected unspent output")
+						return
+					}
+					if unlock && !st.locked[k] {
+						reply(nil, -8, "Invalid parameter, expected locked output")
+						return
+					}
+				}
 				for _, op := range ops {
 					k := fmt.Sprintf("%s:%d", op.Txid, op.Vout)
 					if unlock {
@@ -267,6 +300,17 @@ func TestNodeCheckTxAbsenceAndRefundGatedNeverLanded(t *testing.T) {
 				reply([]string{}, 0, "")
 			case "getblockcount":
 				reply(st.tip, 0, "")
+			case "getbestblockhash":
+				st.bestHashCalls++
+				bh := st.bestBlockHash
+				if bh == "" {
+					bh = "tip-hash"
+				}
+				if st.flipTipOnCall > 0 && st.bestHashCalls >= st.flipTipOnCall {
+					reply(bh+"-reorged", 0, "")
+					return
+				}
+				reply(bh, 0, "")
 			case "getblockhash":
 				var h int64
 				_ = json.Unmarshal(req.Params[0], &h)
@@ -353,7 +397,8 @@ func TestNodeCheckTxAbsenceAndRefundGatedNeverLanded(t *testing.T) {
 			utxos: map[string]map[string]interface{}{
 				fmt.Sprintf("%s:%d", feeIn.Txid, feeIn.Vout): {"value": json.Number("0.00050000"), "asset": feeHex, "scriptPubKey": map[string]interface{}{"hex": "0014" + strings.Repeat("22", 20)}},
 			},
-			locked: map[string]bool{fmt.Sprintf("%s:%d", feeIn.Txid, feeIn.Vout): true},
+			knownWalletTxs: map[string]bool{feeIn.Txid: true},
+			locked:         map[string]bool{fmt.Sprintf("%s:%d", feeIn.Txid, feeIn.Vout): true},
 			blocks: map[int64]string{10: "blk-10"},
 			blockHeaders: map[string]map[string]interface{}{
 				"blk-10": {"height": 10, "confirmations": 11},
@@ -390,6 +435,121 @@ func TestNodeCheckTxAbsenceAndRefundGatedNeverLanded(t *testing.T) {
 		_, err := party.RefundGatedAt(placed, 2)
 		if err == nil || errors.Is(err, ErrGatedNeverLanded) {
 			t.Fatalf("expected transient RPC error (not ErrGatedNeverLanded), got %v", err)
+		}
+	})
+
+	t.Run("real_rpc_conflicted_abandon_spent_fee0_unknown_reserve_unlocks_fee1", func(t *testing.T) {
+		feeIn2 := Outpoint{Txid: strings.Repeat("23", 32), Vout: 0}
+		multiPlaced := *placed
+		multiPlaced.Inputs = []Outpoint{enclaveIn, feeIn, feeIn2}
+		multiPlaced.FeeInputs = []Outpoint{feeIn, feeIn2}
+		respendTxid := strings.Repeat("ef", 32)
+		st := &rpcState{
+			medianTime: int64(expiry) + 600,
+			tip:        80,
+			utxos: map[string]map[string]interface{}{
+				// enclaveIn spent >50 blocks ago (not in utxos, not in last 50 blocks),
+				// feeIn spent by buried respendTxid (not in utxos -> expected unspent output on unlock),
+				// feeIn2 still unspent & locked -> must be unlocked!
+				fmt.Sprintf("%s:%d", feeIn2.Txid, feeIn2.Vout): {"value": json.Number("0.00020000"), "asset": feeHex, "scriptPubKey": map[string]interface{}{"hex": "0014" + strings.Repeat("22", 20)}},
+			},
+			walletTxs: map[string]map[string]interface{}{
+				// Conflicted wallet placement tx -> abandontransaction returns -5 ineligible,
+				// gettransaction returns confirmations=-1 -> AbandonTransaction treats as benign!
+				placeTxid: {"confirmations": -1},
+			},
+			knownWalletTxs: map[string]bool{feeIn.Txid: true, feeIn2.Txid: true},
+			locked: map[string]bool{
+				fmt.Sprintf("%s:%d", feeIn.Txid, feeIn.Vout):   true,
+				fmt.Sprintf("%s:%d", feeIn2.Txid, feeIn2.Vout): true,
+			},
+			blocks: map[int64]string{70: "blk-70"},
+			blockHeaders: map[string]map[string]interface{}{
+				"blk-70": {"height": 70, "confirmations": 11},
+			},
+			blockBodies: map[string]map[string]interface{}{
+				"blk-70": {
+					"hash": "blk-70",
+					"tx": []map[string]interface{}{
+						{"txid": respendTxid, "vin": []map[string]interface{}{{"txid": feeIn.Txid, "vout": feeIn.Vout}}},
+					},
+				},
+			},
+		}
+		party := newParty(t, st)
+		txid, err := party.RefundGatedAt(&multiPlaced, 2)
+		if txid != "" || !errors.Is(err, ErrGatedNeverLanded) {
+			t.Fatalf("got (%q, %v), want (\"\", ErrGatedNeverLanded)", txid, err)
+		}
+		if st.locked[fmt.Sprintf("%s:%d", feeIn2.Txid, feeIn2.Vout)] {
+			t.Fatal("feeIn2 was not unlocked after buried conflicting spend of feeIn")
+		}
+	})
+
+	t.Run("txindex0_enclave_spent_over_50_blocks_ago_still_detects_unspent_fee_and_buried_respend", func(t *testing.T) {
+		st := &rpcState{
+			medianTime: int64(expiry) + 600,
+			tip:        200, // enclaveIn spent >50 blocks ago -> scanWindow miss
+			utxos: map[string]map[string]interface{}{
+				fmt.Sprintf("%s:%d", feeIn.Txid, feeIn.Vout): {"value": json.Number("0.00050000"), "asset": feeHex, "scriptPubKey": map[string]interface{}{"hex": "0014" + strings.Repeat("22", 20)}},
+			},
+		}
+		party := newParty(t, st)
+		abs, err := party.Node.CheckTxAbsence(placeTxid, []uint32{0}, []Outpoint{enclaveIn, feeIn})
+		if err != nil || abs != TxAbsenceInputsUnspent {
+			t.Fatalf("expected TxAbsenceInputsUnspent despite old spent enclaveIn, got (%v, %v)", abs, err)
+		}
+
+		// Tip change mid-scan fails closed.
+		st.bestHashCalls = 0
+		st.flipTipOnCall = 2
+		abs, err = party.Node.CheckTxAbsence(placeTxid, []uint32{0}, []Outpoint{enclaveIn, feeIn})
+		if err == nil || abs != TxAbsenceUnknown || !strings.Contains(err.Error(), "chain tip changed") {
+			t.Fatalf("expected tip-change fail-closed error, got (%v, %v)", abs, err)
+		}
+	})
+
+	t.Run("abandon_active_tx_fails_closed_while_conflicted_succeeds", func(t *testing.T) {
+		conflictedTx := strings.Repeat("f1", 32)
+		activeTx := strings.Repeat("f2", 32)
+		st := &rpcState{
+			walletTxs: map[string]map[string]interface{}{
+				conflictedTx: {"confirmations": -3},
+				activeTx:     {"confirmations": 2},
+			},
+		}
+		party := newParty(t, st)
+		if err := party.Node.AbandonTransaction(conflictedTx); err != nil {
+			t.Fatalf("AbandonTransaction on conflicted tx failed: %v", err)
+		}
+		if err := party.Node.AbandonTransaction(activeTx); err == nil {
+			t.Fatal("AbandonTransaction on confirmed tx must fail closed")
+		}
+	})
+
+	t.Run("unlock_each_handles_partial_spent_batch_without_leaking_remaining_locks", func(t *testing.T) {
+		feeIn2 := Outpoint{Txid: strings.Repeat("24", 32), Vout: 0}
+		st := &rpcState{
+			utxos: map[string]map[string]interface{}{
+				// feeIn is spent (not in utxos), feeIn2 is unspent & locked
+				fmt.Sprintf("%s:%d", feeIn2.Txid, feeIn2.Vout): {"value": json.Number("0.00020000"), "asset": feeHex, "scriptPubKey": map[string]interface{}{"hex": "0014" + strings.Repeat("22", 20)}},
+			},
+			knownWalletTxs: map[string]bool{feeIn.Txid: true, feeIn2.Txid: true},
+			locked: map[string]bool{
+				fmt.Sprintf("%s:%d", feeIn.Txid, feeIn.Vout):   true,
+				fmt.Sprintf("%s:%d", feeIn2.Txid, feeIn2.Vout): true,
+			},
+		}
+		party := newParty(t, st)
+		err := party.Node.UnlockEach([]Coin{
+			{Txid: feeIn.Txid, Vout: feeIn.Vout},
+			{Txid: feeIn2.Txid, Vout: feeIn2.Vout},
+		})
+		if err != nil {
+			t.Fatalf("UnlockEach failed on partial-spent coins: %v", err)
+		}
+		if st.locked[fmt.Sprintf("%s:%d", feeIn2.Txid, feeIn2.Vout)] {
+			t.Fatal("UnlockEach leaked lock on feeIn2 when feeIn was already spent")
 		}
 	})
 }

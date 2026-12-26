@@ -212,20 +212,32 @@ func ResumeRestricted(r *RestrictedSwap, res *RestrictedResult, newOps func(hash
 			switch abs {
 			case restricted.TxAbsencePresent:
 				// If the seller crashed between broadcast and persistent locking
-				// of l.Reserve, restore persistent wallet locks on any still-unspent
-				// reserve coins now before continuing settlement.
-				for _, rc := range l.Reserve {
-					if rc.Txid == "" {
-						continue
-					}
-					live, cerr := r.Party.Node.CoinAt(rc.Txid, rc.Vout)
-					if cerr != nil {
-						return res, fmt.Errorf("checking refund reserve %s:%d before settlement: %w", rc.Txid, rc.Vout, cerr)
-					}
-					if live != nil {
-						if lerr := r.Party.Node.Lock([]restricted.Coin{rc}); lerr != nil {
-							return res, fmt.Errorf("restoring persistent lock on refund reserve %s:%d: %w", rc.Txid, rc.Vout, lerr)
+				// of l.Reserve, attempt to restore persistent wallet locks on
+				// still-unspent reserve coins. Failures (e.g. -8 expected unspent
+				// output after an evicted 0-conf refund) are logged as warnings
+				// and never block sellerResumeOnce (BTC secret claim / re-refund).
+				if res.ReserveLockPending {
+					allHandled := true
+					for _, rc := range l.Reserve {
+						if rc.Txid == "" {
+							continue
 						}
+						live, cerr := r.Party.Node.CoinAt(rc.Txid, rc.Vout)
+						if cerr != nil {
+							r.logf("warning: checking pending refund reserve %s:%d: %v (continuing settlement)", rc.Txid, rc.Vout, cerr)
+							allHandled = false
+							continue
+						}
+						if live != nil {
+							if lerr := r.Party.Node.Lock([]restricted.Coin{rc}); lerr != nil {
+								r.logf("warning: restoring persistent lock on refund reserve %s:%d: %v (continuing settlement)", rc.Txid, rc.Vout, lerr)
+								allHandled = false
+							}
+						}
+					}
+					if allHandled {
+						res.ReserveLockPending = false
+						r.update(res)
 					}
 				}
 			case restricted.TxAbsenceConflictingSpend:
@@ -299,6 +311,11 @@ func ResumeRestricted(r *RestrictedSwap, res *RestrictedResult, newOps func(hash
 					if ab, ok := r.Ops.(btcTxAbandoner); ok {
 						if abErr := ab.AbandonBTCTx(res.BtcLeg.Funded.TxID); abErr != nil {
 							return res, fmt.Errorf("abandon unmined BTC lock %s: %w", res.BtcLeg.Funded.TxID, abErr)
+						}
+					}
+					if ul, ok := r.Ops.(btcInputUnlocker); ok {
+						if uerr := ul.UnlockBTCInputs(res.BtcLeg.Inputs); uerr != nil {
+							return res, fmt.Errorf("unlocking unused BTC funding inputs: %w", uerr)
 						}
 					}
 					return end("BTC lock never landed on chain (funding input spent elsewhere)")

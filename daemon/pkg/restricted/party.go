@@ -295,7 +295,7 @@ func (r *LockReservation) finishCleanup(node *Node, spent, enclaveDone bool, enc
 	}
 	var err error
 	if !spent && len(feeCoins) > 0 {
-		err = node.Unlock(feeCoins)
+		err = node.UnlockEach(feeCoins)
 	}
 	if err == nil {
 		node.unreserve(feeCoins)
