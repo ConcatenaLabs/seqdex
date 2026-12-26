@@ -190,6 +190,9 @@ type settleFakeChain struct {
 	blocksByH    map[int64]settleBlock
 	headersByBH  map[string]map[string]interface{}
 	broadcastTxs     []*transaction.Transaction
+	broadcastErrCode int
+	broadcastErrMsg  string
+	broadcastDrop    bool // drop TCP connection to simulate ambiguous transport error
 	getTxOutHook     func(txid string, vout uint32)
 	blockHeaderHook  func(bh string, confs int64)
 	mempoolPollHook  func()
@@ -288,6 +291,16 @@ func (f *settleFakeChain) start(t *testing.T) *xchain.Chain {
 				return
 			}
 			reply(f.mempool, 0, "")
+		case "getmempoolentry":
+			var txid string
+			_ = json.Unmarshal(req.Params[0], &txid)
+			for _, mt := range f.mempool {
+				if mt == txid {
+					reply(map[string]interface{}{"vsize": 300}, 0, "")
+					return
+				}
+			}
+			reply(nil, -5, "Transaction not in mempool")
 		case "getrawtransaction":
 			var txid string
 			_ = json.Unmarshal(req.Params[0], &txid)
@@ -393,6 +406,24 @@ func (f *settleFakeChain) start(t *testing.T) *xchain.Chain {
 			outHex, _ := tx.ToHex()
 			reply(map[string]interface{}{"hex": outHex, "complete": true}, 0, "")
 		case "sendrawtransaction":
+			if f.broadcastDrop {
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, herr := hj.Hijack(); herr == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+				reply(nil, -1, "hijack unavailable")
+				return
+			}
+			if f.broadcastErrMsg != "" {
+				code := f.broadcastErrCode
+				if code == 0 {
+					code = -26
+				}
+				reply(nil, code, f.broadcastErrMsg)
+				return
+			}
 			var rawHex string
 			_ = json.Unmarshal(req.Params[0], &rawHex)
 			tx, err := transaction.NewTxFromHex(rawHex)
@@ -1480,16 +1511,249 @@ func TestBuyerResumeRefundBeyondFiftyBlocksAndStates(t *testing.T) {
 		fx4 := newRestrictedSettleFixture(t, 1_700_000_000+600)
 		st4 := fx4.sellerState()
 		st4.Asset = ""
-		wrongParty := *fx4.sellerParty
-		wrongParty.Asset = strings.Repeat("99", 32)
+		wrongParty := &restricted.Party{
+			Node:   fx4.sellerParty.Node,
+			Policy: fx4.sellerParty.Policy,
+			AID:    fx4.sellerParty.AID,
+			Key:    fx4.sellerParty.Key,
+			Asset:  strings.Repeat("99", 32),
+		}
 		r4 := &RestrictedSwap{
-			Party:         &wrongParty,
+			Party:         wrongParty,
 			BtcMedianTime: func() (int64, error) { return int64(fx4.tSeq) + 600, nil },
 			RfaPerVb:      2,
 		}
 		out4, err := ResumeRestricted(r4, st4, func([]byte) (XcOps, error) { return fx4.ops, nil })
 		if err == nil || out4.Asset != "" {
 			t.Fatalf("expected wrong -base rejected without mutating legacy Asset, got (%+v, %v)", out4, err)
+		}
+	})
+
+	t.Run("claim-broadcast-definite-rejection-clears-raw-and-transport-retains", func(t *testing.T) {
+		setupFutureBuyer := func(t *testing.T) (*restrictedSettleFixture, int64) {
+			t.Helper()
+			now := time.Now().Unix()
+			fx := newRestrictedSettleFixture(t, now)
+			tSeq := uint32(now + int64(3*time.Hour/time.Second))
+			tBtc := tSeq + uint32(25*time.Hour/time.Second)
+			fx.tSeq, fx.tBtc = tSeq, tBtc
+			fx.locked.Terms.TSeq = tSeq
+
+			policyKey, _ := btcec.NewPrivateKey()
+			policyX := restricted.XOnly(policyKey)
+			sellerX := restricted.XOnly(fx.sellerParty.Key)
+			buyerX := restricted.XOnly(fx.buyerParty.Key)
+			sellerEnc, _ := covenant.EnclaveTree(sellerX, policyX, nil)
+			buyerEnc, _ := covenant.EnclaveTree(buyerX, policyX, nil)
+			genesis, _ := restricted.ReverseHex(strings.Repeat("00", 31) + "01")
+
+			var htlcCoin, potCoin restricted.Coin
+			var rebuiltHTLC *covenant.TapTree
+			cosignSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/assets/"+fx.buyerParty.Asset:
+					_ = json.NewEncoder(w).Encode(restricted.Asset{ID: fx.buyerParty.Asset, Ticker: "RST", PolicyPub: hex.EncodeToString(policyX[:])})
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/users/"+fx.buyerParty.AID:
+					_ = json.NewEncoder(w).Encode(map[string]interface{}{"pubkeys": []string{hex.EncodeToString(buyerX[:])}})
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/users/"+fx.sellerParty.AID+"/address":
+					_ = json.NewEncoder(w).Encode(map[string]interface{}{"script_pubkey": hex.EncodeToString(sellerEnc.ScriptPubKey)})
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/users/"+fx.buyerParty.AID+"/address":
+					_ = json.NewEncoder(w).Encode(map[string]interface{}{"script_pubkey": hex.EncodeToString(buyerEnc.ScriptPubKey)})
+				case r.Method == http.MethodPost && r.URL.Path == "/v1/cosign":
+					var req restricted.CosignRequest
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					u, err := restricted.ParseTx(req.Tx)
+					if err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+					u.Coins = []restricted.Coin{htlcCoin, potCoin}
+					cl := rebuiltHTLC.Leaves["claim"]
+					h0 := u.Sighash(0, cl.Script, genesis)
+					sig, _ := restricted.Sign(policyKey, h0)
+					_ = json.NewEncoder(w).Encode(restricted.CosignResponse{
+						Sigs: []restricted.CosignSig{{
+							Input: 0, Sighash: hex.EncodeToString(h0[:]),
+							Leaf: hex.EncodeToString(cl.Script), Control: hex.EncodeToString(cl.Control),
+							PolicySig: hex.EncodeToString(sig),
+						}},
+					})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(cosignSrv.Close)
+			fx.buyerParty.Policy = restricted.NewPolicy(cosignSrv.URL)
+			fx.sellerParty.Policy = restricted.NewPolicy(cosignSrv.URL)
+			sw, err := fx.buyerParty.Rebuild(fx.locked.Terms)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rebuiltHTLC, potTree, err := sw.Trees()
+			if err != nil {
+				t.Fatal(err)
+			}
+			htlcCoin = restricted.Coin{Txid: fx.locked.Txid, Vout: 0, Asset: sw.Asset, Value: sw.Value, Script: rebuiltHTLC.ScriptPubKey}
+			potCoin = restricted.Coin{Txid: fx.locked.Txid, Vout: 1, Asset: sw.PotAsset, Value: sw.PotValue, Script: potTree.ScriptPubKey}
+			fx.chain.utxos[fmt.Sprintf("%s:%d", fx.locked.Txid, 0)].spkHex = hex.EncodeToString(rebuiltHTLC.ScriptPubKey)
+			fx.chain.utxos[fmt.Sprintf("%s:%d", fx.locked.Txid, 1)].spkHex = hex.EncodeToString(potTree.ScriptPubKey)
+			return fx, now
+		}
+
+		// Definite JSON-RPC rejection (-26) clears SeqClaimRaw & SeqClaimTxid so a
+		// later resume past ClaimCutoff never broadcasts the unexposed secret.
+		fx, now := setupFutureBuyer(t)
+		fx.chain.broadcastErrCode = -26
+		fx.chain.broadcastErrMsg = "min relay fee not met"
+		st := fx.buyerState()
+		r := &RestrictedSwap{
+			Ops:           fx.ops,
+			Party:         fx.buyerParty,
+			BtcMedianTime: func() (int64, error) { return now, nil },
+			RfaPerVb:      2,
+			BtcFee:        1000,
+		}
+		err := r.signPersistAndBroadcastClaim(st, *st.Terms, *st.HTLCAt, *st.PotAt, fx.secret, st.TBtc)
+		if err == nil {
+			t.Fatal("expected broadcast rejection error")
+		}
+		if st.SeqClaimRaw != "" || st.SeqClaimTxid != "" {
+			t.Fatalf("definite RPC rejection must clear SeqClaimRaw and SeqClaimTxid, got txid=%q rawLen=%d", st.SeqClaimTxid, len(st.SeqClaimRaw))
+		}
+		// Advance past ClaimCutoff (still before T_btc): ResumeRestricted must NOT broadcast.
+		fx.chain.broadcastErrMsg = ""
+		fx.chain.medianTime = int64(fx.tSeq) - 300
+		out, rerr := ResumeRestricted(r, st, func([]byte) (XcOps, error) { return fx.ops, nil })
+		if !errors.Is(rerr, ErrXcRefundNotDue) || len(fx.chain.broadcastTxs) != 0 || !out.Pending() {
+			t.Fatalf("resume past ClaimCutoff after definite rejection must not broadcast, got (%+v, %v, broadcasts=%d)", out, rerr, len(fx.chain.broadcastTxs))
+		}
+
+		// Ambiguous transport error retains SeqClaimRaw & SeqClaimTxid.
+		fx2, now2 := setupFutureBuyer(t)
+		fx2.chain.broadcastDrop = true
+		st2 := fx2.buyerState()
+		r2 := &RestrictedSwap{
+			Ops:           fx2.ops,
+			Party:         fx2.buyerParty,
+			BtcMedianTime: func() (int64, error) { return now2, nil },
+			RfaPerVb:      2,
+			BtcFee:        1000,
+		}
+		err2 := r2.signPersistAndBroadcastClaim(st2, *st2.Terms, *st2.HTLCAt, *st2.PotAt, fx2.secret, st2.TBtc)
+		if err2 == nil {
+			t.Fatal("expected transport error on dropped connection")
+		}
+		if st2.SeqClaimRaw == "" || st2.SeqClaimTxid == "" {
+			t.Fatalf("ambiguous transport error must retain SeqClaimRaw and SeqClaimTxid, got txid=%q rawLen=%d", st2.SeqClaimTxid, len(st2.SeqClaimRaw))
+		}
+	})
+
+	t.Run("unmined-buyer-claim-does-not-block-btc-refund-at-tbtc", func(t *testing.T) {
+		// (a) waitBuyerClaimBuried exits cleanly when 0-conf mempool claim reaches T_btc.
+		fxA := newRestrictedSettleFixture(t, 1_700_000_000+600)
+		claimTxid := strings.Repeat("c5", 32)
+		delete(fxA.chain.utxos, fmt.Sprintf("%s:%d", fxA.locked.Txid, 0))
+		fxA.chain.mempool = []string{claimTxid}
+		fxA.chain.rawTxs[claimTxid] = map[string]interface{}{
+			"vin": []map[string]interface{}{{"txid": fxA.locked.Txid, "vout": 0, "txinwitness": []string{"aabb", hex.EncodeToString(fxA.secret)}}},
+		}
+		stA := fxA.buyerState()
+		stA.SeqClaimTxid = claimTxid
+		ctxA, cancelA := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelA()
+		rA := &RestrictedSwap{
+			Ops:           fxA.ops,
+			Party:         fxA.buyerParty,
+			Ctx:           ctxA,
+			BtcMedianTime: func() (int64, error) { return int64(fxA.tBtc) + 60, nil },
+			RfaPerVb:      2,
+			Timing:        XcTiming{Poll: 5 * time.Millisecond},
+		}
+		errA := rA.waitBuyerClaimBuried(stA, *stA.Terms, *stA.HTLCAt, *stA.PotAt, stA.BtcLegHeight, fxA.secret)
+		if errA == nil || errors.Is(errA, ErrXcCanceled) || !strings.Contains(errA.Error(), "T_btc") {
+			t.Fatalf("waitBuyerClaimBuried must exit cleanly at T_btc on 0-conf mempool claim, got %v", errA)
+		}
+
+		// (b) ResumeRestricted with 0-conf mempool claim at T_btc (!btcClaimedBySeller) refunds BTC.
+		fxB := newRestrictedSettleFixture(t, 1_700_000_000+600)
+		delete(fxB.chain.utxos, fmt.Sprintf("%s:%d", fxB.locked.Txid, 0))
+		fxB.chain.mempool = []string{claimTxid}
+		fxB.chain.rawTxs[claimTxid] = map[string]interface{}{
+			"vin": []map[string]interface{}{{"txid": fxB.locked.Txid, "vout": 0, "txinwitness": []string{"aabb", hex.EncodeToString(fxB.secret)}}},
+		}
+		stB := fxB.buyerState()
+		stB.SeqClaimTxid = claimTxid
+		rB := &RestrictedSwap{
+			Party:         fxB.buyerParty,
+			BtcMedianTime: func() (int64, error) { return int64(fxB.tBtc) + 60, nil },
+			RfaPerVb:      2,
+			BtcFee:        1000,
+		}
+		outB, errB := ResumeRestricted(rB, stB, func([]byte) (XcOps, error) { return fxB.ops, nil })
+		if errB != nil || outB.Settled || !strings.Contains(outB.Ended, "btc-refund-tx") || fxB.ops.btcRefundCalls != 1 {
+			t.Fatalf("ResumeRestricted with 0-conf mempool claim at T_btc must refund BTC, got (%+v, %v, refunds=%d)", outB, errB, fxB.ops.btcRefundCalls)
+		}
+
+		// (c) ResumeRestricted with evicted SeqClaimRaw at T_btc (!btcClaimedBySeller) refunds BTC without rebroadcasting.
+		fxC := newRestrictedSettleFixture(t, 1_700_000_000+600)
+		stC := fxC.buyerState()
+		stC.SeqClaimTxid = claimTxid
+		stC.SeqClaimRaw = "02000000deadbeef"
+		rC := &RestrictedSwap{
+			Party:         fxC.buyerParty,
+			BtcMedianTime: func() (int64, error) { return int64(fxC.tBtc) + 60, nil },
+			RfaPerVb:      2,
+			BtcFee:        1000,
+		}
+		outC, errC := ResumeRestricted(rC, stC, func([]byte) (XcOps, error) { return fxC.ops, nil })
+		if errC != nil || outC.Settled || !strings.Contains(outC.Ended, "btc-refund-tx") || fxC.ops.btcRefundCalls != 1 {
+			t.Fatalf("ResumeRestricted with evicted SeqClaimRaw at T_btc must refund BTC, got (%+v, %v, refunds=%d)", outC, errC, fxC.ops.btcRefundCalls)
+		}
+		if len(fxC.chain.broadcastTxs) != 0 {
+			t.Fatalf("must not rebroadcast SeqClaimRaw at T_btc when BTC is refundable, got %d broadcasts", len(fxC.chain.broadcastTxs))
+		}
+	})
+
+	t.Run("buyer-without-txindex-falls-back-to-wallet-claim-burial", func(t *testing.T) {
+		fx := newRestrictedSettleFixture(t, 1_700_000_000+600)
+		fx.chain.txindex = false
+		fx.chain.tipHeight = 90
+		delete(fx.chain.walletTxs, fx.locked.Txid)
+		delete(fx.chain.utxos, fmt.Sprintf("%s:%d", fx.locked.Txid, 0))
+
+		claimTxid := strings.Repeat("c8", 32)
+		fx.chain.walletTxs[claimTxid] = map[string]interface{}{"blockhash": "blk-12", "confirmations": 79}
+		fx.chain.headersByBH["blk-12"] = map[string]interface{}{"height": 12, "confirmations": 79}
+
+		st := fx.buyerState()
+		st.HTLCBlockHash = "" // forces SpendWitnessInfoSince to fail past 50 blocks without txindex
+		st.SeqClaimTxid = claimTxid
+		r := &RestrictedSwap{
+			Party:         fx.buyerParty,
+			BtcMedianTime: func() (int64, error) { return int64(fx.tBtc) + 60, nil },
+			RfaPerVb:      2,
+		}
+		out, err := ResumeRestricted(r, st, func([]byte) (XcOps, error) { return fx.ops, nil })
+		if err != nil || !out.Settled || out.Pending() || fx.ops.btcRefundCalls != 0 {
+			t.Fatalf("expected Settled via wallet gettransaction burial fallback, got (%+v, %v, refunds=%d)", out, err, fx.ops.btcRefundCalls)
+		}
+	})
+
+	t.Run("legacy-pre-hashh-seller-resumes-to-ended", func(t *testing.T) {
+		fx := newRestrictedSettleFixture(t, 1_700_000_000)
+		legacy := &RestrictedResult{
+			BtcKeyHex: hex.EncodeToString(fx.btcKey.Bytes()),
+			TBtc:      fx.tBtc,
+		}
+		r := &RestrictedSwap{
+			Party:         fx.sellerParty,
+			BtcMedianTime: func() (int64, error) { return int64(fx.tSeq), nil },
+			RfaPerVb:      2,
+		}
+		out, err := ResumeRestricted(r, legacy, nil)
+		if err != nil || out.Pending() || out.Role != "seller" || out.Ended == "" {
+			t.Fatalf("legacy pre-HashH seller should infer seller and end cleanly, got (%+v, %v)", out, err)
 		}
 	})
 

@@ -63,6 +63,11 @@ func inferRestrictedRole(res *RestrictedResult, party *restricted.Party) string 
 	if res.Secret != "" && res.BtcLeg != nil {
 		return "buyer"
 	}
+	// Legacy seller state files persisted BtcKeyHex (and TBtc) before receiving
+	// XcBtcLegFunded (HashH/BtcLeg/Locked/Secret all empty).
+	if res.Locked == nil && res.BtcLeg == nil && res.Terms == nil && res.Secret == "" && res.HashH == "" && res.BtcKeyHex != "" {
+		return "seller"
+	}
 	return ""
 }
 
@@ -126,9 +131,13 @@ func ResumeRestricted(r *RestrictedSwap, res *RestrictedResult, newOps func(hash
 		r.RfaPerVb = restricted.DefaultRefundRfaPerVb
 	}
 	if res.Asset != "" && res.Asset != r.Party.Asset {
-		p := *r.Party
-		p.Asset = res.Asset
-		r.Party = &p
+		r.Party = &restricted.Party{
+			Node:   r.Party.Node,
+			Policy: r.Party.Policy,
+			AID:    r.Party.AID,
+			Key:    r.Party.Key,
+			Asset:  res.Asset,
+		}
 	}
 	if r.Ctx == nil {
 		r.Ctx = context.Background()
@@ -265,6 +274,10 @@ func ResumeRestricted(r *RestrictedSwap, res *RestrictedResult, newOps func(hash
 			r.update(res)
 		}
 
+		tBtc := res.TBtc
+		if tBtc == 0 {
+			tBtc = res.BtcLeg.Locktime
+		}
 		htlcSpent := false
 		htlcUnknown := false
 		var spendErr error
@@ -273,7 +286,8 @@ func ResumeRestricted(r *RestrictedSwap, res *RestrictedResult, newOps func(hash
 			// settled only once buried RefundDepth deep; spent by the refund,
 			// the BTC must come home. On a lookup error (e.g. reorged lock or
 			// unreadable block without -txindex), block any new claim so s is
-			// not revealed, but still allow BTC refund once T_btc has passed.
+			// not revealed, check our saved SeqClaimTxid via wallet fallback,
+			// and still allow BTC refund once T_btc has passed.
 			info, w, err := r.Party.Node.SpendWitnessInfoSince(res.HTLCAt.Txid, res.HTLCAt.Vout, res.HTLCBlockHash)
 			if err != nil {
 				htlcUnknown = true
@@ -287,6 +301,15 @@ func ResumeRestricted(r *RestrictedSwap, res *RestrictedResult, newOps func(hash
 						r.update(res)
 					}
 					if info.BlockHash == "" {
+						// If the claim is still only 0-conf in the mempool once
+						// T_btc has passed and the seller has not taken the BTC,
+						// fall through to refunding the BTC instead of stranding it.
+						if !btcClaimedBySeller {
+							if btcMTP, merr := r.BtcMedianTime(); merr == nil && btcMTP >= int64(tBtc) {
+								r.logf("resume: buyer claim %s is still unconfirmed in mempool at T_btc %d; refunding BTC", info.TxID, tBtc)
+								goto refundBTC
+							}
+						}
 						return res, fmt.Errorf("buyer claim %s is still in the mempool; waiting for %d confirmations", info.TxID, restricted.RefundDepth)
 					}
 					buried, berr := r.Party.Node.BlockBuried(info.BlockHash, restricted.RefundDepth)
@@ -304,8 +327,11 @@ func ResumeRestricted(r *RestrictedSwap, res *RestrictedResult, newOps func(hash
 			} else if res.SeqClaimTxid != "" {
 				r.logf("resume: our claim %s is not mined and the HTLC is unspent: claiming again", res.SeqClaimTxid)
 			}
-		} else if res.SeqClaimTxid != "" {
-			// Legacy buyer state recorded SeqClaimTxid without HTLCAt: confirm burial directly.
+		}
+		if (res.HTLCAt == nil || htlcUnknown) && res.SeqClaimTxid != "" {
+			// Legacy state without HTLCAt, or non-txindex node where HTLC spend
+			// lookup failed past 50 blocks: confirm our own claim via wallet
+			// gettransaction fallback and BlockBuried.
 			if bh, berr := r.Party.Node.Chain.BlockHashOfTx(res.SeqClaimTxid); berr == nil && bh != "" {
 				if buried, err := r.Party.Node.BlockBuried(bh, restricted.RefundDepth); err == nil && buried {
 					res.Settled = true
@@ -314,15 +340,23 @@ func ResumeRestricted(r *RestrictedSwap, res *RestrictedResult, newOps func(hash
 				}
 			}
 		}
-		tBtc := res.TBtc
-		if tBtc == 0 {
-			tBtc = res.BtcLeg.Locktime
-		}
 		if !htlcSpent && !htlcUnknown && res.HTLCAt != nil {
 			// If we already signed and persisted a claim (exposing s), rebroadcast
-			// it whenever the HTLC is unspent — even past the cut-off, since the
-			// pre-signed claim remains valid until T_seq and s is already public.
+			// it whenever the HTLC is unspent — unless T_btc has already passed
+			// without the seller claiming the BTC, in which case refund BTC.
 			if res.SeqClaimRaw != "" {
+				pastTBtc := false
+				if !btcClaimedBySeller {
+					btcMTP, merr := r.BtcMedianTime()
+					if merr != nil {
+						return res, merr
+					}
+					pastTBtc = btcMTP >= int64(tBtc)
+				}
+				if pastTBtc {
+					r.logf("resume: saved buyer claim %s is unmined at T_btc %d; refunding BTC instead of rebroadcasting", res.SeqClaimTxid, tBtc)
+					goto refundBTC
+				}
 				hc, err := r.Party.Node.CoinAt(res.HTLCAt.Txid, res.HTLCAt.Vout)
 				if err != nil {
 					return res, err
@@ -361,6 +395,7 @@ func ResumeRestricted(r *RestrictedSwap, res *RestrictedResult, newOps func(hash
 				}
 			}
 		}
+	refundBTC:
 		if btcClaimedBySeller {
 			return res, fmt.Errorf("BTC leg already claimed by seller; Sequentia HTLC is not settled yet")
 		}

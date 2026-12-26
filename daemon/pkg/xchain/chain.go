@@ -577,6 +577,40 @@ func (c *Chain) Broadcast(rawHex string) (string, error) {
 	return txid, c.rpc.Call(&txid, "sendrawtransaction", rawHex)
 }
 
+// IsDefiniteBroadcastRejection reports whether err is a definite JSON-RPC
+// rejection from sendrawtransaction AND probing the node confirms txid is
+// absent from the mempool, txindex/chain (-5), and wallet active chain.
+// Returns false on transport/timeout errors or if txid may already be present,
+// so callers retain recovery material whenever exposure cannot be ruled out.
+func (c *Chain) IsDefiniteBroadcastRejection(txid string, err error) bool {
+	if txid == "" || err == nil {
+		return false
+	}
+	var re *rpcErr
+	if !errors.As(err, &re) {
+		return false
+	}
+	var mpEntry json.RawMessage
+	mpErr := c.rpc.Call(&mpEntry, "getmempoolentry", txid)
+	var mpRE *rpcErr
+	if !errors.As(mpErr, &mpRE) || mpRE.Code != -5 {
+		return false
+	}
+	var probe json.RawMessage
+	perr := c.rpc.Call(&probe, "getrawtransaction", txid, false)
+	var pre *rpcErr
+	if !errors.As(perr, &pre) || pre.Code != -5 {
+		return false
+	}
+	var wtx struct {
+		Confirmations int64 `json:"confirmations"`
+	}
+	if werr := c.rpc.Call(&wtx, "gettransaction", txid); werr == nil && wtx.Confirmations > 0 {
+		return false
+	}
+	return true
+}
+
 // TryBroadcast is like Broadcast but returns the node's rejection error (used by
 // the negative refund-before-timeout test).
 func (c *Chain) TryBroadcast(rawHex string) (string, error) {

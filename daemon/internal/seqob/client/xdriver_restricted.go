@@ -322,6 +322,15 @@ func (r *RestrictedSwap) signPersistAndBroadcastClaim(res *RestrictedResult, ter
 	r.update(res)
 	btxid, err := r.Party.Node.Chain.Broadcast(rawHex)
 	if err != nil {
+		// Only clear the persisted signed claim when the node returned a
+		// definite JSON-RPC rejection and confirmed txid is absent from both
+		// the mempool and chain (never exposed). Retain SeqClaimRaw on
+		// transport/timeout errors where exposure cannot be ruled out.
+		if r.Party.Node.Chain.IsDefiniteBroadcastRejection(txid, err) {
+			res.SeqClaimTxid = ""
+			res.SeqClaimRaw = ""
+			r.update(res)
+		}
 		return fmt.Errorf("claim broadcast: %w (the BTC refunds at T_btc %d)", err, tBtc)
 	}
 	if btxid != "" && btxid != res.SeqClaimTxid {
@@ -405,10 +414,18 @@ func (r *RestrictedSwap) waitBuyerClaimBuried(res *RestrictedResult, terms restr
 						return nil
 					}
 				}
+				if btcMTP, merr := r.BtcMedianTime(); merr == nil && btcMTP >= int64(res.TBtc) {
+					return fmt.Errorf("buyer claim %s is not buried by T_btc %d; resume to reconcile or refund BTC", info.TxID, res.TBtc)
+				}
 			} else {
 				return fmt.Errorf("HTLC %s:%d was spent without the swap secret (%s); refund BTC at T_btc %d", htlc.Txid, htlc.Vout, info.TxID, res.TBtc)
 			}
 		} else {
+			// If Bitcoin's median time has already reached T_btc while the claim
+			// is unmined/evicted, stop rebroadcasting and let recovery refund BTC.
+			if btcMTP, merr := r.BtcMedianTime(); merr == nil && btcMTP >= int64(res.TBtc) {
+				return fmt.Errorf("buyer claim %s still unmined at T_btc %d; resume to reconcile or refund BTC", res.SeqClaimTxid, res.TBtc)
+			}
 			// Claim disappeared (evicted or reorged). If we already persisted the
 			// signed raw claim (secret already public), rebroadcast it regardless
 			// of cut-off; otherwise only build a new claim before cut-off.
@@ -429,9 +446,6 @@ func (r *RestrictedSwap) waitBuyerClaimBuried(res *RestrictedResult, terms restr
 				} else {
 					return fmt.Errorf("buyer claim %s evicted after cut-off; resume to refund BTC at T_btc %d", res.SeqClaimTxid, res.TBtc)
 				}
-			}
-			if btcMTP, merr := r.BtcMedianTime(); merr == nil && btcMTP >= int64(res.TBtc) {
-				return fmt.Errorf("buyer claim %s still unmined at T_btc %d; resume to reconcile or refund BTC", res.SeqClaimTxid, res.TBtc)
 			}
 		}
 		timer := time.NewTimer(r.Timing.Poll)

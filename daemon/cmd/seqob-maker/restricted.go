@@ -71,10 +71,25 @@ func buildRestrictedOffer(cfg restrictedMakerConfig, policyX [32]byte) *seqobv1.
 	return o
 }
 
+// validateSessionID ensures a session identifier is a safe single filename
+// component with no path separators or traversal elements.
+func validateSessionID(sid string) error {
+	if sid == "" || sid == "." || sid == ".." ||
+		strings.Contains(sid, "..") ||
+		strings.ContainsAny(sid, "/\\\x00") ||
+		filepath.Base(sid) != sid {
+		return fmt.Errorf("invalid session id %q", sid)
+	}
+	return nil
+}
+
 // lockRestrictedSession acquires a non-blocking exclusive flock for a single
 // restricted swap session so a live maker and concurrent -resume invocations
 // never read-modify-overwrite each other's state files.
 func lockRestrictedSession(dir, sid string) (func(), error) {
+	if err := validateSessionID(sid); err != nil {
+		return nil, err
+	}
 	p := filepath.Join(dir, ".restricted-"+sid+".lock")
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
@@ -93,6 +108,9 @@ func lockRestrictedSession(dir, sid string) (func(), error) {
 // writeRestrictedStateErr persists a lift's state atomically using a unique
 // temp file so concurrent writers never corrupt each other's temp inode.
 func writeRestrictedStateErr(dir, sid string, r *client.RestrictedResult) error {
+	if err := validateSessionID(sid); err != nil {
+		return err
+	}
 	b, err := json.MarshalIndent(r, "", " ")
 	if err != nil {
 		return err
@@ -281,34 +299,45 @@ func runRestrictedMaker(cfg restrictedMakerConfig) {
 	srv := &restrictedServer{relay: c.relay, wsURL: wsURL, key: c.makerKey, expiry: c.expiry, whole: c.assetAmt, ws: ws,
 		quote: quote, exit: os.Exit, retryPause: time.Minute,
 		lift: func(sid string, o *seqobv1.Offer, cr *client.Crypter, in chan []byte, send func([]byte) error) (string, bool, error) {
-			if unlock, lerr := lockRestrictedSession(c.stateDir, sid); lerr == nil {
-				defer unlock()
-			}
-			r := &client.RestrictedSwap{Party: party, Crypter: cr, BtcMedianTime: btcMTP,
-				Value: c.assetAmt, BtcAmount: c.btcAmt, PotAsset: cfg.potAsset, PotAmount: cfg.potAmount,
-				RfaPerVb: cfg.rfaPerVb, BtcFee: c.spendFee, MinBTCConf: c.minBTCConf,
-				Log:      func(f string, a ...interface{}) { fmt.Printf("lift "+sid+": "+f+"\n", a...) },
-				OnUpdate: func(res *client.RestrictedResult) { writeRestrictedState(c.stateDir, sid, res) }}
-			var res *client.RestrictedResult
-			var err error
-			if side == "sell" {
-				res, err = client.RunMakerRestrictedSell(r, newOps, in, send)
-			} else {
-				res, err = client.RunMakerRestrictedBuy(r, newOps, in, send)
-			}
-			if res != nil {
-				writeRestrictedState(c.stateDir, sid, res)
-			}
-			if err != nil || res == nil || !res.Settled {
-				return "", false, err
-			}
-			txid := res.BtcClaimTxid
-			if txid == "" {
-				txid = res.SeqClaimTxid
-			}
-			return txid, true, nil
+			return runLockedRestrictedLift(c.stateDir, sid, func() (string, bool, error) {
+				r := &client.RestrictedSwap{Party: party, Crypter: cr, BtcMedianTime: btcMTP,
+					Value: c.assetAmt, BtcAmount: c.btcAmt, PotAsset: cfg.potAsset, PotAmount: cfg.potAmount,
+					RfaPerVb: cfg.rfaPerVb, BtcFee: c.spendFee, MinBTCConf: c.minBTCConf,
+					Log:      func(f string, a ...interface{}) { fmt.Printf("lift "+sid+": "+f+"\n", a...) },
+					OnUpdate: func(res *client.RestrictedResult) { writeRestrictedState(c.stateDir, sid, res) }}
+				var res *client.RestrictedResult
+				var err error
+				if side == "sell" {
+					res, err = client.RunMakerRestrictedSell(r, newOps, in, send)
+				} else {
+					res, err = client.RunMakerRestrictedBuy(r, newOps, in, send)
+				}
+				if res != nil {
+					writeRestrictedState(c.stateDir, sid, res)
+				}
+				if err != nil || res == nil || !res.Settled {
+					return "", false, err
+				}
+				txid := res.BtcClaimTxid
+				if txid == "" {
+					txid = res.SeqClaimTxid
+				}
+				return txid, true, nil
+			})
 		}}
 	srv.serve(o)
+}
+
+// runLockedRestrictedLift acquires the per-session exclusive flock before
+// running fn and fails closed if sid is invalid or the session lock cannot be
+// acquired.
+func runLockedRestrictedLift(stateDir, sid string, fn func() (string, bool, error)) (string, bool, error) {
+	unlock, lerr := lockRestrictedSession(stateDir, sid)
+	if lerr != nil {
+		return "", false, fmt.Errorf("lock session %s: %w", sid, lerr)
+	}
+	defer unlock()
+	return fn()
 }
 
 // resumeRestricted finishes every unsettled swap saved under -xstate-dir, in

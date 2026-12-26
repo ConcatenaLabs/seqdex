@@ -251,3 +251,45 @@ func TestResumeRestrictedRejectsZeroFeeRateDirErrorAndWriteFailure(t *testing.T)
 		t.Fatalf("expected owed = 1 when state write fails, got %d", owed)
 	}
 }
+
+func TestRunLockedRestrictedLiftFailsClosedOnBadSessionIDOrLockError(t *testing.T) {
+	dir := t.TempDir()
+	called := 0
+	fn := func() (string, bool, error) {
+		called++
+		return "tx", true, nil
+	}
+
+	for _, bad := range []string{"", ".", "..", "a/b", "a\\b", "../escape", "foo..bar"} {
+		if _, ok, err := runLockedRestrictedLift(dir, bad, fn); err == nil || ok {
+			t.Fatalf("expected invalid sid %q to fail closed, got ok=%v err=%v", bad, ok, err)
+		}
+		if err := writeRestrictedStateErr(dir, bad, &client.RestrictedResult{}); err == nil {
+			t.Fatalf("expected writeRestrictedStateErr to reject invalid sid %q", bad)
+		}
+	}
+
+	// Missing/unwritable stateDir must fail closed.
+	if _, ok, err := runLockedRestrictedLift(filepath.Join(dir, "nonexistent"), "good-sid", fn); err == nil || ok {
+		t.Fatalf("expected missing stateDir to fail closed, got ok=%v err=%v", ok, err)
+	}
+
+	// Held session lock must fail closed without invoking fn.
+	unlock, err := lockRestrictedSession(dir, "busy-sid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	if _, ok, err := runLockedRestrictedLift(dir, "busy-sid", fn); err == nil || ok {
+		t.Fatalf("expected locked session to fail closed, got ok=%v err=%v", ok, err)
+	}
+	if called != 0 {
+		t.Fatalf("lift callback must never run when lock fails, called=%d", called)
+	}
+
+	// Unlocked valid sid succeeds.
+	txid, ok, err := runLockedRestrictedLift(dir, "free-sid", fn)
+	if err != nil || !ok || txid != "tx" || called != 1 {
+		t.Fatalf("expected free valid session to succeed, got (%q, %v, %v, called=%d)", txid, ok, err, called)
+	}
+}
