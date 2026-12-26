@@ -137,8 +137,17 @@ type LegLock struct {
 	Funded   *FundedHTLC
 	Locktime uint32
 	// Inputs holds the funding transaction's input outpoints so crash recovery
-	// can verify whether a pre-broadcast persisted lock never landed on-chain.
+	// and the keeper can verify whether a lock is absent or replaced on-chain.
 	Inputs []Outpoint `json:",omitempty"`
+	// RawHex holds the raw serialized funding transaction hex (Bitcoin-format
+	// for BTC legs), captured at funding or verification time so the keeper can
+	// watch the lock's inputs and re-submit [lock, spend] via submitpackage
+	// after a reorganization.
+	RawHex string `json:",omitempty"`
+	// LockHeight is the active-chain height at which the lock was funded or
+	// first verified (0 if unknown / unconfirmed), used to bound mined
+	// replacement scans after a reorganization.
+	LockHeight int64 `json:",omitempty"`
 }
 
 // LockBTCLeg performs step 1: Alice locks the BTC leg first. Returns the funded
@@ -372,6 +381,40 @@ func (s *Swap) sizeSeqSpendFee(assetHex string, legAmount, targetNativeFee uint6
 // transaction format (Elements or Bitcoin).
 func (s *Swap) ClaimBTCLeg(leg *LegLock, bobClaim *Key, fee uint64) (string, error) {
 	return s.btcBackend.ClaimBTCLeg(leg, bobClaim, fee)
+}
+
+// WatchBTCClaim registers a BTC claim (already broadcast or not yet broadcast)
+// with the Bitcoin keeper so it watches the lock's inputs/output until burial
+// at burialDepth (at least SpendBurialDepth when 0) and can re-submit
+// [lock, claim] via submitpackage after a reorganization. No-op on non-Bitcoin
+// backends.
+func (s *Swap) WatchBTCClaim(leg *LegLock, claimKey *Key, fee uint64, existingTxid string, burialDepth int) error {
+	if kb, ok := s.btcBackend.(btcKeeperBackend); ok {
+		return kb.WatchBTCClaim(leg, claimKey, fee, existingTxid, burialDepth)
+	}
+	return nil
+}
+
+// SeqChain returns the Sequentia chain client bound to this swap (may be nil).
+func (s *Swap) SeqChain() *Chain { return s.seq }
+
+// DriveBTCKeeper runs one immediate pass of the Bitcoin keeper (if any) so
+// settle loops do not wait for the background 60s ticker after detecting an
+// eviction or mempool replacement.
+func (s *Swap) DriveBTCKeeper() {
+	if kb, ok := s.btcBackend.(btcKeeperBackend); ok {
+		kb.DriveBTCKeeper()
+	}
+}
+
+// CurrentBTCSpendTxID returns the keeper's latest tracked txid for
+// (fundTxid, vout, kind), or "" if not tracked. Callers use it to persist the
+// newest txid after an RBF or package counter-bid replacement.
+func (s *Swap) CurrentBTCSpendTxID(fundTxid string, vout uint32, kind string) string {
+	if kb, ok := s.btcBackend.(btcKeeperBackend); ok {
+		return kb.CurrentBTCSpendTxID(fundTxid, vout, kind)
+	}
+	return ""
 }
 
 // RefundSEQLeg builds (but does not broadcast) the SEQ-leg CLTV refund for Bob,

@@ -256,6 +256,11 @@ func ResumeRestricted(r *RestrictedSwap, res *RestrictedResult, newOps func(hash
 					return res, fmt.Errorf("reading Sequentia median time for absent lock %s: %w", l.Txid, merr)
 				}
 				if mtp <= int64(tSeq) {
+					if lerr := r.sellerWatchBTCLockPreReveal(res); errors.Is(lerr, xchain.ErrBTCLockReplaced) {
+						if handled, cerr := r.sellerCancelOnBTCLockReplaced(res); handled {
+							return res, cerr
+						}
+					}
 					return res, fmt.Errorf("lock %s is absent from chain and mempool; waiting until T_seq %d (median time %d)", l.Txid, tSeq, mtp)
 				}
 				if abErr := r.Party.Node.AbandonTransaction(l.Txid); abErr != nil {

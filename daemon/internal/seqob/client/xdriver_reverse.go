@@ -499,24 +499,80 @@ func RunTakerReverse(p TakerReverseParams, send XcSend, recv XcRecv) (*TakerReve
 	}
 
 	// 6. Claim the BTC leg with the revealed secret, retried until the maker's
-	// refund path nears (T_btc); the margin stops a claim-vs-refund race.
+	// refund path nears (T_btc), then wait until the BTC claim is buried before
+	// reporting settled.
 	if err := ops.InjectSecret(res.Secret); err != nil {
 		return res, err
 	}
+	btcFee := xcSafeFee(p.SpendFeeSats, wantBtc)
+	minBtcBurial := btcClaimBurialDepth(p.MinBTCConf)
 	for {
+		if err := p.Ctx.Err(); err != nil {
+			return res, fmt.Errorf("%w: BTC claim not yet buried", ErrXcCanceled)
+		}
 		tip, terr := ops.BtcTip()
 		if terr == nil && uint32(tip)+p.BtcClaimMargin >= tBtc {
 			return res, fmt.Errorf("btc claim window closed (tip %d within %d of T_btc %d; secret %x persisted)",
 				tip, p.BtcClaimMargin, tBtc, res.Secret)
 		}
-		txid, cerr := ops.ClaimBTCLeg(verifiedBtc.Leg, p.BtcClaimKey, xcSafeFee(p.SpendFeeSats, wantBtc))
+		txid, cerr := ops.ClaimBTCLeg(verifiedBtc.Leg, p.BtcClaimKey, btcFee)
 		if cerr == nil {
 			res.BtcClaimTxid = txid
-			p.logf("settled: maker claimed our asset, we claimed BTC (%s)", txid)
+			if p.OnSeqLegFunded != nil {
+				p.OnSeqLegFunded(res)
+			}
+			p.logf("broadcast BTC claim %s; waiting for %d confirmations before settling", txid, minBtcBurial)
+			finalTxid, berr := waitBTCClaimBuried(p.Ctx, ops, verifiedBtc.Leg, p.BtcClaimKey, btcFee,
+				tBtc, p.BtcClaimMargin, minBtcBurial, txid,
+				func(updated string) {
+					res.BtcClaimTxid = updated
+					if p.OnSeqLegFunded != nil {
+						p.OnSeqLegFunded(res)
+					}
+				},
+				func(adopted *xchain.LegLock) {
+					verifiedBtc.Leg = adopted
+					res.BtcLeg = adopted
+					if p.OnSeqLegFunded != nil {
+						p.OnSeqLegFunded(res)
+					}
+				},
+				func(ev xchain.BTCLockReplacement) {
+					p.logf("maker BTC lock %s replaced by %s (confirmed=%v, confs=%d)", ev.LockTxID, ev.ReplacingTxID, ev.Confirmed, ev.Confirmations)
+				},
+				p.Timing, p.logf)
+			if berr != nil {
+				return res, berr
+			}
+			res.BtcClaimTxid = finalTxid
+			p.logf("settled: maker claimed our asset, BTC claim %s buried (%d confs)", finalTxid, minBtcBurial)
 			return res, nil
 		}
+		if isErrBTCLockLost(cerr) {
+			return res, cerr
+		}
+		if insp, ok := ops.(btcSpendInspector); ok && verifiedBtc.Leg != nil {
+			if st, ierr := insp.InspectBTCSpend(verifiedBtc.Leg, ""); ierr == nil {
+				if st.ReplacementHTLC != nil && verifiedBtc.Leg.Funded != nil && st.ReplacementHTLC.Amount >= verifiedBtc.Leg.Funded.Amount {
+					p.logf("BTC lock %s replaced by %s:%d paying %d sats to same HTLC script; adopting",
+						verifiedBtc.Leg.Funded.TxID, st.ReplacementHTLC.TxID, st.ReplacementHTLC.Vout, st.ReplacementHTLC.Amount)
+					verifiedBtc.Leg = adoptReplacementHTLC(verifiedBtc.Leg, st)
+					res.BtcLeg = verifiedBtc.Leg
+					if p.OnSeqLegFunded != nil {
+						p.OnSeqLegFunded(res)
+					}
+					continue
+				}
+				if st.LockReplaced && st.ReplacingConfs >= minBtcBurial {
+					return res, fmt.Errorf("%w: BTC lock %s replaced by buried tx %s (%d confs)",
+						xchain.ErrBTCLockReplaced, verifiedBtc.Leg.Funded.TxID, st.ReplacingTxID, st.ReplacingConfs)
+				}
+			}
+		}
 		p.logf("btc claim retrying: %v", cerr)
-		time.Sleep(p.Timing.Poll)
+		if perr := pollSleep(p.Ctx, p.Timing.Poll); perr != nil {
+			return res, fmt.Errorf("%w: BTC claim interrupted", ErrXcCanceled)
+		}
 	}
 }
 
@@ -618,6 +674,8 @@ type MakerReverseResult struct {
 	SeqBlockHash      string
 	SeqClaimTxid      string
 	BtcRefundTx       string
+	MinBTCConf        int
+	RefundBuried      bool
 	Settled           bool
 	// FilledSeq / FilledBtc are the asset atoms the maker BUYS and the BTC sats it
 	// PAYS for this lift (== the offer for a whole lift; a smaller slice + its
@@ -679,7 +737,7 @@ func RunMakerReverse(p MakerReverseParams, in <-chan []byte, send XcSend) (*Make
 			return nil, errors.New("courier timeout")
 		}
 	}
-	res := &MakerReverseResult{}
+	res := &MakerReverseResult{MinBTCConf: p.MinBTCConf}
 
 	// 1. Terms request must carry BOTH taker keys (the BTC HTLC pays the
 	// taker's claim key; the asset HTLC refunds to the taker's refund key).
@@ -892,12 +950,12 @@ func RunMakerReverse(p MakerReverseParams, in <-chan []byte, send XcSend) (*Make
 	if uint32(tip)+p.SeqClaimMargin >= res.SeqLocktime {
 		return res, fmt.Errorf("seq tip %d within %d of T_seq %d; not revealing the secret", tip, p.SeqClaimMargin, res.SeqLocktime)
 	}
-	claimTxid, err := ops.ClaimSEQLeg(verifiedSeq.Leg, seqClaim, xcSeqLegFee(ops, p.AssetHex, p.SpendFeeSats, takeSeq))
+	seqFee := xcSeqLegFee(ops, p.AssetHex, p.SpendFeeSats, takeSeq)
+	claimTxid, err := ops.ClaimSEQLeg(verifiedSeq.Leg, seqClaim, seqFee)
 	if err != nil {
 		return res, fmt.Errorf("seq claim failed: %w", err)
 	}
 	res.SeqClaimTxid = claimTxid
-	res.Settled = true
 	if p.OnUpdate != nil {
 		p.OnUpdate(res)
 	}
@@ -906,7 +964,23 @@ func RunMakerReverse(p MakerReverseParams, in <-chan []byte, send XcSend) (*Make
 	if sealed, serr := reveal.Seal(p.Crypter); serr == nil {
 		_ = send(sealed)
 	}
-	p.logf("settled: claimed the asset in %s (secret revealed; taker claims the BTC leg)", claimTxid)
+	p.logf("claimed the asset in %s (secret revealed); waiting for burial before settling", claimTxid)
+	claimTxid, err = waitSEQClaimBuried(p.Ctx, ops, verifiedSeq.Leg, seqClaim, seqFee, res.SeqLocktime, claimTxid,
+		func(txid string) {
+			res.SeqClaimTxid = txid
+			if p.OnUpdate != nil {
+				p.OnUpdate(res)
+			}
+		}, p.Timing, p.logf)
+	if err != nil {
+		return res, fmt.Errorf("seq claim %s burial: %w", claimTxid, err)
+	}
+	res.SeqClaimTxid = claimTxid
+	res.Settled = true
+	if p.OnUpdate != nil {
+		p.OnUpdate(res)
+	}
+	p.logf("settled: asset claim %s buried (taker claims the BTC leg)", claimTxid)
 	return res, nil
 }
 
@@ -922,6 +996,7 @@ type MakerReverseResumeParams struct {
 	BtcLeg         *xchain.LegLock // ours; refunded after T_btc if we cannot settle
 	SeqLeg         *xchain.LegLock // the taker's asset leg (nil if never funded/verified)
 	SeqBlockHash   string          // the taker leg's confirming block (for the anchor gate)
+	SeqClaimTxid   string          // optional: persisted SEQ claim txid if broadcast before restart
 	Secret         []byte
 	HashH          []byte
 	SeqClaimKey    *xchain.Key // claims the taker's asset leg (reveals the secret)
@@ -932,9 +1007,10 @@ type MakerReverseResumeParams struct {
 	BtcAmount      uint64
 	SeqAmount      uint64
 	SeqClaimMargin uint32
-	MinBTCConf     int
-	SpendFeeSats   uint64
-	Timing         XcTiming
+	MinBTCConf   int
+	SpendFeeSats uint64
+	BtcRefundTx  string // optional: already-broadcast BTC refund txid awaiting burial
+	Timing       XcTiming
 	OnUpdate       func(*MakerReverseResult)
 	Log            func(string, ...interface{})
 
@@ -978,6 +1054,42 @@ func ResumeMakerReverse(p MakerReverseResumeParams) (*MakerReverseResult, error)
 		SeqClaimKey: p.SeqClaimKey, BtcRefundKey: p.BtcRefundKey,
 		BtcLocktime: p.BtcLocktime, SeqLocktime: p.SeqLocktime,
 		BtcLeg: p.BtcLeg, SeqLeg: p.SeqLeg, SeqBlockHash: p.SeqBlockHash,
+		SeqClaimTxid: p.SeqClaimTxid, BtcRefundTx: p.BtcRefundTx, MinBTCConf: p.MinBTCConf,
+	}
+
+	// If we already broadcast a SEQ claim before restarting (secret already
+	// revealed), wait for it to bury (rebroadcasting if evicted) rather than
+	// skipping straight to a BTC refund.
+	if p.SeqClaimTxid != "" && p.SeqLeg != nil && p.SeqClaimKey != nil && len(p.Secret) == 32 {
+		if err := p.Ops.InjectSecret(p.Secret); err != nil {
+			return res, err
+		}
+		seqFee := xcSeqLegFee(p.Ops, p.AssetHex, p.SpendFeeSats, p.SeqAmount)
+		finalTxid, berr := waitSEQClaimBuried(p.Ctx, p.Ops, p.SeqLeg, p.SeqClaimKey, seqFee, p.SeqLocktime, p.SeqClaimTxid,
+			func(txid string) {
+				res.SeqClaimTxid = txid
+				if p.OnUpdate != nil {
+					p.OnUpdate(res)
+				}
+			}, p.Timing, logf)
+		if berr != nil {
+			if errors.Is(berr, errSEQLegLost) {
+				// Our SEQ claim was evicted and the taker reclaimed the SEQ
+				// leg after T_seq; fall through to reclaim our BTC after T_btc
+				// if the taker did not claim it.
+				logf("reverse resume: SEQ leg lost (%v); falling through to BTC refund check at T_btc %d", berr, p.BtcLocktime)
+			} else {
+				return res, fmt.Errorf("reverse resume seq claim %s burial: %w", finalTxid, berr)
+			}
+		} else {
+			res.SeqClaimTxid = finalTxid
+			res.Settled = true
+			if p.OnUpdate != nil {
+				p.OnUpdate(res)
+			}
+			logf("reverse resume: asset claim %s buried", finalTxid)
+			return res, nil
+		}
 	}
 
 	// Try to claim the taker's asset leg if we have it and can still do so
@@ -995,29 +1107,93 @@ func ResumeMakerReverse(p MakerReverseResumeParams) (*MakerReverseResult, error)
 		logf("reverse resume: no claimable asset leg (taker never funded / not verified); will refund the BTC leg after T_btc %d", p.BtcLocktime)
 	}
 
-	// Refund our BTC leg once T_btc passes. By then T_seq (the shorter leg) has
-	// also passed, so the taker has already (or will) refund its asset leg — no
-	// double-settlement.
+	// Refund our BTC leg once T_btc passes (or finish burying a resumed BTC
+	// refund). By then T_seq (the shorter leg) has also passed, so the taker
+	// has already (or will) refund its asset leg — no double-settlement.
+	minBtcBurial := btcClaimBurialDepth(p.MinBTCConf)
+	btcRefundFee := xcSafeFee(p.SpendFeeSats, p.BtcAmount)
 	for {
-		tip, err := p.Ops.BtcTip()
-		if err != nil {
-			return res, err
+		if p.Ctx != nil {
+			if err := p.Ctx.Err(); err != nil {
+				return res, fmt.Errorf("%w: reverse BTC refund not yet buried", ErrXcCanceled)
+			}
 		}
-		if uint32(tip) >= p.BtcLocktime {
-			break
+		if res.BtcRefundTx != "" {
+			if insp, ok := p.Ops.(btcSpendInspector); ok && p.BtcLeg != nil {
+				st, ierr := insp.InspectBTCSpend(p.BtcLeg, res.BtcRefundTx)
+				if ierr == nil {
+					if st.SpendConfs >= minBtcBurial {
+						res.RefundBuried = true
+						if p.OnUpdate != nil {
+							p.OnUpdate(res)
+						}
+						logf("reverse resume: BTC refund %s buried (%d confs)", res.BtcRefundTx, st.SpendConfs)
+						return res, fmt.Errorf("%w: reverse lift refunded (btc %s)", ErrXcRefunded, res.BtcRefundTx)
+					}
+					if st.SpendConfs > 0 || st.SpendInMempool {
+						if k, hasK := p.Ops.(btcClaimKeeper); hasK {
+							k.DriveBTCKeeper()
+							if cur := k.CurrentBTCSpendTxID(p.BtcLeg.Funded.TxID, p.BtcLeg.Funded.Vout, "refund"); cur != "" && cur != res.BtcRefundTx {
+								res.BtcRefundTx = cur
+								if p.OnUpdate != nil {
+									p.OnUpdate(res)
+								}
+							}
+						}
+						time.Sleep(p.Timing.Poll)
+						continue
+					}
+					if st.OutputSpenderTxID != "" && st.OutputSpenderConfs >= minBtcBurial {
+						if st.OutputSpenderStatus == xchain.BTCHTLCSpendClaim {
+							res.Settled = true
+						} else {
+							res.RefundBuried = true
+						}
+						if p.OnUpdate != nil {
+							p.OnUpdate(res)
+						}
+						return res, fmt.Errorf("reverse resume: BTC leg spent by buried tx %s (%d confs)", st.OutputSpenderTxID, st.OutputSpenderConfs)
+					}
+					if st.LockReplaced && st.ReplacingConfs >= minBtcBurial {
+						res.RefundBuried = true
+						if p.OnUpdate != nil {
+							p.OnUpdate(res)
+						}
+						return res, fmt.Errorf("reverse resume: BTC lock %s replaced by buried tx %s (%d confs)", p.BtcLeg.Funded.TxID, st.ReplacingTxID, st.ReplacingConfs)
+					}
+					if st.LockOutputUnspent || st.LockInputsUnspent {
+						logf("reverse resume: BTC refund %s evicted; rebroadcasting", res.BtcRefundTx)
+						res.BtcRefundTx = ""
+					}
+				}
+			} else {
+				return res, fmt.Errorf("%w: reverse lift refunded (btc %s)", ErrXcRefunded, res.BtcRefundTx)
+			}
+		}
+		if res.BtcRefundTx == "" {
+			tip, err := p.Ops.BtcTip()
+			if err != nil {
+				return res, err
+			}
+			if uint32(tip) < p.BtcLocktime {
+				time.Sleep(p.Timing.Poll)
+				continue
+			}
+			txid, err := p.Ops.RefundBTCLeg(p.BtcLeg, p.BtcRefundKey, p.BtcLocktime, btcRefundFee)
+			if err != nil {
+				return res, fmt.Errorf("btc refund after T_btc %d: %w", p.BtcLocktime, err)
+			}
+			res.BtcRefundTx = txid
+			if p.OnUpdate != nil {
+				p.OnUpdate(res)
+			}
+			logf("reverse resume: broadcast BTC refund %s after T_btc; waiting for %d confs", txid, minBtcBurial)
+			if _, hasInsp := p.Ops.(btcSpendInspector); !hasInsp {
+				return res, fmt.Errorf("%w: reverse lift refunded (btc %s)", ErrXcRefunded, txid)
+			}
 		}
 		time.Sleep(p.Timing.Poll)
 	}
-	txid, err := p.Ops.RefundBTCLeg(p.BtcLeg, p.BtcRefundKey, p.BtcLocktime, xcSafeFee(p.SpendFeeSats, p.BtcAmount))
-	if err != nil {
-		return res, fmt.Errorf("btc refund after T_btc %d: %w", p.BtcLocktime, err)
-	}
-	res.BtcRefundTx = txid
-	if p.OnUpdate != nil {
-		p.OnUpdate(res)
-	}
-	logf("reverse resume: refunded BTC leg after T_btc: %s", txid)
-	return res, fmt.Errorf("%w: reverse lift refunded (btc %s)", ErrXcRefunded, txid)
 }
 
 // resumeReverseTryClaim measures the BTC-leg height, runs the anchor gate, checks
@@ -1068,15 +1244,31 @@ func resumeReverseTryClaim(p MakerReverseResumeParams, res *MakerReverseResult, 
 	if err := p.Ops.InjectSecret(p.Secret); err != nil {
 		return false, err
 	}
-	txid, err := p.Ops.ClaimSEQLeg(p.SeqLeg, p.SeqClaimKey, xcSeqLegFee(p.Ops, p.AssetHex, p.SpendFeeSats, p.SeqAmount))
+	seqFee := xcSeqLegFee(p.Ops, p.AssetHex, p.SpendFeeSats, p.SeqAmount)
+	txid, err := p.Ops.ClaimSEQLeg(p.SeqLeg, p.SeqClaimKey, seqFee)
 	if err != nil {
 		return false, fmt.Errorf("seq claim on resume: %w", err)
+	}
+	res.SeqClaimTxid = txid
+	if p.OnUpdate != nil {
+		p.OnUpdate(res)
+	}
+	logf("reverse resume: claimed the taker's asset leg %s (secret revealed); waiting for burial", txid)
+	txid, err = waitSEQClaimBuried(p.Ctx, p.Ops, p.SeqLeg, p.SeqClaimKey, seqFee, p.SeqLocktime, txid,
+		func(updated string) {
+			res.SeqClaimTxid = updated
+			if p.OnUpdate != nil {
+				p.OnUpdate(res)
+			}
+		}, p.Timing, logf)
+	if err != nil {
+		return false, fmt.Errorf("seq claim %s burial on resume: %w", txid, err)
 	}
 	res.SeqClaimTxid = txid
 	res.Settled = true
 	if p.OnUpdate != nil {
 		p.OnUpdate(res)
 	}
-	logf("reverse resume: claimed the taker's asset leg %s (secret revealed)", txid)
+	logf("reverse resume: asset claim %s buried", txid)
 	return true, nil
 }

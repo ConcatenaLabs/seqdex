@@ -43,7 +43,7 @@ func (s *Swap) InjectSecret(secret []byte) error {
 	if !bytes.Equal(h[:], s.hash.Hash) {
 		return fmt.Errorf("xchain: injected secret hashes to %x, want H=%x", h[:], s.hash.Hash)
 	}
-	s.hash.Secret = append([]byte(nil), secret...)
+	s.hash.SetSecret(secret)
 	return nil
 }
 

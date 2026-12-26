@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -149,6 +150,39 @@ func (o *LiveSubReverseTakerOps) VerifySEQLeg(hashH, claimPub, refundPub, provid
 }
 func (o *LiveSubReverseTakerOps) VerifySeqAnchorBuried(seqBlockHash string, minAnchorDepth int64) (*xchain.SubAnchorEvidence, error) {
 	return o.Sub.VerifySeqAnchorBuried(seqBlockHash, minAnchorDepth)
+}
+func (o *LiveSubReverseTakerOps) SeqTip() (int64, error) {
+	if o.Sub == nil || o.Sub.SeqChain() == nil {
+		return 0, fmt.Errorf("missing SEQ chain")
+	}
+	return o.Sub.SeqChain().BlockCount()
+}
+func (o *LiveSubReverseTakerOps) SeqTxConfirmations(txid string) (int, error) {
+	if o.Sub == nil || o.Sub.SeqChain() == nil {
+		return 0, fmt.Errorf("missing SEQ chain")
+	}
+	seq := o.Sub.SeqChain()
+	bh, err := seq.BlockHashOfTx(txid)
+	if err != nil || bh == "" {
+		return 0, err
+	}
+	active, err := seq.BlockOnActiveChain(bh)
+	if err != nil {
+		return 0, err
+	}
+	if !active {
+		return 0, nil
+	}
+	return seq.TxConfirmations(txid)
+}
+func (o *LiveSubReverseTakerOps) SeqOutputUnspent(txid string, vout uint32) (bool, error) {
+	if o.Sub == nil || o.Sub.SeqChain() == nil {
+		return false, fmt.Errorf("missing SEQ chain")
+	}
+	return o.Sub.SeqChain().OutputUnspent(txid, vout)
+}
+func (o *LiveSubReverseTakerOps) WatchSEQClaim(leg *xchain.LegLock) (string, []byte, error) {
+	return o.Sub.WatchSEQClaim(leg)
 }
 func (o *LiveSubReverseTakerOps) PayInvoice(bolt11 string, wantHash []byte, amountMsat uint64, seqLocktime uint32) ([]byte, error) {
 	return o.Sub.PayInvoiceBefore(bolt11, wantHash, amountMsat, seqLocktime)
@@ -436,6 +470,7 @@ type TakerReverseSubmarineParams struct {
 	// the asset claim, so the caller persists P + the leg: a crash between paying
 	// (irreversible) and claiming must not lose P (the only key to the asset).
 	OnPaid func(preimage []byte, leg *xchain.LegLock)
+	Ctx    context.Context
 }
 
 type TakerReverseSubmarineResult struct {
@@ -604,8 +639,17 @@ func RunTakerReverseSubmarine(p TakerReverseSubmarineParams, send XcSend, recv X
 		return res, fmt.Errorf("taker reverse claim asset (RETRYABLE, taker holds P): %w", err)
 	}
 	res.SeqClaimTxid = claimTx
+	if subBurial, ok := ops.(seqSubBurialOps); ok {
+		p.logf("reverse taker: broadcast asset claim %s; waiting for %d confirmations before settling", claimTx, MinSeqClaimDepth)
+		finalTxid, berr := waitSubmarineSEQClaimBuried(p.Ctx, subBurial, vseq.Leg, p.SeqClaimKey, p.SpendFeeAtoms, leg.Locktime, claimTx,
+			func(updated string) { res.SeqClaimTxid = updated }, p.Timing, p.logf)
+		if berr != nil {
+			return res, fmt.Errorf("taker reverse claim %s burial: %w", finalTxid, berr)
+		}
+		res.SeqClaimTxid = finalTxid
+	}
 	res.Settled = true
-	p.logf("reverse taker: paid BTC-LN, learned P, claimed the asset in %s", claimTx)
+	p.logf("reverse taker: paid BTC-LN, learned P, claimed the asset in %s (buried)", res.SeqClaimTxid)
 	return res, nil
 }
 

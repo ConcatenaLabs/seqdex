@@ -125,11 +125,17 @@ func TestKeeperBumpsAClaimAndARefund(t *testing.T) {
 	if err != nil || tx3 != p.txid {
 		t.Fatalf("a retry gave %s (%v), not the replacement %s", tx3, err, p.txid)
 	}
-	// In a block: dropped, and nothing left to settle.
+	// At 1 confirmation it is NOT buried yet: still kept until DefaultBTCBurialDepth.
+	mine(t, c)
+	b.keeper().pass()
+	if s, _ := b.keeper().pending(); s != 1 {
+		t.Fatalf("expected 1 spend still kept after 1 block (needs %d confs), got %d", DefaultBTCBurialDepth, s)
+	}
+	// Buried after a second block: dropped, and nothing left to settle.
 	mine(t, c)
 	b.keeper().pass()
 	if s, _ := b.keeper().pending(); s != 0 {
-		t.Fatalf("%d spends still kept after the block", s)
+		t.Fatalf("%d spends still kept after burial", s)
 	}
 	if err := SettleBTCSpends(time.Second, nil); err != nil {
 		t.Fatal(err)
@@ -156,6 +162,7 @@ func TestKeeperBumpsAClaimAndARefund(t *testing.T) {
 		t.Fatalf("the refund was not replaced at the going rate: %s", rf2)
 	}
 	t.Logf("refund replaced by %s at %.2f sat/vB", rf2, rateOf(t, c, rf2))
+	mine(t, c)
 	mine(t, c)
 	if err := SettleBTCSpends(time.Second, nil); err != nil {
 		t.Fatal(err)
@@ -214,4 +221,183 @@ func TestEnsureWalletLoaded(t *testing.T) {
 		t.Fatalf("spendable %d, %v", sats, err)
 	}
 	t.Logf("loaded again; spendable %d sats", sats)
+}
+
+// TestKeeperReorgPackageRBFRegtest proves end-to-end against real Bitcoin Core 28
+// that after a reorganization returns an HTLC lock and its claim to the mempool
+// and the payer double-spends the lock's input back to itself (evicting both),
+// the keeper detects the replacement via gettxspendingprevout, emits the
+// replacement signal, and displaces the double-spend via submitpackage([lock, claim], 0).
+func TestKeeperReorgPackageRBFRegtest(t *testing.T) {
+	c := regtestChain(t)
+	c.SetFeePolicy(FeePolicy{Floor: 2, Cap: 500})
+
+	var replacedEvents []BTCLockReplacement
+	c.SetOnLockReplaced(func(ev BTCLockReplacement) {
+		replacedEvents = append(replacedEvents, ev)
+	})
+	defer c.SetOnLockReplaced(nil)
+
+	tip, err := c.BlockCount()
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
+	hl := NewHashLock(secret)
+	sw := NewSwapBitcoin(c, nil, hl)
+	b := sw.btcBackend.(*bitcoinBTCBackend)
+	claimKey, _ := NewKey()
+	refundKey, _ := NewKey()
+	locktime := uint32(tip) + 100
+	script, err := b.HTLCScript(claimKey.PubKey(), refundKey.PubKey(), locktime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := b.leg.P2SHAddress(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a dedicated confirmed UTXO so the payer can build a clean double-spend
+	// of the lock's exact input after the reorg.
+	var fundAddr string
+	if err := c.RPC().Call(&fundAddr, "getnewaddress"); err != nil {
+		t.Fatal(err)
+	}
+	var seedTxid string
+	if err := c.RPC().CallNamed(&seedTxid, "sendtoaddress", map[string]interface{}{"address": fundAddr, "amount": "0.2", "fee_rate": 2}); err != nil {
+		t.Fatal(err)
+	}
+	mine(t, c)
+	var unspents []struct {
+		TxID   string  `json:"txid"`
+		Vout   uint32  `json:"vout"`
+		Amount float64 `json:"amount"`
+	}
+	if err := c.RPC().Call(&unspents, "listunspent", 1, 9999, []string{fundAddr}); err != nil {
+		t.Fatal(err)
+	}
+	if len(unspents) == 0 {
+		t.Fatal("seed UTXO not found")
+	}
+	seed := unspents[0]
+
+	// Build and sign the lock tx spending seed -> 0.1 BTC to HTLC P2SH + change (low fee).
+	var chgAddr string
+	if err := c.RPC().Call(&chgAddr, "getrawchangeaddress"); err != nil {
+		t.Fatal(err)
+	}
+	var lockUnsigned string
+	if err := c.RPC().Call(&lockUnsigned, "createrawtransaction",
+		[]map[string]interface{}{{"txid": seed.TxID, "vout": seed.Vout}},
+		[]map[string]interface{}{{addr: "0.10000000"}, {chgAddr: "0.09999000"}},
+		uint32(0), false,
+	); err != nil {
+		t.Fatal(err)
+	}
+	var lockSigned struct {
+		Hex      string `json:"hex"`
+		Complete bool   `json:"complete"`
+	}
+	if err := c.RPC().Call(&lockSigned, "signrawtransactionwithwallet", lockUnsigned); err != nil || !lockSigned.Complete {
+		t.Fatalf("sign lock: %v complete=%v", err, lockSigned.Complete)
+	}
+	lockTxid, err := c.Broadcast(lockSigned.Hex)
+	if err != nil {
+		t.Fatalf("broadcast lock: %v", err)
+	}
+	mine(t, c)
+	lockBlockHash, err := c.BestBlockHash()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify the BTC leg: RawHex and Inputs are captured automatically.
+	vout, amt, err := b.locateHTLCOutput(lockSigned.Hex, script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verified, err := sw.VerifyBTCLeg(hl.Hash, claimKey.PubKey(), refundKey.PubKey(), script, locktime, lockTxid, vout, amt, "", 1)
+	if err != nil {
+		t.Fatalf("VerifyBTCLeg: %v", err)
+	}
+	if verified.Leg.RawHex == "" || len(verified.Leg.Inputs) != 1 {
+		t.Fatalf("expected RawHex and Inputs to be populated, got rawLen=%d inputs=%+v", len(verified.Leg.RawHex), verified.Leg.Inputs)
+	}
+
+	// Claim the BTC leg and mine 1 block (claim at 1 conf, NOT buried yet).
+	claimTx1, err := sw.ClaimBTCLeg(verified.Leg, claimKey, 1000)
+	if err != nil {
+		t.Fatalf("ClaimBTCLeg: %v", err)
+	}
+	mine(t, c)
+	b.keeper().pass()
+	if s, _ := b.keeper().pending(); s != 1 {
+		t.Fatalf("expected keeper to keep watching at 1 conf, pending=%d", s)
+	}
+
+	// Reorg out lockBlockHash (removes both the lock block and the claim block).
+	var nothing interface{}
+	if err := c.RPC().Call(&nothing, "invalidateblock", lockBlockHash); err != nil {
+		t.Fatalf("invalidateblock: %v", err)
+	}
+	if !inPool(c, lockTxid) {
+		t.Fatalf("expected lock %s back in mempool after reorg", lockTxid)
+	}
+
+	// Payer double-spends seed back to itself at a higher fee rate (~50 sat/vB),
+	// evicting BOTH lockTxid and claimTx1 from Bitcoin Core 28's mempool!
+	var stealAddr string
+	if err := c.RPC().Call(&stealAddr, "getnewaddress"); err != nil {
+		t.Fatal(err)
+	}
+	var dsUnsigned string
+	if err := c.RPC().Call(&dsUnsigned, "createrawtransaction",
+		[]map[string]interface{}{{"txid": seed.TxID, "vout": seed.Vout}},
+		[]map[string]interface{}{{stealAddr: "0.19990000"}}, // 10,000 sat fee (~70 sat/vB)
+		uint32(0), true,
+	); err != nil {
+		t.Fatal(err)
+	}
+	var dsSigned struct {
+		Hex      string `json:"hex"`
+		Complete bool   `json:"complete"`
+	}
+	if err := c.RPC().Call(&dsSigned, "signrawtransactionwithwallet", dsUnsigned); err != nil || !dsSigned.Complete {
+		t.Fatalf("sign double-spend: %v complete=%v", err, dsSigned.Complete)
+	}
+	dsTxid, err := c.Broadcast(dsSigned.Hex)
+	if err != nil {
+		t.Fatalf("broadcast double-spend: %v", err)
+	}
+	if inPool(c, lockTxid) || inPool(c, claimTx1) {
+		t.Fatalf("expected double-spend %s to evict lock and claim from mempool", dsTxid)
+	}
+	t.Logf("double-spend %s evicted lock %s and claim %s", dsTxid, lockTxid, claimTx1)
+
+	// Keeper pass detects dsTxid via gettxspendingprevout, emits replacement signal,
+	// and displaces dsTxid with submitpackage([lock, bumpedClaim], 0)!
+	b.keeper().pass()
+	if len(replacedEvents) == 0 || replacedEvents[0].ReplacingTxID != dsTxid || replacedEvents[0].Confirmed {
+		t.Fatalf("expected mempool replacement signal for %s, got %+v", dsTxid, replacedEvents)
+	}
+	newClaimTxid := sw.CurrentBTCSpendTxID(lockTxid, vout, "claim")
+	if !inPool(c, lockTxid) || !inPool(c, newClaimTxid) || inPool(c, dsTxid) {
+		t.Fatalf("expected package RBF to restore lock %s and claim %s and evict double-spend %s (inPool lock=%v claim=%v ds=%v)",
+			lockTxid, newClaimTxid, dsTxid, inPool(c, lockTxid), inPool(c, newClaimTxid), inPool(c, dsTxid))
+	}
+	t.Logf("package RBF succeeded: restored lock %s + bumped claim %s, evicted %s", lockTxid, newClaimTxid, dsTxid)
+
+	// Mine 2 blocks to bury the restored [lock, claim] package -> keeper drops spend.
+	mine(t, c)
+	b.keeper().pass()
+	if s, _ := b.keeper().pending(); s != 1 {
+		t.Fatalf("expected spend still watched at 1 conf, got %d", s)
+	}
+	mine(t, c)
+	b.keeper().pass()
+	if s, _ := b.keeper().pending(); s != 0 {
+		t.Fatalf("expected spend dropped after burial (2 confs), got %d", s)
+	}
 }

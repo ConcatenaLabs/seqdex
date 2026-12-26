@@ -45,6 +45,13 @@ type xsellState struct {
 	SeqLegAsset      string `json:"seq_leg_asset,omitempty"`
 	SeqLegScriptHex  string `json:"seq_leg_script_hex,omitempty"`
 	SeqLocktime      uint32 `json:"seq_locktime,omitempty"`
+	BtcLegTxid       string `json:"btc_leg_txid,omitempty"`
+	BtcLegVout       uint32 `json:"btc_leg_vout,omitempty"`
+	BtcLegAmount     uint64 `json:"btc_leg_amount,omitempty"`
+	BtcLegScriptHex  string `json:"btc_leg_script_hex,omitempty"`
+	BtcLegRawHex     string `json:"btc_leg_raw_hex,omitempty"`
+	BtcLocktime      uint32 `json:"btc_locktime,omitempty"`
+	SecretHex        string `json:"secret_hex,omitempty"`
 	BtcClaimTxid     string `json:"btc_claim_txid,omitempty"`
 	Status           string `json:"status"`
 }
@@ -259,6 +266,14 @@ func cmdXSell(args []string) {
 		SpendFeeSats:    *spendFee,
 		Log:             func(format string, a ...interface{}) { fmt.Printf(format+"\n", a...) },
 		OnSeqLegFunded: func(r *client.TakerReverseResult) {
+			if r.BtcLeg != nil && r.BtcLeg.Funded != nil {
+				st.BtcLegTxid = r.BtcLeg.Funded.TxID
+				st.BtcLegVout = r.BtcLeg.Funded.Vout
+				st.BtcLegAmount = r.BtcLeg.Funded.Amount
+				st.BtcLegScriptHex = hex.EncodeToString(r.BtcLeg.Script)
+				st.BtcLegRawHex = r.BtcLeg.RawHex
+			}
+			st.BtcLocktime = r.BtcLocktime
 			if r.SeqLeg != nil && r.SeqLeg.Funded != nil {
 				st.SeqLegTxid = r.SeqLeg.Funded.TxID
 				st.SeqLegVout = r.SeqLeg.Funded.Vout
@@ -267,13 +282,31 @@ func cmdXSell(args []string) {
 				st.SeqLegScriptHex = hex.EncodeToString(r.SeqLeg.Script)
 			}
 			st.SeqLocktime = r.SeqLocktime
-			st.Status = "seq_funded"
+			if len(r.Secret) > 0 {
+				st.SecretHex = hex.EncodeToString(r.Secret)
+			}
+			st.BtcClaimTxid = r.BtcClaimTxid
+			if r.BtcClaimTxid != "" {
+				st.Status = "btc_claim_pending"
+			} else {
+				st.Status = "seq_funded"
+			}
 			st.save(*stateFile)
-			fmt.Printf("asset leg funded and persisted (%s); watching for the maker's claim\n", st.SeqLegTxid)
+			if r.BtcClaimTxid == "" {
+				fmt.Printf("asset leg funded and persisted (%s); watching for the maker's claim\n", st.SeqLegTxid)
+			}
 		},
 	}, send, recv)
 
 	if res != nil {
+		if res.BtcLeg != nil && res.BtcLeg.Funded != nil {
+			st.BtcLegTxid = res.BtcLeg.Funded.TxID
+			st.BtcLegVout = res.BtcLeg.Funded.Vout
+			st.BtcLegAmount = res.BtcLeg.Funded.Amount
+			st.BtcLegScriptHex = hex.EncodeToString(res.BtcLeg.Script)
+			st.BtcLegRawHex = res.BtcLeg.RawHex
+		}
+		st.BtcLocktime = res.BtcLocktime
 		if res.SeqLeg != nil && res.SeqLeg.Funded != nil {
 			st.SeqLegTxid = res.SeqLeg.Funded.TxID
 			st.SeqLegVout = res.SeqLeg.Funded.Vout
@@ -282,12 +315,18 @@ func cmdXSell(args []string) {
 			st.SeqLegScriptHex = hex.EncodeToString(res.SeqLeg.Script)
 		}
 		st.SeqLocktime = res.SeqLocktime
+		if len(res.Secret) > 0 {
+			st.SecretHex = hex.EncodeToString(res.Secret)
+		}
 		st.BtcClaimTxid = res.BtcClaimTxid
 	}
 	if err != nil {
 		st.Status = "aborted: " + err.Error()
 		st.save(*stateFile)
-		if st.SeqLegTxid != "" {
+		if st.BtcClaimTxid != "" {
+			settleBTC()
+		}
+		if st.SeqLegTxid != "" && st.SecretHex == "" {
 			fmt.Printf("xsell aborted AFTER funding the asset leg %s.\n", st.SeqLegTxid)
 			fmt.Printf("recover it after SEQ height %d with:\n  seqob-cli xrefund-seq -state-file %s -seq-rpc <url> -seq-wallet %s -wait\n",
 				st.SeqLocktime, *stateFile, *seqWallet)

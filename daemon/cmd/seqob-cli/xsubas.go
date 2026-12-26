@@ -54,6 +54,7 @@ type xsubasState struct {
 	BtcLegVout       uint32 `json:"btc_leg_vout"`
 	BtcLegAmount     uint64 `json:"btc_leg_amount,omitempty"`
 	BtcLegScriptHex  string `json:"btc_leg_script_hex,omitempty"`
+	BtcLegRawHex     string `json:"btc_leg_raw_hex,omitempty"`
 	BtcLocktime      uint32 `json:"btc_locktime,omitempty"`
 	SeqPreimageHex   string `json:"seq_preimage_hex,omitempty"`
 	Status           string `json:"status"`
@@ -394,6 +395,7 @@ func cmdXSubAs(args []string) {
 				st.BtcLegVout = r.BtcLeg.Funded.Vout
 				st.BtcLegAmount = r.BtcLeg.Funded.Amount
 				st.BtcLegScriptHex = hex.EncodeToString(r.BtcLeg.Script)
+				st.BtcLegRawHex = r.BtcLeg.RawHex
 				st.BtcLocktime = r.BtcLocktime
 				st.Status = "btc_funded"
 				st.save(*stateFile)
@@ -489,6 +491,12 @@ func cmdXSubAsRefund(args []string) {
 		Script:   script,
 		Funded:   &xchain.FundedHTLC{TxID: st.BtcLegTxid, Vout: st.BtcLegVout, Amount: st.BtcLegAmount},
 		Locktime: st.BtcLocktime,
+		RawHex:   st.BtcLegRawHex,
+	}
+	if st.BtcLegRawHex != "" {
+		if ins, ierr := xchain.TxInputsFromRawHex(st.BtcLegRawHex); ierr == nil {
+			leg.Inputs = ins
+		}
 	}
 	var txid string
 	if st.QuoteAsset != "" {

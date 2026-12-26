@@ -32,6 +32,7 @@ package xchain
 import (
 	"bytes"
 	"crypto/sha256"
+	"sync"
 
 	"github.com/btcsuite/btcd/txscript"
 )
@@ -98,8 +99,17 @@ type LockPrimitive interface {
 // the swap secret; only the redeeming party needs Secret set, and only when
 // actually building a redeem spend (RedeemUnlockItems checks it).
 type HashLock struct {
+	mu     sync.RWMutex
 	Hash   []byte // 32-byte sha256(secret); the public part of the lock.
 	Secret []byte // 32-byte preimage; required to build a redeem spend.
+}
+
+// SetSecret safely records the preimage on HashLock for concurrent readers
+// (such as background keeper claim rebuilds).
+func (h *HashLock) SetSecret(secret []byte) {
+	h.mu.Lock()
+	h.Secret = append([]byte(nil), secret...)
+	h.mu.Unlock()
 }
 
 // NewHashLock builds a HashLock from a known preimage (the secret-holder side).
@@ -195,13 +205,16 @@ func MatchScript(p LockPrimitive, provided, claimPub, refundPub []byte, locktime
 // satisfies SHA256(<preimage>)==H plus the claim-key CHECKSIG. (The leg appends
 // the redeemScript push afterwards.)
 func (h *HashLock) RedeemUnlockItems(sig []byte) ([][]byte, error) {
-	if len(h.Secret) == 0 {
+	h.mu.RLock()
+	sec := append([]byte(nil), h.Secret...)
+	h.mu.RUnlock()
+	if len(sec) == 0 {
 		return nil, errNoSecret
 	}
 	// OP_TRUE is encoded as a 1-byte 0x01 push here; the leg serializers turn
 	// an empty slice into OP_0 and {0x01} into the minimal true value, matching
 	// CScript([... , 1, script]) in the demo.
-	return [][]byte{sig, h.Secret, {0x01}}, nil
+	return [][]byte{sig, sec, {0x01}}, nil
 }
 
 // RefundUnlockItems: <sig> OP_FALSE — selects the ELSE (refund) branch.

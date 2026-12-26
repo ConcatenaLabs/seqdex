@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -51,6 +52,42 @@ type LiveSubMakerOps struct{ Sub *xchain.SubmarineSwap }
 
 func (o *LiveSubMakerOps) RunNormal(p xchain.NormalParams, key *xchain.Key, fee uint64) (*xchain.NormalResult, error) {
 	return o.Sub.RunNormal(p, key, fee)
+}
+func (o *LiveSubMakerOps) SeqTip() (int64, error) {
+	if o.Sub == nil || o.Sub.SeqChain() == nil {
+		return 0, fmt.Errorf("missing SEQ chain")
+	}
+	return o.Sub.SeqChain().BlockCount()
+}
+func (o *LiveSubMakerOps) SeqTxConfirmations(txid string) (int, error) {
+	if o.Sub == nil || o.Sub.SeqChain() == nil {
+		return 0, fmt.Errorf("missing SEQ chain")
+	}
+	seq := o.Sub.SeqChain()
+	bh, err := seq.BlockHashOfTx(txid)
+	if err != nil || bh == "" {
+		return 0, err
+	}
+	active, err := seq.BlockOnActiveChain(bh)
+	if err != nil {
+		return 0, err
+	}
+	if !active {
+		return 0, nil
+	}
+	return seq.TxConfirmations(txid)
+}
+func (o *LiveSubMakerOps) SeqOutputUnspent(txid string, vout uint32) (bool, error) {
+	if o.Sub == nil || o.Sub.SeqChain() == nil {
+		return false, fmt.Errorf("missing SEQ chain")
+	}
+	return o.Sub.SeqChain().OutputUnspent(txid, vout)
+}
+func (o *LiveSubMakerOps) WatchSEQClaim(leg *xchain.LegLock) (string, []byte, error) {
+	return o.Sub.WatchSEQClaim(leg)
+}
+func (o *LiveSubMakerOps) ClaimSEQLeg(leg *xchain.LegLock, key *xchain.Key, fee uint64) (string, error) {
+	return o.Sub.ClaimSEQLeg(leg, key, fee)
 }
 
 // LiveSubTakerOps implements SubTakerOps over a real submarine swap + its SEQ node.
@@ -103,6 +140,7 @@ type MakerSubmarineParams struct {
 	Max0ConfAmount   uint64 // 0-conf LP-fronting cap (asset atoms); value <= it skips the bury wait
 	SpendFeeAtoms    uint64 // NATIVE-sats target for the maker's asset-claim spend (sized per-asset; default 1000)
 	AnchorTimeout    time.Duration
+	Ctx              context.Context
 	Timing           XcTiming
 	Log              func(format string, args ...interface{})
 	// OnUpdate is invoked at every value-relevant transition (terms minted, taker
@@ -321,14 +359,28 @@ func RunMakerSubmarineNormal(p MakerSubmarineParams, in <-chan []byte, send XcSe
 		sendXcFail(p.Crypter, send, "SETTLE_FAILED", err.Error())
 		return res, fmt.Errorf("submarine maker settle: %w", err)
 	}
+	if subBurial, ok := ops.(seqSubBurialOps); ok {
+		p.logf("submarine maker: broadcast asset claim %s; waiting for %d confirmations before settling", res.SeqClaimTxid, MinSeqClaimDepth)
+		finalTxid, berr := waitSubmarineSEQClaimBuried(p.Ctx, subBurial, res.SeqLeg, makerSeqClaim, p.SpendFeeAtoms, seqLocktime, res.SeqClaimTxid,
+			func(updated string) {
+				res.SeqClaimTxid = updated
+				if p.OnUpdate != nil {
+					p.OnUpdate(res)
+				}
+			}, p.Timing, p.logf)
+		if berr != nil {
+			return res, fmt.Errorf("submarine maker claim %s burial: %w", finalTxid, berr)
+		}
+		res.SeqClaimTxid = finalTxid
+	}
 	res.Settled = true
 	if p.OnUpdate != nil {
 		p.OnUpdate(res)
 	}
-	p.logf("submarine maker: settled, claimed asset in %s", nr.SeqClaimTxID)
+	p.logf("submarine maker: settled, claimed asset in %s (buried)", res.SeqClaimTxid)
 
 	// 4. Courtesy notice (the taker already has its BTC-LN).
-	_ = sendXc(&XcMsg{Type: XcSubSettled, SettleTxid: nr.SeqClaimTxID}, p.Crypter, send)
+	_ = sendXc(&XcMsg{Type: XcSubSettled, SettleTxid: res.SeqClaimTxid}, p.Crypter, send)
 	return res, nil
 }
 

@@ -736,6 +736,22 @@ func (c *Chain) BestBlockHash() (string, error) {
 	return h, c.rpc.Call(&h, "getbestblockhash")
 }
 
+// InMempool reports whether txid is currently in the node's mempool.
+func (c *Chain) InMempool(txid string) (bool, error) {
+	if txid == "" {
+		return false, nil
+	}
+	var entry json.RawMessage
+	err := c.rpc.Call(&entry, "getmempoolentry", txid)
+	if err == nil {
+		return true, nil
+	}
+	if IsRPCErrorCode(err, -5) {
+		return false, nil
+	}
+	return false, err
+}
+
 // Confirmations returns a wallet tx's confirmation count.
 func (c *Chain) Confirmations(txid string) (int, error) {
 	var tx struct {
@@ -1060,7 +1076,7 @@ func (c *Chain) ExtractPreimage(txid string, wantHash []byte) ([]byte, error) {
 			}
 		}
 	}
-	return nil, fmt.Errorf("preimage for hash %s not found in tx %s scriptSig", toHex(wantHash), txid)
+	return nil, fmt.Errorf("%w: hash %s not in tx %s scriptSig", ErrNoPreimage, toHex(wantHash), txid)
 }
 
 // pushedData tokenizes a scriptSig and returns its data pushes (in order),
