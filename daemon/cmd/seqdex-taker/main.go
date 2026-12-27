@@ -287,13 +287,24 @@ func main() {
 
 func takerUnblindedIns(utxos []explorer.Utxo) []swap.UnblindedInput {
 	ins := make([]swap.UnblindedInput, 0, len(utxos))
+	const zeroBlinder = "0000000000000000000000000000000000000000000000000000000000000000"
 	for i, u := range utxos {
+		assetBlinder := elementsutil.TxIDFromBytes(u.AssetBlinder())
+		amountBlinder := elementsutil.TxIDFromBytes(u.ValueBlinder())
+		if !u.IsConfidential() {
+			if assetBlinder == "" && u.AssetCommitment() == "" {
+				assetBlinder = zeroBlinder
+			}
+			if amountBlinder == "" && u.ValueCommitment() == "" {
+				amountBlinder = zeroBlinder
+			}
+		}
 		ins = append(ins, swap.UnblindedInput{
 			Index:         uint32(i),
 			Asset:         u.Asset(),
 			Amount:        u.Value(),
-			AssetBlinder:  elementsutil.TxIDFromBytes(u.AssetBlinder()),
-			AmountBlinder: elementsutil.TxIDFromBytes(u.ValueBlinder()),
+			AssetBlinder:  assetBlinder,
+			AmountBlinder: amountBlinder,
 		})
 	}
 	return ins

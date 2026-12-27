@@ -339,6 +339,20 @@ func (t swapTxAPI) BlindPset(
 	t.w.mu.Lock()
 	defer t.w.mu.Unlock()
 	t.w.blindCalls++
+	for _, r := range reveal {
+		if r.GetAmountBlinder() == "" {
+			return "", fmt.Errorf("missing unblinded input amount blinder")
+		}
+		if b, err := hex.DecodeString(r.GetAmountBlinder()); err != nil || len(b) != 32 {
+			return "", fmt.Errorf("invalid unblinded input amount blinder")
+		}
+		if r.GetAssetBlinder() == "" {
+			return "", fmt.Errorf("missing unblinded input asset blinder")
+		}
+		if b, err := hex.DecodeString(r.GetAssetBlinder()); err != nil || len(b) != 32 {
+			return "", fmt.Errorf("invalid unblinded input asset blinder")
+		}
+	}
 	p, err := psetv2.NewPsetFromBase64(pset)
 	if err != nil {
 		return "", err

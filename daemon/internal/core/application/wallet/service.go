@@ -740,7 +740,7 @@ func (s *Service) CompleteSwapWithFeeAsset(
 	blindedPset := pset
 	if blind {
 		blindedPset, err = txManager.BlindPset(
-			ctx, pset, swapRequest.GetUnblindedInputs(),
+			ctx, pset, normalizeExplicitBlinders(ptx, swapRequest.GetUnblindedInputs()),
 		)
 		if err != nil {
 			return "", nil, -1, err
@@ -772,6 +772,67 @@ func (s *Service) CompleteSwapWithFeeAsset(
 	}
 
 	return signedPset, makerCoins, unlockTime, nil
+}
+
+const zeroBlinderHex = "0000000000000000000000000000000000000000000000000000000000000000"
+
+type normalizedUnblindedInput struct {
+	ports.UnblindedInput
+	assetBlinder  string
+	amountBlinder string
+}
+
+func (n normalizedUnblindedInput) GetAssetBlinder() string  { return n.assetBlinder }
+func (n normalizedUnblindedInput) GetAmountBlinder() string { return n.amountBlinder }
+
+// normalizeExplicitBlinders fills the canonical 32-byte zero blinder for any
+// revealed input whose prevout in ptx carries canonical explicit asset and/or
+// value encodings (0x01 prefix, 33-byte asset / 9-byte value, non-confidential)
+// and whose corresponding blinder string is empty. Confidential or non-explicit
+// prevouts and non-empty blinders are left untouched so invalid or missing
+// blinders on blinded inputs are still rejected by the wallet.
+func normalizeExplicitBlinders(
+	ptx *psetv2.Pset, revealed []ports.UnblindedInput,
+) []ports.UnblindedInput {
+	if ptx == nil || len(revealed) == 0 {
+		return revealed
+	}
+	out := make([]ports.UnblindedInput, len(revealed))
+	for i, in := range revealed {
+		out[i] = in
+		if in == nil {
+			continue
+		}
+		idx := int(in.GetIndex())
+		if idx < 0 || idx >= len(ptx.Inputs) {
+			continue
+		}
+		prevout := prevoutOf(ptx.Inputs[idx])
+		if prevout == nil || prevout.IsConfidential() {
+			continue
+		}
+		explicitAsset := len(prevout.Asset) == 33 && prevout.Asset[0] == 0x01
+		explicitValue := len(prevout.Value) == 9 && prevout.Value[0] == 0x01
+		ab := in.GetAssetBlinder()
+		vb := in.GetAmountBlinder()
+		fillAsset := ab == "" && explicitAsset
+		fillValue := vb == "" && explicitValue
+		if !fillAsset && !fillValue {
+			continue
+		}
+		if fillAsset {
+			ab = zeroBlinderHex
+		}
+		if fillValue {
+			vb = zeroBlinderHex
+		}
+		out[i] = normalizedUnblindedInput{
+			UnblindedInput: in,
+			assetBlinder:   ab,
+			amountBlinder:  vb,
+		}
+	}
+	return out
 }
 
 // isConfidentialBlinder reports whether a utxo blinder (hex) is a real blinding
