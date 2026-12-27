@@ -54,7 +54,7 @@ func (b *fakeBook) Repoint(k offerstore.Key, txid string, vout uint32, size uint
 	if i := b.find(k); i >= 0 {
 		o := proto.Clone(b.covs[i].Offer).(*seqobv1.Offer)
 		offer.SetCovenantOutpoint(o, txid, vout)
-		b.covs[i].Offer, b.covs[i].Terms, b.covs[i].Sim = o, o.GetCovenant(), o.GetSimplicityCovenant()
+		b.covs[i].Offer, b.covs[i].Terms, b.covs[i].Sim, b.covs[i].Gated = o, o.GetCovenant(), o.GetSimplicityCovenant(), o.GetGatedOrder()
 		b.covs[i].Active, b.covs[i].ReRested = size, reRested
 	}
 	return nil

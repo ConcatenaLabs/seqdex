@@ -140,6 +140,7 @@ type TxStatus struct {
 	Block         string
 	Height        int64
 	Confirmations int64
+	MedianTime    int64  // block header median time past (Unix seconds), when reported
 	BlockAnchor   int64  // the Bitcoin anchor height its block commits
 	HeaderDepth   *int64 // anchor depth reported for this block, when available
 	CertPresent   bool   // the node reports a PoS verdict

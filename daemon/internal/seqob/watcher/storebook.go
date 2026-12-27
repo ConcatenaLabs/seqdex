@@ -84,3 +84,27 @@ var _ PoolBook = (*storeBook)(nil)
 
 // RemoveGatedExpired delists a gated order at its expiry.
 func (b *storeBook) RemoveGatedExpired(k offerstore.Key) error { return b.s.RemoveGatedExpired(k) }
+
+// DrainExpiredGated hands off gated orders swept by offerstore.SweepExpired so
+// the watcher keeps following their coins unlisted until expiry is final.
+func (b *storeBook) DrainExpiredGated() []CovEntry {
+	return toCovEntries(b.s.DrainExpiredGated())
+}
+
+// SnapshotCovenantsAndDrainExpiredGated atomically reads the live covenant
+// snapshot and drains any gated orders swept before it under one store lock.
+func (b *storeBook) SnapshotCovenantsAndDrainExpiredGated() ([]CovEntry, []CovEntry) {
+	live, expired := b.s.SnapshotCovenantsAndDrainExpiredGated()
+	return toCovEntries(live), toCovEntries(expired)
+}
+
+func toCovEntries(src []offerstore.CovenantEntry) []CovEntry {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]CovEntry, 0, len(src))
+	for _, c := range src {
+		out = append(out, CovEntry{Key: c.Key, Offer: c.Offer, Terms: c.Terms, Sim: c.Sim, Round: c.Round, Gated: c.Gated, Active: c.Active, ReRested: c.ReRested})
+	}
+	return out
+}
