@@ -28,18 +28,56 @@ type AddressInfo struct {
 	BlindingKey []byte
 }
 
+// DecodeBlech32 wraps address.FromBlech32 with length and casing guards that
+// prevent go-elements v0.4.5 slice-bounds panics on short or malformed blech32
+// strings (empty data before the 12-char checksum, or witness v1+ payloads
+// shorter than a 33-byte blinding key plus 2-byte witness program).
+func DecodeBlech32(addr string) (*address.Blech32, error) {
+	for i := 0; i < len(addr); i++ {
+		if addr[i] < 33 || addr[i] > 126 {
+			return nil, fmt.Errorf("invalid blech32 character")
+		}
+	}
+	if addr != strings.ToLower(addr) && addr != strings.ToUpper(addr) {
+		return nil, fmt.Errorf("mixed-case blech32 address")
+	}
+	lower := strings.ToLower(addr)
+	one := strings.LastIndexByte(lower, '1')
+	// Minimum valid blech32 data after '1': 1 witness-version char +
+	// ceil((33+2)*8/5) = 56 payload chars + 12 checksum chars = 69 chars.
+	if one < 2 || len(lower)-one-1 < 69 {
+		return nil, fmt.Errorf("invalid blech32 address")
+	}
+	bl, err := address.FromBlech32(lower)
+	if err != nil {
+		return nil, err
+	}
+	if len(bl.PublicKey) != 33 || len(bl.Program) < 2 {
+		return nil, fmt.Errorf("invalid blech32 payload")
+	}
+	return bl, nil
+}
+
 // FromConfidential decodes a confidential Sequentia address into its blinding
 // public key and the output script of the embedded unconfidential address.
 // It is the network-aware replacement for address.FromConfidential.
 func FromConfidential(addr string, net *network.Network) (*AddressInfo, error) {
 	// Native-segwit confidential addresses (blech32).
 	if hasSegwitPrefix(addr, net.Blech32) {
-		if bl, err := address.FromBlech32(addr); err == nil {
+		if bl, err := DecodeBlech32(addr); err == nil {
 			script, err := segwitScript(bl.Version, bl.Program)
 			if err != nil {
 				return nil, err
 			}
-			return &AddressInfo{Script: script, BlindingKey: bl.PublicKey}, nil
+			unconf, err := address.ToBech32(&address.Bech32{
+				Prefix:  net.Bech32,
+				Version: bl.Version,
+				Program: bl.Program,
+			})
+			if err != nil {
+				return nil, err
+			}
+			return &AddressInfo{Address: unconf, Script: script, BlindingKey: bl.PublicKey}, nil
 		}
 		// On regtest Blech32 == Bech32 ("bcrt"): a failed blech32 decode means
 		// this is actually an unconfidential bech32 address, which is not
@@ -55,7 +93,24 @@ func FromConfidential(addr string, net *network.Network) (*AddressInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &AddressInfo{Script: script, BlindingKey: b58.PublicKey}, nil
+	return &AddressInfo{Address: address.ToBase58(&b58.Base58), Script: script, BlindingKey: b58.PublicKey}, nil
+}
+
+// ToUnconfidential returns the unconfidential (transparent) form of addr for net.
+// If addr is already unconfidential, it is returned unchanged.
+func ToUnconfidential(addr string, net *network.Network) (string, error) {
+	conf, err := IsConfidential(addr, net)
+	if err != nil {
+		return "", err
+	}
+	if !conf {
+		return addr, nil
+	}
+	info, err := FromConfidential(addr, net)
+	if err != nil {
+		return "", err
+	}
+	return info.Address, nil
 }
 
 // FromAny decodes a confidential OR transparent Sequentia address into its output
@@ -86,7 +141,7 @@ func ToOutputScript(addr string, net *network.Network) ([]byte, error) {
 	// the two HRPs collide ("bcrt"), so try the confidential (blech32) decode
 	// first and fall back to the unconfidential (bech32) decode.
 	if hasSegwitPrefix(addr, net.Blech32) {
-		if bl, err := address.FromBlech32(addr); err == nil {
+		if bl, err := DecodeBlech32(addr); err == nil {
 			return segwitScript(bl.Version, bl.Program)
 		}
 	}
@@ -125,7 +180,7 @@ func IsConfidential(addr string, net *network.Network) (bool, error) {
 	// blech32 (confidential) decode: it only succeeds on a real blech32 address
 	// because it requires the embedded 33-byte blinding key.
 	if hasSegwitPrefix(addr, net.Blech32) {
-		if _, err := address.FromBlech32(addr); err == nil {
+		if _, err := DecodeBlech32(addr); err == nil {
 			return true, nil
 		}
 	}

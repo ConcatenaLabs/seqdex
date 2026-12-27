@@ -34,6 +34,7 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/gorilla/websocket"
 	"github.com/thanhpk/randstr"
+	"github.com/vulpemventures/go-elements/network"
 	"google.golang.org/protobuf/encoding/protojson"
 
 	seqdexv1 "github.com/aejkcs50/seqdex/daemon/api-spec/protobuf/gen/seqdex/v1"
@@ -454,20 +455,16 @@ func main() {
 	defer svc.Close()
 	net := svc.Network()
 
-	// Derive the maker's receive address; publish its blinding pubkey only for a
-	// confidential offer so the taker mirrors the maker's confidentiality posture.
+	// Derive the maker's receive address; strip blinding on transparent offers
+	// so takers never blind a transparent-book leg, and publish the blinding
+	// pubkey + blinded blech32 address only when -confidential is opted in.
 	addrs, err := svc.Account().DeriveAddresses(ctx, *account, 1)
 	if err != nil || len(addrs) == 0 {
 		fatal("derive recv address for account %q: %v", *account, err)
 	}
-	recvAddr := addrs[0]
-	blindingPub := ""
-	if *confidential {
-		info, err := seqnet.FromConfidential(recvAddr, &net)
-		if err != nil {
-			fatal("parse recv address: %v", err)
-		}
-		blindingPub = hex.EncodeToString(info.BlindingKey)
+	recvAddr, blindingPub, err := resolveSameChainRecvAddress(addrs[0], &net, *confidential)
+	if err != nil {
+		fatal("prepare recv address: %v", err)
 	}
 
 	// The ladder: level 0 is exactly the classic single offer; each deeper level
@@ -504,8 +501,8 @@ func main() {
 			*expiry, uint32(*minAnchor), recvAddr, blindingPub, id)
 		// Post into the SEPARATE blinded book when confidential: the signed namespace tag
 		// segregates this offer so it only crosses another confidential offer (both legs
-		// blind on-chain). recvAddr is already the blech32 confidential form here (its
-		// blinding pubkey was just parsed), satisfying the relay's confidential-offer rules.
+		// blind on-chain). When confidential, recvAddr is the blech32 confidential form;
+		// otherwise it is the unconfidential bech32 form.
 		lo.Confidential = *confidential
 		if err := offer.SignOffer(lo, makerKey); err != nil {
 			fatal("sign offer: %v", err)
@@ -922,6 +919,24 @@ func repostOne(c *websocket.Conn, lo *seqobv1.Offer, expiry time.Duration, key *
 		return
 	}
 	fmt.Printf("re-posted offer %s (%s)\n", lo.GetOfferId(), reason)
+}
+
+func resolveSameChainRecvAddress(addr string, net *network.Network, confidential bool) (string, string, error) {
+	if confidential {
+		bl, err := seqnet.DecodeBlech32(addr)
+		if err != nil {
+			return "", "", fmt.Errorf("parse confidential blech32 recv address: %w", err)
+		}
+		if net.Blech32 == "" || !strings.EqualFold(bl.Prefix, net.Blech32) {
+			return "", "", fmt.Errorf("confidential recv address HRP %q does not match network %q", bl.Prefix, net.Blech32)
+		}
+		return addr, hex.EncodeToString(bl.PublicKey), nil
+	}
+	unconf, err := seqnet.ToUnconfidential(addr, net)
+	if err != nil {
+		return "", "", fmt.Errorf("derive unconfidential recv address: %w", err)
+	}
+	return unconf, "", nil
 }
 
 func buildOffer(base, quote, side string, baseAmt, quoteAmt uint64, feeAsset string,
