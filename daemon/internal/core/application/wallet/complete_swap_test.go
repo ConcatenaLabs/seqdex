@@ -1037,6 +1037,84 @@ func TestCompleteSwapRefusesAFeeThatOverflows(t *testing.T) {
 	mustRefuseUnsigned(t, w, signed, err, "overflows")
 }
 
+func TestCompleteSwapWithPreferredFeeAsset(t *testing.T) {
+	const tOther = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+	t.Run("prefers AssetP from market account even when AssetR is also listed", func(t *testing.T) {
+		give := newCoin("give", tMarket, tUSD, 1_500_000)
+		fee := newCoin("fee", tMarket, tNative, 10_000)
+		w := newSwapWallet(give, fee)
+		w.queue([]fakeCoin{give}, 500_000)
+		w.queue([]fakeCoin{fee}, 9_350)
+		w.fees = []uint64{500, 500}
+		s := newSwapService(w, fakeRates{m: map[string]uint64{tUSD: 200_000_000, tNative: 100_000_000}})
+		signed, coins, _, err := s.CompleteSwapWithFeeAsset(tMarket, plainRequest(t), 100, true, false, strings.ToUpper(tNative))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(w.selectCalls) != 2 || w.selectCalls[1].account != tMarket || w.selectCalls[1].asset != tNative {
+			t.Fatalf("unexpected fee selection: %+v", w.selectCalls)
+		}
+		checkSwap(t, w, signed, coins, []fakeCoin{give, fee}, []wantOut{
+			{asset: tNative, value: 3_000_000, maker: true},
+			{asset: tUSD, value: 500_000, maker: true},
+			{asset: tNative, value: 9_500, maker: true},
+			{asset: tNative, value: 500, fee: true},
+		}, 1, 2)
+	})
+
+	t.Run("prefers native asset from fee account on non-native pair", func(t *testing.T) {
+		give := newCoin("give", tMarket, tUSD, 1_500_000)
+		fee := newCoin("fee", domain.FeeAccount, tNative, 10_000)
+		w := newSwapWallet(give, fee)
+		w.queue([]fakeCoin{give}, 500_000)
+		w.queue([]fakeCoin{fee}, 9_350)
+		w.fees = []uint64{500, 500}
+		req := plainRequest(t)
+		req.assetP = tOther
+		s := newSwapService(w, fakeRates{m: map[string]uint64{tUSD: 200_000_000, tNative: 100_000_000}})
+		signed, coins, _, err := s.CompleteSwapWithFeeAsset(tMarket, req, 100, true, false, tNative)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(w.selectCalls) != 2 || w.selectCalls[1].account != domain.FeeAccount || w.selectCalls[1].asset != tNative {
+			t.Fatalf("unexpected fee selection: %+v", w.selectCalls)
+		}
+		checkSwap(t, w, signed, coins, []fakeCoin{give, fee}, []wantOut{
+			{asset: tOther, value: 3_000_000, maker: true},
+			{asset: tUSD, value: 500_000, maker: true},
+			{asset: tNative, value: 9_500, maker: true},
+			{asset: tNative, value: 500, fee: true},
+		}, 1, 2)
+	})
+
+	t.Run("falls back to AssetR when preferred asset is unlisted", func(t *testing.T) {
+		give := newCoin("give", tMarket, tUSD, 1_500_000)
+		w := newSwapWallet(give)
+		w.queue([]fakeCoin{give}, 500_000)
+		w.fees = []uint64{500, 500}
+		s := newSwapService(w, fakeRates{m: map[string]uint64{tUSD: 200_000_000}})
+		signed, coins, _, err := s.CompleteSwapWithFeeAsset(tMarket, plainRequest(t), 100, true, false, tOther)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkSwap(t, w, signed, coins, []fakeCoin{give}, []wantOut{
+			{asset: tNative, value: 3_000_000, maker: true},
+			{asset: tUSD, value: 499_750, maker: true},
+			{asset: tUSD, value: 250, fee: true},
+		}, 1, 2)
+	})
+
+	t.Run("refuses unsigned when preferred asset rate lookup errors", func(t *testing.T) {
+		give := newCoin("give", tMarket, tUSD, 1_500_000)
+		w := newSwapWallet(give)
+		w.queue([]fakeCoin{give}, 500_000)
+		s := newSwapService(w, downRates{})
+		signed, _, _, err := s.CompleteSwapWithFeeAsset(tMarket, plainRequest(t), 100, true, false, tNative)
+		mustRefuseUnsigned(t, w, signed, err, "connection refused")
+	})
+}
+
 // ---------------------------------------------------------------------------
 // The checks themselves.
 // ---------------------------------------------------------------------------

@@ -24,6 +24,10 @@ type WalletService interface {
 		account string, swapRequest ports.SwapRequest, msatsPerByte uint64,
 		feesToAdd bool, blind bool,
 	) (string, []ports.Utxo, int64, error)
+	CompleteSwapWithFeeAsset(
+		account string, swapRequest ports.SwapRequest, msatsPerByte uint64,
+		feesToAdd bool, blind bool, preferredFeeAsset string,
+	) (string, []ports.Utxo, int64, error)
 	RegisterHandlerForTxEvent(handler func(ports.WalletTxNotification) bool)
 	RegisterHandlerForUtxoEvent(handler func(ports.WalletUtxoNotification) bool, tradeID ...string)
 	Close()
