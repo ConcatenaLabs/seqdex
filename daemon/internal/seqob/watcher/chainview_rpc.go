@@ -673,15 +673,14 @@ func (c *rpcChain) readSteadyHeader(hash string) (steadyHeader, error) {
 // ExplicitSteadyRef performs a single atomic getblockheader(tipHash, true)
 // verification that tipHash itself is the active leaf tip (Confirmations == 1)
 // with matching anchor height, standing explicit finality (posfinal == true),
-// no unresolved conflict, chain_operational == true, and anchordepth >=
-// max(1, minDepth). Anchoring the verdict directly to the leaf tip avoids any
-// multi-block or shared-ancestor ABA ambiguity.
+// no unresolved conflict, chain_operational == true, and non-negative
+// anchordepth. Anchoring the verdict directly to the leaf tip avoids any
+// multi-block or shared-ancestor ABA ambiguity; callers enforce per-fill
+// depth requirements via SteadyFloor.Covers (skipping) or finality() on the
+// fill's own block (retirement).
 func (c *rpcChain) ExplicitSteadyRef(tipHash string, tipHeight int64, anchor AnchorTip, minDepth int64) (SteadyFloor, bool, error) {
 	if !anchor.Anchored || anchor.Status != "ok" || tipHash == "" || tipHeight <= 0 {
 		return SteadyFloor{}, false, nil
-	}
-	if minDepth < 1 {
-		minDepth = 1
 	}
 	tipHdr, err := c.readSteadyHeader(tipHash)
 	if err != nil {
@@ -699,7 +698,7 @@ func (c *rpcChain) ExplicitSteadyRef(tipHash string, tipHeight int64, anchor Anc
 		return SteadyFloor{}, false, nil
 	}
 	final, present := tipHdr.Verdict()
-	if !present || !final || tipHdr.AnchorDepth == nil || *tipHdr.AnchorDepth < minDepth {
+	if !present || !final || tipHdr.AnchorDepth == nil || *tipHdr.AnchorDepth < 0 {
 		return SteadyFloor{}, false, nil
 	}
 	// Cache the immutable tip header link for subsequent IsAncestor walks.

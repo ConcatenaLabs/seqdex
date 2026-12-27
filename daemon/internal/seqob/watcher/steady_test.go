@@ -690,17 +690,44 @@ func TestRestingMeasureVerifiesBeforeKeepFinalExpiry(t *testing.T) {
 		t.Fatalf("pass 2 should skip via steady floor: tx=%d block=%d", ch.txStatusCalls, ch.blockCalls)
 	}
 
-	// Pass 3 (shared-ancestor ABA guard: active tip is NOT final [steadyOK=false],
-	// even though shared ancestor b100 transiently reported final from a rival branch):
-	// xfer1 MUST be retained because tipFinal is false!
+	// Pass 3 (shared-ancestor ABA guard on explicit-finality chain: active tip
+	// is NOT final [steadyOK=false], even though shared ancestor b100 reports
+	// final with explicit HeaderDepth): xfer1 MUST be retained because tipFinal is false.
+	d10 := int64(10)
+	b100.HeaderDepth = &d10
+	ch.blocks["b100"] = b100
+	ch.txs["roundtx"] = b100
 	now = now.Add(keepFinal + time.Minute)
 	ch.steadyOK = false
 	ch.resetCounts()
 	r.measure()
 	if _, exists := r.fills["xfer1"]; !exists {
-		t.Fatalf("pass 3 must retain expiring fill when leaf tip itself is not atomically final")
+		t.Fatalf("pass 3 must retain expiring explicit-finality fill when leaf tip itself is not atomically final")
 	}
 	ch.steadyOK = true
+
+	// Pass 3b (deep fill with RequiredDepth=6 > tip's RefDepth=2 on standing final tip):
+	// must retire because ts itself is buried >= 6 and leaf tip is atomically standing/conflict-free.
+	r.fills["xfer_deep"] = &treeFill{
+		rec:     offerstore.CovenantFill{Txid: "xfer_deep", RequiredDepth: 6},
+		orderID: "ord1",
+		seen:    now.Add(-(keepFinal + time.Minute)),
+	}
+	ch.anchor.Height = 510
+	ch.steadyFloor = SteadyFloor{RefHeight: 105, RefHash: "b105", RefAnchorHeight: 510, RefDepth: 2}
+	r.measure()
+	if _, exists := r.fills["xfer_deep"]; exists {
+		t.Fatalf("pass 3b expected deep fill (RequiredDepth=6 > tip RefDepth=2) to retire on standing final tip")
+	}
+	if _, exists := r.fills["xfer1"]; exists {
+		t.Fatalf("pass 3b expected xfer1 retired on standing final tip")
+	}
+	// Re-seed xfer1 for mid-pass reorg test below.
+	r.fills["xfer1"] = &treeFill{
+		rec:     offerstore.CovenantFill{Txid: "xfer1", RequiredDepth: 2},
+		orderID: "ord1",
+		seen:    now.Add(-(keepFinal + time.Minute)),
+	}
 
 	// Pass 4 (past keepFinal with mid-pass reorg): endPass fails and resets epoch,
 	// so xfer1 MUST be retained.
@@ -716,8 +743,7 @@ func TestRestingMeasureVerifiesBeforeKeepFinalExpiry(t *testing.T) {
 		t.Fatalf("pass 4 must retain expiring fill when mid-pass reorg fails endPass")
 	}
 
-	// Pass 5 (re-establish unbroken epoch on b105 after Pass 4's reorg reset,
-	// while still before keepFinal on a second fill xfer2, or jump on b105 -> b6000):
+	// Pass 5 (re-establish unbroken epoch on b105 after Pass 4's reorg reset):
 	ch.onTip = nil
 	r.fills["xfer2"] = &treeFill{
 		rec:     offerstore.CovenantFill{Txid: "xfer2", RequiredDepth: 2},
@@ -726,7 +752,6 @@ func TestRestingMeasureVerifiesBeforeKeepFinalExpiry(t *testing.T) {
 	}
 	ch.resetCounts()
 	r.measure()
-	// xfer1 was past keepFinal and verified on stable final tip b105 -> retired!
 	if _, exists := r.fills["xfer1"]; exists {
 		t.Fatalf("pass 5 expected xfer1 evicted on stable final tip b105")
 	}
@@ -738,7 +763,7 @@ func TestRestingMeasureVerifiesBeforeKeepFinalExpiry(t *testing.T) {
 	ch.hash = "b6000"
 	ch.height = 6000
 	ch.hashByHeight[105] = "b105"
-	ch.steadyFloor = SteadyFloor{RefHeight: 6000, RefHash: "b6000", RefAnchorHeight: 505, RefDepth: 3}
+	ch.steadyFloor = SteadyFloor{RefHeight: 6000, RefHash: "b6000", RefAnchorHeight: 510, RefDepth: 2}
 	ch.ancestors = map[string]bool{
 		"b6000->b105": true,  // unbroken continuity from previous tip
 		"b6000->b100": false, // simulate walk budget not yet reaching 5,900 blocks back
@@ -760,5 +785,28 @@ func TestRestingMeasureVerifiesBeforeKeepFinalExpiry(t *testing.T) {
 	}
 	if _, exists := r.fills["xfer_err"]; !exists {
 		t.Fatalf("pass 6 expected failing xfer_err retained")
+	}
+
+	// Pass 7 (unanchored / legacy chain where tipFinal is always false):
+	// expired fill still retires once final + tip-anchored + endPass tip stability hold.
+	chLegacy := newSteadyFakeChain("l105", 105, 0)
+	chLegacy.anchor = AnchorTip{Anchored: false}
+	chLegacy.steadyOK = false
+	l100 := TxStatus{InChain: true, Block: "l100", Height: 100, Confirmations: 6}
+	chLegacy.blocks["l100"] = l100
+	chLegacy.hashByHeight[100] = "l100"
+	chLegacy.txs["round_leg"] = l100
+	rLeg := NewResting(nil, chLegacy, &fakeRestingBook{}, nil)
+	rLeg.SetFinalAnchorDepth(2)
+	rLeg.SetNow(func() time.Time { return now })
+	rLeg.roundOf["ord_leg"] = leafPos{Txid: "round_leg", Vout: 0}
+	rLeg.fills["xfer_leg"] = &treeFill{
+		rec:     offerstore.CovenantFill{Txid: "xfer_leg", RequiredDepth: 2},
+		orderID: "ord_leg",
+		seen:    now.Add(-(keepFinal + time.Minute)),
+	}
+	rLeg.measure()
+	if _, exists := rLeg.fills["xfer_leg"]; exists {
+		t.Fatalf("pass 7 expected legacy/unanchored expired fill to retire cleanly")
 	}
 }

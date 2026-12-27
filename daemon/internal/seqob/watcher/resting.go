@@ -681,7 +681,18 @@ func (r *Resting) measure() {
 		}
 		retireOK := final && r.now().Sub(f.seen) > keepFinal
 		if isSteadyChain {
-			retireOK = retireOK && onTip && tipFinal && steady.CoversTipAnchored(ts.Height, ts.BlockAnchor, rec.RequiredDepth, a.Height)
+			// Require SHA256 tip ancestry on all SteadyChain backends, and on
+			// explicit-finality anchored chains (ts.HeaderDepth != nil) also
+			// require an atomic standing, conflict-free leaf tip (tipFinal) so
+			// shared-ancestor finality cannot come from a conflicting branch.
+			// Fill burial >= rec.RequiredDepth is already verified on ts itself
+			// by finality(), so deep fills retire even when the tip is shallower
+			// than rec.RequiredDepth; unanchored/legacy chains retire via final
+			// + onTip + endPass tip stability.
+			retireOK = retireOK && onTip
+			if a.Anchored && ts.HeaderDepth != nil {
+				retireOK = retireOK && tipFinal && ts.Height <= steady.RefHeight
+			}
 		}
 		if retireOK {
 			retire = append(retire, f.rec.Txid)
