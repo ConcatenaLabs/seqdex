@@ -274,33 +274,48 @@ func (c *rpcChain) TxStatus(txid string) (TxStatus, error) {
 		return ts, err
 	}
 	if tx.BlockHash != "" {
-		var hdr struct {
-			Confirmations int64  `json:"confirmations"`
-			Height        int64  `json:"height"`
-			AnchorHeight  *int64 `json:"anchorheight"`
-			posfinality.Header
-		}
-		if err := c.call(&hdr, "getblockheader", tx.BlockHash, true); err != nil {
+		bs, err := c.BlockStatus(tx.BlockHash)
+		if err != nil {
 			return ts, err
 		}
-		if hdr.Confirmations > 0 {
-			ts.InChain = true
-			ts.Block, ts.Height, ts.Confirmations = tx.BlockHash, hdr.Height, hdr.Confirmations
-			if hdr.AnchorHeight != nil {
-				ts.BlockAnchor = *hdr.AnchorHeight
-			}
-			ts.HeaderDepth = hdr.AnchorDepth
-			ts.Certified, ts.CertPresent = hdr.Verdict()
-			if hdr.PosFinal == nil && ts.CertPresent && !ts.Certified {
-				ts.Certified = c.certifiedAbove(hdr.Height, hdr.Confirmations)
-			}
-			return ts, nil
+		if bs.InChain {
+			return bs, nil
 		}
 		// Its block left the active chain: it is in the mempool again, or gone.
 	}
 	var entry json.RawMessage
 	if err := c.call(&entry, "getmempoolentry", txid); err == nil {
 		ts.InMempool = true
+	}
+	return ts, nil
+}
+
+// BlockStatus reports whether blockHash is still in the active chain along with
+// its height, confirmations, median time past, Bitcoin anchor height, and
+// certification status.
+func (c *rpcChain) BlockStatus(blockHash string) (TxStatus, error) {
+	var ts TxStatus
+	var hdr struct {
+		Confirmations int64  `json:"confirmations"`
+		Height        int64  `json:"height"`
+		MedianTime    int64  `json:"mediantime"`
+		AnchorHeight  *int64 `json:"anchorheight"`
+		posfinality.Header
+	}
+	if err := c.call(&hdr, "getblockheader", blockHash, true); err != nil {
+		return ts, err
+	}
+	if hdr.Confirmations > 0 {
+		ts.InChain = true
+		ts.Block, ts.Height, ts.Confirmations, ts.MedianTime = blockHash, hdr.Height, hdr.Confirmations, hdr.MedianTime
+		if hdr.AnchorHeight != nil {
+			ts.BlockAnchor = *hdr.AnchorHeight
+		}
+		ts.HeaderDepth = hdr.AnchorDepth
+		ts.Certified, ts.CertPresent = hdr.Verdict()
+		if hdr.PosFinal == nil && ts.CertPresent && !ts.Certified {
+			ts.Certified = c.certifiedAbove(hdr.Height, hdr.Confirmations)
+		}
 	}
 	return ts, nil
 }

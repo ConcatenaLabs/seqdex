@@ -103,6 +103,7 @@ type Store struct {
 	fills          map[string][]*CovenantFill    // pairKey -> recent covenant fill records (newest last), lazy
 	interactive    []*InteractiveWatch           // interactive fills the chain watcher follows to finality, oldest first, lazy
 	poolMoves      map[string]PoolMove           // pool key/txid -> the move the pool follower recorded (pool.go), lazy
+	expiredGated   map[Key]CovenantEntry         // gated orders swept at delist time, handed to the watcher to follow until expiry is final
 	onExpired      func(Key)                     // optional hook invoked under s.mu when SweepExpired removes a key
 	tradeLog       *os.File                      // B1: append-only JSONL sink so trade history survives a relay restart (nil = disabled)
 	interactiveCap uint64                        // P3.10: per-maker soft cap on committed capital per offer_asset (0 = disabled). An interactive offer that pushes the maker's cumulative offer_amount in an asset past this is demoted.
@@ -737,7 +738,10 @@ func (s *Store) Reopen(o *seqobv1.Offer, restoreActive uint64) error {
 		return fmt.Errorf("offer signature: %w", err)
 	}
 	k := keyOf(o)
-	if restoreActive == 0 || restoreActive > o.GetBaseAmount() {
+	if o.GetGatedOrder() == nil && restoreActive == 0 {
+		restoreActive = o.GetBaseAmount()
+	}
+	if restoreActive > o.GetBaseAmount() {
 		restoreActive = o.GetBaseAmount()
 	}
 	status := seqobv1.OfferStatus_OFFER_STATUS_OPEN
@@ -823,6 +827,15 @@ func (s *Store) SweepExpired() int {
 			expired = append(expired, k)
 		}
 	}
+	// Prune stale un-drained gated entries once per sweep (O(n)) so an
+	// unattached store stays bounded without ever evicting active last-minute
+	// orders.
+	const expiredGatedRetention = 24 * 3600
+	for ek, ec := range s.expiredGated {
+		if ec.Gated != nil && int64(ec.Gated.GetExpiry())+expiredGatedRetention < int64(now) {
+			delete(s.expiredGated, ek)
+		}
+	}
 	type ev struct {
 		pair *seqobv1.AssetPair
 		conf bool
@@ -832,6 +845,15 @@ func (s *Store) SweepExpired() int {
 	evs := make([]ev, 0, len(expired))
 	for _, k := range expired {
 		e := s.entries[k]
+		if e.Offer.GetGatedOrder() != nil {
+			cp := proto.Clone(e.Offer).(*seqobv1.Offer)
+			if s.expiredGated == nil {
+				s.expiredGated = make(map[Key]CovenantEntry)
+			}
+			s.expiredGated[k] = CovenantEntry{
+				Key: k, Offer: cp, Gated: cp.GetGatedOrder(), Active: e.ActiveAmount, ReRested: e.reRested,
+			}
+		}
 		e.Status = seqobv1.OfferStatus_OFFER_STATUS_EXPIRED
 		evs = append(evs, ev{pair: e.Offer.GetPair(), conf: e.Offer.GetConfidential(), st: e.orderStatus(k), ref: &seqobv1.OfferRef{OfferId: k.OfferID, MakerPubkey: k.MakerPubkey}})
 		s.remove(k)
@@ -1051,10 +1073,48 @@ type CovenantEntry struct {
 	ReRested bool // F3: the current outpoint is a remainder from a prior partial fill, not the original funding
 }
 
+// DrainExpiredGated returns and clears gated orders removed by SweepExpired so
+// the watcher can keep following their coins unlisted until expiry is final.
+func (s *Store) DrainExpiredGated() []CovenantEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.expiredGated) == 0 {
+		return nil
+	}
+	out := make([]CovenantEntry, 0, len(s.expiredGated))
+	for _, c := range s.expiredGated {
+		out = append(out, c)
+	}
+	s.expiredGated = nil
+	return out
+}
+
 // SnapshotCovenants returns every resting offer that settles via a covenant.
 func (s *Store) SnapshotCovenants() []CovenantEntry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.snapshotCovenantsLocked()
+}
+
+// SnapshotCovenantsAndDrainExpiredGated atomically returns both the resting
+// covenant snapshot and any gated orders swept by SweepExpired prior to that
+// snapshot under a single lock, eliminating any sweep window between draining
+// and snapshotting.
+func (s *Store) SnapshotCovenantsAndDrainExpiredGated() (live []CovenantEntry, expired []CovenantEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	live = s.snapshotCovenantsLocked()
+	if len(s.expiredGated) > 0 {
+		expired = make([]CovenantEntry, 0, len(s.expiredGated))
+		for _, c := range s.expiredGated {
+			expired = append(expired, c)
+		}
+		s.expiredGated = nil
+	}
+	return live, expired
+}
+
+func (s *Store) snapshotCovenantsLocked() []CovenantEntry {
 	out := make([]CovenantEntry, 0)
 	for k, e := range s.entries {
 		if offer.IsCovenant(e.Offer) {

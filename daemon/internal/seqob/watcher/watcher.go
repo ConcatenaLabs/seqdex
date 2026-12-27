@@ -2,8 +2,12 @@ package watcher
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"sort"
 	"time"
+
+	"google.golang.org/protobuf/proto"
 
 	seqobv1 "github.com/aejkcs50/seqdex/daemon/api-spec/protobuf/gen/seqob/v1"
 	"github.com/aejkcs50/seqdex/daemon/internal/seqob/offer"
@@ -122,6 +126,7 @@ type Watcher struct {
 
 	finalDepth int64
 	rounds     RoundSource
+	now        func() time.Time
 
 	lastTipHash   string
 	lastTipHeight int64
@@ -132,9 +137,30 @@ type Watcher struct {
 	// fill stays tracked, final or not, while its record is held.
 	tracks map[offerstore.Key]*track
 
+	// gatedTail holds delisted gated orders whose coins the watcher keeps
+	// following unlisted until expiry is final (so fills mined during the
+	// last-minute delist margin still reach /fills and /trades).
+	gatedTail map[offerstore.Key]*gatedFollow
+
 	// poolTracks holds, per side of a pool, the moves the pool follower has
 	// recorded, oldest first (pools.go).
 	poolTracks map[offerstore.Key][]*poolStep
+}
+
+// gatedFollow tracks a delisted gated order's live coin until its expiry is
+// final on chain (or a final full fill/refund retires it).
+type gatedFollow struct {
+	entry          CovEntry
+	pendingDelist  bool // past-cutoff undo restored original outpoint while RemoveGatedExpired failed
+	pendingRestore bool // pre-cutoff undo failed Reopen/Repoint; retry restoration until cutoff
+	needsReopen    bool // entry was removed on finality and Reopen itself failed; safe to retry Reopen
+	superseded     bool // canonical predecessor superseded by a relisted alias; never compete for tail ownership
+	fromUndo       bool // tail created by post-cutoff undo rather than live delist/sweep; yields to swept successors
+	expirySeen     bool
+	expiryBlock    string
+	expiryHeight   int64
+	expiryAnchor   int64
+	expiryAnchored bool
 }
 
 // step is one fill (or refund) of one order the watcher has seen in a block.
@@ -147,16 +173,23 @@ type step struct {
 
 	spender  string
 	k        uint32
-	refund   bool
-	partial  bool
-	required int64
+	refund     bool
+	partial    bool
+	unlisted   bool // recorded after the gated order was already delisted from the book
+	alias      bool // spend already attributed to another key; drives book state & reorg restore without duplicating fill records
+	superseded bool // a relisted key took an alias for this spend; never compete for post-cutoff tail ownership on undo
+	required   int64
 
 	record  offerstore.CovenantFill
+	held    bool // HoldForSpend succeeded for this listed non-partial spend
 	final   bool
 	removed bool // the order left the book when this step became final
 }
 
-type track struct{ steps []*step }
+type track struct {
+	steps    []*step
+	delisted bool // gated order was delisted at cutoff; undo must restore to gatedTail, never Reopen
+}
 
 // maxTrackedSteps bounds what the watcher keeps; past it, the oldest final
 // steps of orders that left the book are dropped first.
@@ -167,7 +200,22 @@ func New(chain ChainView, book BookController, log Logger) *Watcher {
 	if log == nil {
 		log = nopLogger{}
 	}
-	return &Watcher{chain: chain, book: book, log: log, finalDepth: DefaultFinalAnchorDepth, tracks: map[offerstore.Key]*track{}}
+	return &Watcher{
+		chain:      chain,
+		book:       book,
+		log:        log,
+		finalDepth: DefaultFinalAnchorDepth,
+		now:        time.Now,
+		tracks:     map[offerstore.Key]*track{},
+		gatedTail:  map[offerstore.Key]*gatedFollow{},
+	}
+}
+
+func (w *Watcher) nowTime() time.Time {
+	if w.now != nil {
+		return w.now()
+	}
+	return time.Now()
 }
 
 // SetFinalAnchorDepth sets the anchor depth a fill needs to be final (at least
@@ -227,6 +275,16 @@ func (w *Watcher) ReconcileOnce() (Stats, error) {
 		w.log.Printf("watcher: read anchor: %v; no fill becomes final this pass", aerr)
 	}
 
+	// 0. Drain gated orders swept by offerstore.SweepExpired BEFORE recheck and
+	// SnapshotCovenants so:
+	//   - an undo in step 1 always overwrites a drained stale remainder with the
+	//     restored pre-spend outpoint (never the reverse), and
+	//   - a sweep occurring after SnapshotCovenants stays queued for the next pass
+	//     instead of being discarded by an earlier snapshot.
+	if dg, ok := w.book.(interface{ DrainExpiredGated() []CovEntry }); ok {
+		w.ingestDrainedGated(dg.DrainExpiredGated())
+	}
+
 	// 1. The fills already recorded: still in the chain (and final yet?), or undone.
 	for k, tr := range w.tracks {
 		w.recheck(k, tr, anchor, aerr == nil, &st)
@@ -236,39 +294,586 @@ func (w *Watcher) ReconcileOnce() (Stats, error) {
 	w.followInteractive(anchor, aerr == nil, &st)
 
 	// 2. The resting orders.
-	covs := w.book.SnapshotCovenants()
-	st.Scanned = len(covs)
-	for _, c := range covs {
-		if tr := w.tracks[c.Key]; tr != nil && len(tr.steps) > 0 && !tr.steps[len(tr.steps)-1].partial {
-			continue // spent whole; held until that spend is final, and watched in step 1
+	if st.ReorgSeen {
+		// On a tip rollback, re-verify expiry finality on every unlisted gated tail.
+		for _, gf := range w.gatedTail {
+			gf.expirySeen = false
 		}
-		// A gated order stops resting at its expiry less the margin, by the
-		// later of the clock and the chain's median time: its policy server
-		// refuses every fill from then (judged the same way).
-		if c.Gated != nil && medianNow(w.chain, time.Now()) >= offer.GatedDelistAt(c.Gated) {
-			if gb, ok := w.book.(interface{ RemoveGatedExpired(offerstore.Key) error }); ok {
-				if err := gb.RemoveGatedExpired(c.Key); err != nil {
-					st.Errors++
-					w.log.Printf("watcher: %s/%s: delist the expired gated order: %v", c.Key.MakerPubkey, c.Key.OfferID, err)
+	}
+	var covs []CovEntry
+	if ab, ok := w.book.(interface {
+		SnapshotCovenantsAndDrainExpiredGated() ([]CovEntry, []CovEntry)
+	}); ok {
+		var lateDrained []CovEntry
+		covs, lateDrained = ab.SnapshotCovenantsAndDrainExpiredGated()
+		w.ingestDrainedGated(lateDrained)
+	} else {
+		// Catch any sweep that occurred between Step 0 and Step 2 without
+		// touching sweeps occurring after SnapshotCovenants.
+		if dg, ok := w.book.(interface{ DrainExpiredGated() []CovEntry }); ok {
+			w.ingestDrainedGated(dg.DrainExpiredGated())
+		}
+		covs = w.book.SnapshotCovenants()
+	}
+	inBook := make(map[offerstore.Key]bool, len(covs))
+	presentInSnapshot := make(map[offerstore.Key]bool, len(covs))
+	liveOutpoints := make(map[string]offerstore.Key, len(covs))
+	liveOfferByOp := make(map[string]CovEntry, len(covs))
+	restoredLive := make(map[string]CovEntry)
+	for i, c := range covs {
+		presentInSnapshot[c.Key] = true
+		if gf, exists := w.gatedTail[c.Key]; exists && (gf.pendingDelist || gf.pendingRestore) {
+			if gf.pendingRestore {
+				if c.Gated != nil && medianNow(w.chain, w.nowTime()) >= offer.GatedDelistAt(c.Gated) {
+					gf.pendingRestore = false
+					gf.pendingDelist = true
+					if tr := w.tracks[c.Key]; tr != nil {
+						tr.delisted = true
+					}
+				} else {
+					txid, vout := gf.entry.outpoint()
+					if otherCovSupersedesOutpoint(covs, c.Key, gf.entry.Offer, txid, vout) {
+						// A newer same-maker live listing already owns this funding coin;
+						// retire the stale predecessor instead of duplicating liquidity.
+						gf.pendingRestore = false
+						gf.needsReopen = false
+						gf.pendingDelist = true
+						gf.superseded = true
+					} else {
+						// Keep Active=0 on Repoint; Step 2's Inspect -> ReconcileLive
+						// activates liquidity only once the restored coin is confirmed live.
+						if err := w.book.Repoint(c.Key, txid, vout, 0, gf.entry.ReRested); err != nil {
+							st.Errors++
+							_ = w.book.ReconcileLive(c.Key, 0)
+							continue
+						}
+						restored := cloneCovEntry(gf.entry)
+						restored.Active = 0
+						covs[i] = restored
+						delete(w.gatedTail, c.Key)
+						inBook[c.Key] = true
+						op := fmt.Sprintf("%s:%d", txid, vout)
+						liveOutpoints[op] = c.Key
+						liveOfferByOp[op] = restored
+						restoredLive[op] = restored
+						continue
+					}
+				}
+			}
+			// Undo already restored the authoritative pre-spend outpoint while
+			// RemoveGatedExpired transiently failed; retry delisting and keep
+			// the tail entry authoritative instead of falling back to the stale
+			// book listing.
+			if w.delistGated(c.Key, &st) {
+				gf.pendingDelist = false
+				if gf.superseded {
+					delete(w.gatedTail, c.Key)
 				}
 			}
 			continue
 		}
-		exp, err := c.expect()
-		if err != nil {
-			st.Errors++
-			w.log.Printf("watcher: %s/%s: derive expected program: %v", c.Key.MakerPubkey, c.Key.OfferID, err)
+		inBook[c.Key] = true
+		delete(w.gatedTail, c.Key) // live listing is authoritative if key returned to book
+		txid, vout := c.outpoint()
+		op := fmt.Sprintf("%s:%d", txid, vout)
+		liveOutpoints[op] = c.Key
+		liveOfferByOp[op] = c
+	}
+	// If a pendingDelist entry is no longer present in SnapshotCovenants (e.g.
+	// swept by offerstore.SweepExpired or never reopened), clear pendingDelist
+	// so retirement is never blocked. For pendingRestore on an absent entry,
+	// retry Reopen+Repoint while before cutoff, or fall back to unlisted tail.
+	for k, gf := range w.gatedTail {
+		if gf.pendingDelist && !presentInSnapshot[k] {
+			gf.pendingDelist = false
+			if gf.superseded {
+				delete(w.gatedTail, k)
+				continue
+			}
+		}
+		if gf.pendingRestore && !presentInSnapshot[k] {
+			if gf.entry.Gated != nil && medianNow(w.chain, w.nowTime()) >= offer.GatedDelistAt(gf.entry.Gated) {
+				gf.pendingRestore = false
+				gf.needsReopen = false
+				if tr := w.tracks[k]; tr != nil {
+					tr.delisted = true
+				}
+				continue
+			}
+			if !gf.needsReopen {
+				// Entry left the book before cutoff outside the watcher
+				// (e.g. maker cancel); do not resurrect it onto the live book.
+				delete(w.gatedTail, k)
+				continue
+			}
+			txid, vout := gf.entry.outpoint()
+			if otherCovSupersedesOutpoint(covs, k, gf.entry.Offer, txid, vout) {
+				// A newer same-maker live listing already owns this funding coin;
+				// do not reopen a duplicate predecessor.
+				delete(w.gatedTail, k)
+				continue
+			}
+			// Reopen with 0 active size so a subsequent Repoint failure never
+			// exposes uninspected or spent liquidity on the live book.
+			if err := w.book.Reopen(gf.entry.Offer, 0); err != nil {
+				if errors.Is(err, offerstore.ErrOutpointListed) &&
+					(otherCovSupersedesOutpoint(covs, k, gf.entry.Offer, txid, vout) ||
+						w.otherLiveBookSupersedesOutpoint(k, gf.entry.Offer, txid, vout)) {
+					delete(w.gatedTail, k)
+					continue
+				}
+				st.Errors++
+				continue
+			}
+			gf.needsReopen = false
+			// Keep Active=0 on Repoint; Step 2's Inspect -> ReconcileLive
+			// activates liquidity only once the restored coin is confirmed live.
+			if err := w.book.Repoint(k, txid, vout, 0, gf.entry.ReRested); err != nil {
+				st.Errors++
+				continue
+			}
+			restored := cloneCovEntry(gf.entry)
+			restored.Active = 0
+			covs = append(covs, restored)
+			inBook[k] = true
+			delete(w.gatedTail, k)
+			op := fmt.Sprintf("%s:%d", txid, vout)
+			liveOutpoints[op] = k
+			liveOfferByOp[op] = restored
+			restoredLive[op] = restored
+		}
+	}
+
+	// Before Step 2 inspects live listings, ensure a lower-precedence live
+	// listing (rival maker or older same-maker offer) never overrides a
+	// watcher-followed restored tail (including one still in pendingRestore
+	// after a transient Reopen/Repoint error) OR an entry just restored via
+	// pendingRestore (which may have atomically evicted that rival from the
+	// live store after covs was captured).
+	for _, c := range covs {
+		if !inBook[c.Key] {
 			continue
 		}
 		txid, vout := c.outpoint()
+		op := fmt.Sprintf("%s:%d", txid, vout)
+		if owner, ok := restoredLive[op]; ok && owner.Key != c.Key && !offerSupersedes(c.Key, c.Offer, owner.Key, owner.Offer) {
+			inBook[c.Key] = false
+			liveOutpoints[op] = owner.Key
+			liveOfferByOp[op] = owner
+			if c.Gated != nil {
+				w.delistGated(c.Key, &st)
+			} else if err := w.book.RemoveGhost(c.Key, "superseded by authoritative gated order"); err != nil {
+				_ = w.book.ReconcileLive(c.Key, 0)
+			}
+			continue
+		}
+		for tk, tgf := range w.gatedTail {
+			if tk == c.Key || tgf == nil || tgf.superseded {
+				continue
+			}
+			tt, tv := tgf.entry.outpoint()
+			if tt != txid || tv != vout {
+				continue
+			}
+			if !offerSupersedes(c.Key, c.Offer, tk, tgf.entry.Offer) {
+				inBook[c.Key] = false
+				if liveOutpoints[op] == c.Key {
+					delete(liveOutpoints, op)
+					delete(liveOfferByOp, op)
+				}
+				if c.Gated != nil {
+					w.delistGated(c.Key, &st)
+				} else if err := w.book.RemoveGhost(c.Key, "superseded by authoritative gated order"); err != nil {
+					_ = w.book.ReconcileLive(c.Key, 0)
+				}
+				break
+			}
+		}
+	}
+
+	// 2b (prep). Deduplicate unlisted gated tails persistently so two tail
+	// entries sharing an outpoint never double-attribute a spend across passes,
+	// applying followLocked/claimLocked precedence per outpoint BEFORE unified
+	// inspection so live and swept offers inspect in strict precedence order.
+	tailKeys := make([]offerstore.Key, 0, len(w.gatedTail))
+	for k := range w.gatedTail {
+		tailKeys = append(tailKeys, k)
+	}
+	sort.Slice(tailKeys, func(i, j int) bool {
+		if tailKeys[i].MakerPubkey != tailKeys[j].MakerPubkey {
+			return tailKeys[i].MakerPubkey < tailKeys[j].MakerPubkey
+		}
+		return tailKeys[i].OfferID < tailKeys[j].OfferID
+	})
+	tailOwnerByOp := make(map[string]offerstore.Key, len(tailKeys))
+	skipDupTail := make(map[offerstore.Key]bool)
+	for _, k := range tailKeys {
+		gf := w.gatedTail[k]
+		if gf == nil || gf.superseded {
+			continue
+		}
+		txid, vout := gf.entry.outpoint()
+		op := fmt.Sprintf("%s:%d", txid, vout)
+		if liveKey, dup := liveOutpoints[op]; dup && liveKey != k && !w.lastStepSuperseded(liveKey) {
+			if lo, hasOffer := liveOfferByOp[op]; hasOffer && offerSupersedes(k, gf.entry.Offer, liveKey, lo.Offer) {
+				delete(liveOutpoints, op)
+				delete(liveOfferByOp, op)
+			} else {
+				w.retireSupersededTail(k)
+				skipDupTail[k] = true
+				continue
+			}
+		}
+		if owner, dup := tailOwnerByOp[op]; dup && owner != k {
+			if tailOutranks(k, gf, owner, w.gatedTail[owner]) {
+				w.retireSupersededTail(owner)
+				skipDupTail[owner] = true
+				tailOwnerByOp[op] = k
+			} else {
+				w.retireSupersededTail(k)
+				skipDupTail[k] = true
+			}
+			continue
+		}
+		tailOwnerByOp[op] = k
+	}
+
+	// Build a single precedence-ordered inspection list across BOTH live
+	// listings (Step 2) and unlisted gated tails (Step 2b) so a newer
+	// same-maker offer (even if already swept into gatedTail with no tracked
+	// ancestry yet) ALWAYS inspects its upstream outpoint before an older
+	// same-maker listing/tail on a downstream remainder can attribute fill2.
+	type inspectItem struct {
+		key    offerstore.Key
+		cov    CovEntry
+		isTail bool
+	}
+	type failedOfferRef struct {
+		key   offerstore.Key
+		offer *seqobv1.Offer
+	}
+	hasFailedSuperseding := func(failed []failedOfferRef, k offerstore.Key, o *seqobv1.Offer) bool {
+		for _, f := range failed {
+			if offerSupersedes(f.key, f.offer, k, o) {
+				return true
+			}
+		}
+		return false
+	}
+
+	items := make([]inspectItem, 0, len(covs)+len(tailKeys))
+	for _, c := range covs {
+		items = append(items, inspectItem{key: c.Key, cov: c, isTail: false})
+	}
+	for _, k := range tailKeys {
+		gf := w.gatedTail[k]
+		if gf == nil || gf.superseded || gf.pendingRestore || skipDupTail[k] || inBook[k] {
+			continue
+		}
+		items = append(items, inspectItem{key: k, cov: gf.entry, isTail: true})
+	}
+	origReRested := func(it inspectItem) bool {
+		if tr := w.tracks[it.key]; tr != nil && len(tr.steps) > 0 {
+			return tr.steps[0].prevReRested
+		}
+		return it.cov.ReRested
+	}
+	sort.Slice(items, func(i, j int) bool {
+		ci, cj := items[i].cov.Offer.GetCreatedAtUnix(), items[j].cov.Offer.GetCreatedAtUnix()
+		if ci != cj {
+			return ci > cj
+		}
+		ri, rj := origReRested(items[i]), origReRested(items[j])
+		if ri != rj {
+			return !ri
+		}
+		if items[i].isTail != items[j].isTail {
+			return !items[i].isTail
+		}
+		if items[i].key.MakerPubkey != items[j].key.MakerPubkey {
+			return items[i].key.MakerPubkey < items[j].key.MakerPubkey
+		}
+		return items[i].key.OfferID < items[j].key.OfferID
+	})
+
+	handledTail := make(map[offerstore.Key]bool)
+	// failedHigher records higher-precedence same-maker offers that either
+	// remain unresolved in pendingRestore, hit a transient chain/store error
+	// in this pass, or just advanced onto a newly discovered partial-fill
+	// remainder whose downstream chain has not been inspected yet. Any
+	// lower-precedence same-maker offer defers inspection until upstream
+	// ownership resolves cleanly.
+	var failedHigher []failedOfferRef
+	for tk, tgf := range w.gatedTail {
+		if tgf != nil && !tgf.superseded && tgf.pendingRestore {
+			failedHigher = append(failedHigher, failedOfferRef{key: tk, offer: tgf.entry.Offer})
+		}
+	}
+	st.Scanned = len(covs)
+	for _, item := range items {
+		if !item.isTail {
+			c := item.cov
+			if !inBook[c.Key] {
+				continue // pendingDelist tail entry takes precedence over stale listing
+			}
+			if w.spentWhole(c.Key) {
+				continue // spent whole; held until that spend is final, and watched in step 1
+			}
+			tx0, v0 := c.outpoint()
+			op0 := fmt.Sprintf("%s:%d", tx0, v0)
+			if w.lastStepSuperseded(c.Key) || w.otherTailSupersedesOutpoint(c.Key, c.Offer, op0) || w.otherTrackSupersedesOutpoint(c.Key, c.Offer, op0, inBook) || otherLiveSupersedesOutpoint(c.Key, c.Offer, op0, liveOutpoints, liveOfferByOp) {
+				// A higher-precedence same-maker successor already superseded c's
+				// track or already owns c's current outpoint; never inspect c's
+				// stale remainder, just retire/delist it.
+				handledTail[c.Key] = true
+				inBook[c.Key] = false
+				if liveOutpoints[op0] == c.Key {
+					delete(liveOutpoints, op0)
+					delete(liveOfferByOp, op0)
+				}
+				if c.Gated != nil {
+					if w.delistGated(c.Key, &st) {
+						delete(w.gatedTail, c.Key)
+					} else {
+						w.gatedTail[c.Key] = &gatedFollow{entry: cloneCovEntry(c), pendingDelist: true, superseded: true}
+					}
+				} else if err := w.book.RemoveGhost(c.Key, "superseded by newer same-maker offer"); err != nil {
+					_ = w.book.ReconcileLive(c.Key, 0)
+				}
+				continue
+			}
+			pastDelist := c.Gated != nil && medianNow(w.chain, w.nowTime()) >= offer.GatedDelistAt(c.Gated)
+			if w.hasPendingSupersedingAncestor(c.Key, c.Offer, c, covs, inBook) || (c.Gated != nil && hasFailedSuperseding(failedHigher, c.Key, c.Offer)) {
+				// A higher-precedence same-maker listing/tail is still at an
+				// ancestor outpoint OR failed a transient chain/store RPC earlier
+				// in this pass; defer inspecting c's remainder until upstream
+				// ownership resolves cleanly.
+				if pastDelist {
+					handledTail[c.Key] = true
+					if w.delistGated(c.Key, &st) {
+						inBook[c.Key] = false
+						if liveOutpoints[op0] == c.Key {
+							delete(liveOutpoints, op0)
+							delete(liveOfferByOp, op0)
+						}
+						if w.lastStepSuperseded(c.Key) {
+							delete(w.gatedTail, c.Key)
+						} else {
+							w.gatedTail[c.Key] = &gatedFollow{entry: cloneCovEntry(c)}
+						}
+					}
+				}
+				continue
+			}
+			exp, err := c.expect()
+			if err != nil {
+				st.Errors++
+				failedHigher = append(failedHigher, failedOfferRef{key: c.Key, offer: c.Offer})
+				w.log.Printf("watcher: %s/%s: derive expected program: %v", c.Key.MakerPubkey, c.Key.OfferID, err)
+				if pastDelist {
+					handledTail[c.Key] = true
+					if w.delistGated(c.Key, &st) {
+						inBook[c.Key] = false
+						if liveOutpoints[op0] == c.Key {
+							delete(liveOutpoints, op0)
+							delete(liveOfferByOp, op0)
+						}
+						if w.lastStepSuperseded(c.Key) {
+							delete(w.gatedTail, c.Key)
+						} else {
+							w.gatedTail[c.Key] = &gatedFollow{entry: cloneCovEntry(c)}
+						}
+					}
+				}
+				continue
+			}
+			txid, vout := c.outpoint()
+			op := fmt.Sprintf("%s:%d", txid, vout)
+			clearLive := func() {
+				inBook[c.Key] = false
+				if liveOutpoints[op] == c.Key {
+					delete(liveOutpoints, op)
+					delete(liveOfferByOp, op)
+				}
+			}
+			state, err := w.chain.Inspect(txid, vout, exp.OrderSPKHex, exp.AssetADisplay)
+			if err != nil {
+				st.Errors++
+				failedHigher = append(failedHigher, failedOfferRef{key: c.Key, offer: c.Offer})
+				w.log.Printf("watcher: %s/%s: inspect %s:%d: %v", c.Key.MakerPubkey, c.Key.OfferID, txid, vout, err)
+				if pastDelist {
+					handledTail[c.Key] = true
+					if w.delistGated(c.Key, &st) {
+						clearLive()
+						if w.lastStepSuperseded(c.Key) {
+							delete(w.gatedTail, c.Key)
+						} else {
+							w.gatedTail[c.Key] = &gatedFollow{entry: cloneCovEntry(c)}
+						}
+					}
+				}
+				continue
+			}
+			v := Classify(state, exp)
+			// A gated order stops resting at its expiry less the margin, by the
+			// later of the clock and the chain's median time, but we inspect and
+			// apply any confirmed spend FIRST so a fill mined around or after the
+			// delist cut-off is never lost, and we keep following the coin unlisted
+			// until expiry is final.
+			if pastDelist {
+				handledTail[c.Key] = true
+				if v.State == StatePartialFill || v.State == StateFilled {
+					if v.State == StatePartialFill {
+						st.PartialFill++
+					} else {
+						st.Filled++
+					}
+					rem, hasRem, err := w.recordSpend(c, state, anchor, aerr == nil, false, liveOutpoints, liveOfferByOp)
+					if err != nil {
+						st.Errors++
+						failedHigher = append(failedHigher, failedOfferRef{key: c.Key, offer: c.Offer})
+						w.log.Printf("watcher: %s/%s apply %s: %v", c.Key.MakerPubkey, c.Key.OfferID, v.State, err)
+						if hasRem {
+							// The partial fill was already recorded; keep following its
+							// authoritative remainder even if the book mutation failed
+							// (e.g. concurrent SweepExpired).
+							if w.delistGated(c.Key, &st) {
+								clearLive()
+								if tr := w.tracks[c.Key]; tr != nil && len(tr.steps) > 0 {
+									tr.steps[len(tr.steps)-1].unlisted = true
+								}
+								w.gatedTail[c.Key] = &gatedFollow{entry: rem}
+							}
+						} else if w.lastStepSuperseded(c.Key) {
+							if w.delistGated(c.Key, &st) {
+								clearLive()
+								delete(w.gatedTail, c.Key)
+							}
+						} else if !w.spentWhole(c.Key) && w.delistGated(c.Key, &st) {
+							clearLive()
+							w.gatedTail[c.Key] = &gatedFollow{entry: cloneCovEntry(c)}
+						}
+						continue
+					}
+					if hasRem {
+						// Partial fill past delist: record it, delist the remainder
+						// from the live book, and keep following the remainder coin
+						// unlisted until expiry is final. Also defer lower-precedence
+						// same-maker offers in this pass so multi-hop remainders
+						// settle upstream-first.
+						failedHigher = append(failedHigher, failedOfferRef{key: c.Key, offer: c.Offer})
+						if w.delistGated(c.Key, &st) {
+							clearLive()
+							if tr := w.tracks[c.Key]; tr != nil && len(tr.steps) > 0 {
+								tr.steps[len(tr.steps)-1].unlisted = true
+							}
+							w.gatedTail[c.Key] = &gatedFollow{entry: rem}
+						}
+					} else if w.lastStepSuperseded(c.Key) {
+						if w.delistGated(c.Key, &st) {
+							clearLive()
+							delete(w.gatedTail, c.Key)
+						}
+					} else if !w.spentWhole(c.Key) {
+						// Spend left the block between Inspect and TxStatus: delist
+						// now and keep following unlisted.
+						if w.delistGated(c.Key, &st) {
+							clearLive()
+							w.gatedTail[c.Key] = &gatedFollow{entry: cloneCovEntry(c)}
+						}
+					} else {
+						clearLive()
+						delete(w.gatedTail, c.Key)
+					}
+					continue
+				}
+				if v.State == StateUnconfirmedSpend {
+					st.Pending++
+				}
+				if w.delistGated(c.Key, &st) {
+					clearLive()
+					if w.lastStepSuperseded(c.Key) {
+						delete(w.gatedTail, c.Key)
+					} else {
+						w.gatedTail[c.Key] = &gatedFollow{entry: cloneCovEntry(c)}
+					}
+				}
+				continue
+			}
+			if ok, advanced := w.apply(c, v, state, anchor, aerr == nil, &st, liveOutpoints, liveOfferByOp); c.Gated != nil && (!ok || advanced) {
+				failedHigher = append(failedHigher, failedOfferRef{key: c.Key, offer: c.Offer})
+			}
+			continue
+		}
+
+		// Unlisted gated tail item.
+		k := item.key
+		gf, ok := w.gatedTail[k]
+		if !ok || gf.superseded || gf.pendingRestore || skipDupTail[k] || handledTail[k] || inBook[k] {
+			continue
+		}
+		if w.spentWhole(k) {
+			if tr := w.tracks[k]; tr != nil && len(tr.steps) > 0 && tr.steps[len(tr.steps)-1].final {
+				w.retireGatedTail(k)
+			}
+			continue
+		}
+		tx0, v0 := gf.entry.outpoint()
+		op0 := fmt.Sprintf("%s:%d", tx0, v0)
+		if w.lastStepSuperseded(k) || w.otherTailSupersedesOutpoint(k, gf.entry.Offer, op0) || w.otherTrackSupersedesOutpoint(k, gf.entry.Offer, op0, inBook) || otherLiveSupersedesOutpoint(k, gf.entry.Offer, op0, liveOutpoints, liveOfferByOp) {
+			w.retireSupersededTail(k)
+			continue
+		}
+		if w.hasPendingSupersedingAncestor(k, gf.entry.Offer, gf.entry, covs, inBook) || hasFailedSuperseding(failedHigher, k, gf.entry.Offer) {
+			continue
+		}
+		c := gf.entry
+		txid, vout := c.outpoint()
+		exp, err := c.expect()
+		if err != nil {
+			st.Errors++
+			failedHigher = append(failedHigher, failedOfferRef{key: k, offer: c.Offer})
+			w.log.Printf("watcher: %s/%s (unlisted): derive expected program: %v", k.MakerPubkey, k.OfferID, err)
+			if w.gatedExpiryFinal(gf, tipHash, tipHeight, anchor, aerr == nil) {
+				delete(w.gatedTail, k)
+			}
+			continue
+		}
 		state, err := w.chain.Inspect(txid, vout, exp.OrderSPKHex, exp.AssetADisplay)
 		if err != nil {
 			st.Errors++
-			w.log.Printf("watcher: %s/%s: inspect %s:%d: %v", c.Key.MakerPubkey, c.Key.OfferID, txid, vout, err)
+			failedHigher = append(failedHigher, failedOfferRef{key: k, offer: c.Offer})
+			w.log.Printf("watcher: %s/%s (unlisted): inspect %s:%d: %v", k.MakerPubkey, k.OfferID, txid, vout, err)
 			continue
 		}
 		v := Classify(state, exp)
-		w.apply(c, v, state, anchor, aerr == nil, &st)
+		switch v.State {
+		case StatePartialFill, StateFilled:
+			if v.State == StatePartialFill {
+				st.PartialFill++
+			} else {
+				st.Filled++
+			}
+			rem, hasRem, err := w.recordSpend(c, state, anchor, aerr == nil, true, liveOutpoints, liveOfferByOp)
+			if err != nil {
+				st.Errors++
+				failedHigher = append(failedHigher, failedOfferRef{key: k, offer: c.Offer})
+				w.log.Printf("watcher: %s/%s (unlisted) apply %s: %v", k.MakerPubkey, k.OfferID, v.State, err)
+				continue
+			}
+			if hasRem {
+				gf.entry = rem
+				failedHigher = append(failedHigher, failedOfferRef{key: k, offer: c.Offer})
+			} else if w.spentWhole(k) && w.tracks[k].steps[len(w.tracks[k].steps)-1].final {
+				w.retireGatedTail(k)
+			}
+		case StateUnconfirmedSpend:
+			st.Pending++
+		default:
+			if w.gatedExpiryFinal(gf, tipHash, tipHeight, anchor, aerr == nil) {
+				w.retireGatedTail(k)
+			}
+		}
 	}
 	// 3. The pools, when the book lists them.
 	if pb, ok := w.book.(PoolBook); ok {
@@ -354,7 +959,7 @@ func (w *Watcher) recheck(k offerstore.Key, tr *track, a AnchorTip, anchorKnown 
 			return
 		}
 		depth, certified, final := finality(ts, a, anchorKnown, s.required)
-		if !s.refund {
+		if !s.refund && !s.alias {
 			rec := s.record
 			rec.Block, rec.Height, rec.Certified, rec.AnchorDepth = ts.Block, ts.Height, certified, depth
 			rec.State = offerstore.FillConfirmed
@@ -366,14 +971,23 @@ func (w *Watcher) recheck(k offerstore.Key, tr *track, a AnchorTip, anchorKnown 
 				s.record = rec
 			}
 		}
-		if i == len(tr.steps)-1 && depth >= 0 {
+		if i == len(tr.steps)-1 && depth >= 0 && !s.unlisted {
 			w.book.SetAnchorConfs(k, uint32(depth))
 		}
 		if final && !s.final {
 			s.final = true
-			st.Final++
-			w.log.Printf("watcher: %s/%s fill %s:%d FINAL (certified, anchor depth %d >= %d)", k.MakerPubkey, k.OfferID, short(s.spender), s.k, depth, s.required)
-			if i == len(tr.steps)-1 && !s.partial {
+			if !s.alias {
+				st.Final++
+				w.log.Printf("watcher: %s/%s fill %s:%d FINAL (certified, anchor depth %d >= %d)", k.MakerPubkey, k.OfferID, short(s.spender), s.k, depth, s.required)
+			}
+		} else if !final && anchorKnown && s.final {
+			s.final = false
+		}
+		if final && i == len(tr.steps)-1 && !s.partial && !s.removed {
+			if s.unlisted {
+				s.removed = true
+				w.retireGatedTail(k)
+			} else {
 				var err error
 				if s.refund {
 					err = w.book.RemoveRefunded(k, s.spender)
@@ -382,20 +996,41 @@ func (w *Watcher) recheck(k offerstore.Key, tr *track, a AnchorTip, anchorKnown 
 				}
 				if err != nil {
 					st.Errors++
+				} else {
+					s.removed = true
+					w.retireGatedTail(k)
 				}
-				s.removed = true
+			}
+		}
+		if !s.removed && i == len(tr.steps)-1 && !s.partial && !s.unlisted && !s.held {
+			if err := w.book.HoldForSpend(k, s.spender); err != nil {
+				st.Errors++
+				if s.prevOffer != nil && s.prevOffer.GetGatedOrder() != nil {
+					_ = w.book.ReconcileLive(k, 0)
+				}
+			} else {
+				s.held = true
 			}
 		}
 	}
 }
 
 // undo marks steps i.. undone, newest first, and puts the order back where it
-// rested before step i.
+// rested before step i. When a canonical (non-alias) step is undone, any
+// cross-key alias step referencing the same spend is undone in lockstep so an
+// alias can never outlive its canonical fill record.
 func (w *Watcher) undo(k offerstore.Key, tr *track, i int, why string, st *Stats) {
 	removed := false
+	hadUnlisted := false
+	var undoneCanonical []*step
 	for j := len(tr.steps) - 1; j >= i; j-- {
 		s := tr.steps[j]
 		removed = removed || s.removed
+		hadUnlisted = hadUnlisted || s.unlisted
+		if s.alias {
+			continue
+		}
+		undoneCanonical = append(undoneCanonical, s)
 		st.Undone++
 		if s.refund {
 			w.log.Printf("watcher: %s/%s refund %s UNDONE: %s", k.MakerPubkey, k.OfferID, short(s.spender), why)
@@ -407,21 +1042,126 @@ func (w *Watcher) undo(k offerstore.Key, tr *track, i int, why string, st *Stats
 		w.log.Printf("watcher: %s/%s fill %s:%d UNDONE: %s", k.MakerPubkey, k.OfferID, short(s.spender), s.k, why)
 	}
 	first := tr.steps[i]
+	tr.steps = tr.steps[:i]
+	// Scope supersession strictly to the outpoint being restored (`first`), so
+	// a superseded descendant step (e.g. a relisted remainder) never suppresses
+	// restoration of an unrelated ancestor outpoint during a deep reorg.
+	firstSuperseded := first.superseded
+	for _, cs := range undoneCanonical {
+		for ok, otr := range w.tracks {
+			if ok == k || otr == nil {
+				continue
+			}
+			for idx, os := range otr.steps {
+				if os.alias && os.prevTxid == cs.prevTxid && os.prevVout == cs.prevVout && os.spender == cs.spender && os.k == cs.k {
+					w.undo(ok, otr, idx, why, st)
+					if cs == first && offerSupersedes(ok, os.prevOffer, k, first.prevOffer) {
+						firstSuperseded = true
+					}
+					break
+				}
+			}
+		}
+	}
+	w.restoreAfterUndo(k, tr, first, removed, hadUnlisted, firstSuperseded, st)
+}
+
+func (w *Watcher) restoreAfterUndo(k offerstore.Key, tr *track, first *step, removed, hadUnlisted, cascadedToAlias bool, st *Stats) {
+	existing, inTail := w.gatedTail[k]
+	if inTail && existing.pendingRestore && first.prevOffer != nil && first.prevOffer.GetGatedOrder() != nil &&
+		medianNow(w.chain, w.nowTime()) < offer.GatedDelistAt(first.prevOffer.GetGatedOrder()) {
+		// Still before cutoff while an earlier pre-cutoff undo awaits book
+		// restoration: preserve the newly restored outpoint with pendingRestore
+		// and fromUndo so cutoff transitions retain watcher-followed precedence.
+		restored := repointCovEntry(first.prevOffer, k, first.prevTxid, first.prevVout, first.prevSize, first.prevReRested)
+		w.gatedTail[k] = &gatedFollow{entry: restored, pendingRestore: true, needsReopen: existing.needsReopen || removed, fromUndo: true}
+		return
+	}
+	inDelistedTail := inTail && !existing.pendingRestore
+	if first.prevOffer != nil && first.prevOffer.GetGatedOrder() != nil &&
+		(first.unlisted || hadUnlisted || tr.delisted || inDelistedTail || medianNow(w.chain, w.nowTime()) >= offer.GatedDelistAt(first.prevOffer.GetGatedOrder())) {
+		tr.delisted = true
+		pendingDelist := inDelistedTail && existing.pendingDelist
+		if !first.unlisted && !removed && !inDelistedTail {
+			if !w.delistGated(k, st) {
+				pendingDelist = true
+			}
+		}
+		origOp := fmt.Sprintf("%s:%d", first.prevTxid, first.prevVout)
+		superseded := cascadedToAlias || (!inDelistedTail && w.otherTailSupersedesOutpoint(k, first.prevOffer, origOp))
+		if superseded && !pendingDelist {
+			// A surviving higher-precedence same-maker successor already owns
+			// this coin; do not insert a competing tail for the predecessor.
+			delete(w.gatedTail, k)
+			return
+		}
+		restored := repointCovEntry(first.prevOffer, k, first.prevTxid, first.prevVout, first.prevSize, first.prevReRested)
+		w.gatedTail[k] = &gatedFollow{entry: restored, pendingDelist: pendingDelist, superseded: superseded, fromUndo: true}
+		return
+	}
+	if first.prevOffer != nil && first.prevOffer.GetGatedOrder() != nil &&
+		(cascadedToAlias || w.otherLiveBookSupersedesOutpoint(k, first.prevOffer, first.prevTxid, first.prevVout)) {
+		// A relisted successor already owns this funding coin; never reopen or
+		// repoint duplicate liquidity onto it, and retire any stale remainder listing.
+		if !removed {
+			if !w.delistGated(k, st) {
+				restored := repointCovEntry(first.prevOffer, k, first.prevTxid, first.prevVout, first.prevSize, first.prevReRested)
+				w.gatedTail[k] = &gatedFollow{entry: restored, pendingDelist: true, superseded: true}
+				return
+			}
+		}
+		delete(w.gatedTail, k)
+		return
+	}
+	bookFailed := false
+	reopenFailed := false
 	if removed && first.prevOffer != nil {
-		if err := w.book.Reopen(first.prevOffer, first.prevSize); err != nil {
+		openSize := first.prevSize
+		if first.prevOffer.GetGatedOrder() != nil {
+			// Reopen gated orders with 0 active size so a subsequent Repoint
+			// failure never exposes uninspected or replacement-spent liquidity.
+			openSize = 0
+		}
+		if err := w.book.Reopen(first.prevOffer, openSize); err != nil {
+			if first.prevOffer.GetGatedOrder() != nil &&
+				errors.Is(err, offerstore.ErrOutpointListed) &&
+				w.otherLiveBookSupersedesOutpoint(k, first.prevOffer, first.prevTxid, first.prevVout) {
+				delete(w.gatedTail, k)
+				return
+			}
+			bookFailed = true
+			reopenFailed = true
 			st.Errors++
 			w.log.Printf("watcher: %s/%s reopen after undo: %v", k.MakerPubkey, k.OfferID, err)
 		}
 	}
-	if err := w.book.Repoint(k, first.prevTxid, first.prevVout, first.prevSize, first.prevReRested); err != nil {
-		st.Errors++
+	if !reopenFailed {
+		repointSize := first.prevSize
+		if first.prevOffer != nil && first.prevOffer.GetGatedOrder() != nil {
+			// Keep gated restored liquidity at 0 until Step 2 inspects the coin
+			// and confirms it is still unspent via ReconcileLive.
+			repointSize = 0
+		}
+		if err := w.book.Repoint(k, first.prevTxid, first.prevVout, repointSize, first.prevReRested); err != nil {
+			bookFailed = true
+			st.Errors++
+			if first.prevOffer != nil && first.prevOffer.GetGatedOrder() != nil {
+				// Deactivate any stale listing independently while pendingRestore
+				// retries the outpoint restoration.
+				_ = w.book.ReconcileLive(k, 0)
+			}
+		}
 	}
-	tr.steps = tr.steps[:i]
+	if bookFailed && first.prevOffer != nil && first.prevOffer.GetGatedOrder() != nil {
+		restored := repointCovEntry(first.prevOffer, k, first.prevTxid, first.prevVout, first.prevSize, first.prevReRested)
+		w.gatedTail[k] = &gatedFollow{entry: restored, pendingRestore: true, needsReopen: reopenFailed, fromUndo: true}
+	}
 }
 
-func (w *Watcher) apply(c CovEntry, v Verdict, state CovState, a AnchorTip, anchorKnown bool, st *Stats) {
+func (w *Watcher) apply(c CovEntry, v Verdict, state CovState, a AnchorTip, anchorKnown bool, st *Stats, liveOutpoints map[string]offerstore.Key, liveOfferByOp map[string]CovEntry) (bool, bool) {
 	k := c.Key
 	var err error
+	var advanced bool
 	switch v.State {
 	case StateLive:
 		st.Live++
@@ -435,11 +1175,23 @@ func (w *Watcher) apply(c CovEntry, v Verdict, state CovState, a AnchorTip, anch
 		} else {
 			st.Filled++
 		}
-		err = w.recordSpend(c, state, a, anchorKnown)
+		var rem CovEntry
+		var hasRem bool
+		rem, hasRem, err = w.recordSpend(c, state, a, anchorKnown, false, liveOutpoints, liveOfferByOp)
+		advanced = hasRem
+		if err == nil && hasRem && liveOutpoints != nil && liveOfferByOp != nil {
+			rt, rv := rem.outpoint()
+			remOp := fmt.Sprintf("%s:%d", rt, rv)
+			liveOutpoints[remOp] = k
+			liveOfferByOp[remOp] = rem
+		}
 	case StateUnconfirmedSpend:
 		st.Pending++
 		w.log.Printf("watcher: %s/%s spend %s unconfirmed; holding pending", k.MakerPubkey, k.OfferID, short(v.SpenderTxid))
 		err = w.book.HoldForSpend(k, v.SpenderTxid)
+		if err != nil && c.Gated != nil {
+			_ = w.book.ReconcileLive(k, 0)
+		}
 	case StateGhost:
 		st.Ghost++
 		// F3 / anchoring supremacy: a Ghost is a funding UTXO gone at the tip. For an ORIGINAL funding
@@ -460,31 +1212,115 @@ func (w *Watcher) apply(c CovEntry, v Verdict, state CovState, a AnchorTip, anch
 	if err != nil {
 		st.Errors++
 		w.log.Printf("watcher: %s/%s apply %s: %v", k.MakerPubkey, k.OfferID, v.State, err)
+		return false, advanced
 	}
+	return true, advanced
 }
 
-// recordSpend records a confirmed spend of a resting order's outpoint: a fill
-// (its record read from the spender's outputs, its trade, and the order resting
+// recordSpend records a confirmed spend of an order's outpoint: a fill (its
+// record read from the spender's outputs, its trade, and the order resting
 // again at 2k+1 or held until the fill is final) or a refund (held, then
-// removed, with no trade).
-func (w *Watcher) recordSpend(c CovEntry, state CovState, a AnchorTip, anchorKnown bool) error {
+// removed, with no trade). When unlisted is true, the order was already
+// delisted from the book (a gated order in its post-delist tail) so book
+// listing mutations are skipped while fill records are still recorded and
+// updated to finality. If the spend leaves a trackable remainder coin, it
+// returns the repointed CovEntry and true.
+func (w *Watcher) recordSpend(c CovEntry, state CovState, a AnchorTip, anchorKnown bool, unlisted bool, liveOutpoints map[string]offerstore.Key, liveOfferByOp map[string]CovEntry) (CovEntry, bool, error) {
 	k := c.Key
 	prevTxid, prevVout := c.outpoint()
 	sp := state.Spender
 	if sp == nil {
-		return fmt.Errorf("spender %s of %s:%d not decoded", short(state.SpenderTxid), prevTxid, prevVout)
+		if !unlisted && c.Gated != nil {
+			_ = w.book.ReconcileLive(k, 0)
+		}
+		return CovEntry{}, false, fmt.Errorf("spender %s of %s:%d not decoded", short(state.SpenderTxid), prevTxid, prevVout)
+	}
+	// Same-key idempotency FIRST so an existing step (including an alias step
+	// retrying a transient book error) is never duplicated.
+	if tr := w.tracks[k]; tr != nil {
+		for _, prev := range tr.steps {
+			if prev.prevTxid == prevTxid && prev.prevVout == prevVout && prev.spender == sp.Txid && prev.k == sp.Input {
+				if prev.superseded {
+					if !unlisted {
+						if c.Gated != nil {
+							if gb, ok := w.book.(interface{ RemoveGatedExpired(offerstore.Key) error }); ok && gb.RemoveGatedExpired(k) == nil {
+								prev.removed = true
+								delete(w.gatedTail, k)
+							} else {
+								_ = w.book.ReconcileLive(k, 0)
+								w.gatedTail[k] = &gatedFollow{entry: cloneCovEntry(c), pendingDelist: true, superseded: true}
+							}
+						} else if err := w.book.RemoveGhost(k, "superseded alias"); err == nil {
+							prev.removed = true
+						} else {
+							_ = w.book.ReconcileLive(k, 0)
+						}
+					} else {
+						w.retireSupersededTail(k)
+					}
+					return CovEntry{}, false, nil
+				}
+				if prev.partial {
+					rem := repointCovEntry(c.Offer, k, sp.Txid, sp.Input*2+1, prev.record.Remainder, true)
+					if !unlisted {
+						size := prev.record.Remainder
+						if c.Gated != nil {
+							// Keep Active=0 until chain inspection confirms the remainder unspent.
+							size = 0
+						}
+						if err := w.book.Repoint(k, sp.Txid, sp.Input*2+1, size, true); err != nil {
+							if c.Gated != nil {
+								_ = w.book.ReconcileLive(k, 0)
+							}
+							return rem, true, err
+						}
+					}
+					return rem, true, nil
+				}
+				return CovEntry{}, false, nil
+			}
+		}
+	}
+	// Cross-key idempotency: another key ok already attributed this exact
+	// spend (e.g. cancel+relist race or staggered sweep handoff). Never
+	// duplicate the fill record, but attach an alias step to k so remainder
+	// handoffs, reorg restoration, and hold/removal retries stay intact.
+	for ok, otr := range w.tracks {
+		if ok == k || otr == nil {
+			continue
+		}
+		for _, prev := range otr.steps {
+			if prev.prevTxid == prevTxid && prev.prevVout == prevVout && prev.spender == sp.Txid && prev.k == sp.Input {
+				return w.recordAliasSpend(c, prev, sp, a, anchorKnown, unlisted, liveOutpoints, liveOfferByOp)
+			}
+		}
 	}
 	locked := sp.PrevValue
 	r, err := c.readFill(sp, locked)
 	if err != nil {
-		return err
+		if !unlisted && c.Gated != nil {
+			_ = w.book.ReconcileLive(k, 0)
+		}
+		return CovEntry{}, false, err
 	}
 	ts, err := w.chain.TxStatus(sp.Txid)
 	if err != nil {
-		return err
+		if !unlisted && c.Gated != nil {
+			_ = w.book.ReconcileLive(k, 0)
+		}
+		return CovEntry{}, false, err
 	}
 	if !ts.InChain {
-		return w.book.HoldForSpend(k, sp.Txid) // it left the block between two calls; next pass sees it
+		if unlisted {
+			return CovEntry{}, false, nil // left the block between two calls; next pass sees it
+		}
+		if err := w.book.HoldForSpend(k, sp.Txid); err != nil {
+			if c.Gated != nil {
+				_ = w.book.ReconcileLive(k, 0)
+			}
+			return CovEntry{}, false, err
+		}
+		return CovEntry{}, false, nil
 	}
 	// A legacy (pre-issuance-guard) partial fill is recorded for history, but
 	// its unguarded remainder is not repointed onto the live book: hold it for
@@ -494,7 +1330,7 @@ func (w *Watcher) recordSpend(c CovEntry, state CovState, a AnchorTip, anchorKno
 	s := &step{
 		prevTxid: prevTxid, prevVout: prevVout, prevSize: locked,
 		prevReRested: c.ReRested, prevOffer: c.Offer,
-		spender: sp.Txid, k: sp.Input, refund: r.Refund, partial: repoint, required: w.required(c.Offer),
+		spender: sp.Txid, k: sp.Input, refund: r.Refund, partial: repoint, unlisted: unlisted, required: w.required(c.Offer),
 	}
 	tr := w.tracks[k]
 	if tr == nil {
@@ -502,11 +1338,18 @@ func (w *Watcher) recordSpend(c CovEntry, state CovState, a AnchorTip, anchorKno
 		w.tracks[k] = tr
 	}
 	depth, certified, final := finality(ts, a, anchorKnown, s.required)
+	var remEntry CovEntry
 	if r.Refund {
 		w.log.Printf("watcher: %s/%s taken back by its maker in %s (not its FILL leaf); held until final, then removed with no trade", k.MakerPubkey, k.OfferID, short(sp.Txid))
 		tr.steps = append(tr.steps, s)
-		if err := w.book.HoldForSpend(k, sp.Txid); err != nil {
-			return err
+		if !unlisted {
+			if err := w.book.HoldForSpend(k, sp.Txid); err != nil {
+				if c.Gated != nil {
+					_ = w.book.ReconcileLive(k, 0)
+				}
+				return CovEntry{}, false, err
+			}
+			s.held = true
 		}
 	} else {
 		if r.Disagrees != "" {
@@ -552,25 +1395,751 @@ func (w *Watcher) recordSpend(c CovEntry, state CovState, a AnchorTip, anchorKno
 			k.MakerPubkey, k.OfferID, short(sp.Txid), sp.Input, rec.Credit.Value, short(rec.Credit.Asset), rec.Credit.Vout,
 			restNote(rec), taker, rec.State, depth, s.required, certified)
 		if repoint {
-			if err := w.book.Repoint(k, sp.Txid, sp.Input*2+1, r.Remainder, true); err != nil {
-				return err
+			remEntry = repointCovEntry(c.Offer, k, sp.Txid, sp.Input*2+1, r.Remainder, true)
+			if unlisted {
+				remOp := fmt.Sprintf("%s:%d", sp.Txid, sp.Input*2+1)
+				if w.otherHigherOrEqualOwnsOutpoint(k, c.Offer, remOp, liveOutpoints, liveOfferByOp) {
+					w.retireSupersededTail(k)
+					return CovEntry{}, false, nil
+				}
+			} else {
+				size := r.Remainder
+				if c.Gated != nil {
+					// Keep Active=0 until chain inspection confirms the remainder unspent.
+					size = 0
+				}
+				if err := w.book.Repoint(k, sp.Txid, sp.Input*2+1, size, true); err != nil {
+					if c.Gated != nil {
+						_ = w.book.ReconcileLive(k, 0)
+					}
+					return remEntry, true, err
+				}
 			}
-		} else if err := w.book.HoldForSpend(k, sp.Txid); err != nil {
-			return err
+		} else if !unlisted {
+			if err := w.book.HoldForSpend(k, sp.Txid); err != nil {
+				if c.Gated != nil {
+					_ = w.book.ReconcileLive(k, 0)
+				}
+				return CovEntry{}, false, err
+			}
+			s.held = true
 		}
+	}
+	if !unlisted {
+		w.book.SetAnchorConfs(k, uint32(depth))
+	}
+	if final {
+		s.final = true
+		if !s.partial {
+			if unlisted {
+				s.removed = true
+			} else {
+				var err error
+				if s.refund {
+					err = w.book.RemoveRefunded(k, sp.Txid)
+				} else {
+					err = w.book.RemoveFilled(k, sp.Txid)
+				}
+				if err != nil {
+					return CovEntry{}, false, err
+				}
+				s.removed = true
+			}
+		}
+	}
+	return remEntry, repoint, nil
+}
+
+func (w *Watcher) recordAliasSpend(c CovEntry, prev *step, sp *SpenderTx, a AnchorTip, anchorKnown bool, unlisted bool, liveOutpoints map[string]offerstore.Key, liveOfferByOp map[string]CovEntry) (CovEntry, bool, error) {
+	k := c.Key
+	ts, err := w.chain.TxStatus(sp.Txid)
+	if err != nil {
+		if !unlisted && c.Gated != nil {
+			_ = w.book.ReconcileLive(k, 0)
+		}
+		return CovEntry{}, false, err
+	}
+	if !ts.InChain {
+		if unlisted {
+			return CovEntry{}, false, nil
+		}
+		if err := w.book.HoldForSpend(k, sp.Txid); err != nil {
+			if c.Gated != nil {
+				_ = w.book.ReconcileLive(k, 0)
+			}
+			return CovEntry{}, false, err
+		}
+		return CovEntry{}, false, nil
+	}
+	req := w.required(c.Offer)
+	depth, _, final := finality(ts, a, anchorKnown, req)
+
+	if unlisted {
+		if prev.partial {
+			s := &step{
+				prevTxid: prev.prevTxid, prevVout: prev.prevVout, prevSize: sp.PrevValue,
+				prevReRested: c.ReRested, prevOffer: c.Offer,
+				spender: sp.Txid, k: sp.Input,
+				refund: false, partial: true, unlisted: true, alias: true, required: req,
+				record: offerstore.CovenantFill{Remainder: prev.record.Remainder},
+				final:  final,
+			}
+			tr := w.tracks[k]
+			if tr == nil {
+				tr = &track{delisted: true}
+				w.tracks[k] = tr
+			} else {
+				tr.delisted = true
+			}
+			tr.steps = append(tr.steps, s)
+			w.applyAliasPrecedence(k, s)
+			remOp := fmt.Sprintf("%s:%d", sp.Txid, sp.Input*2+1)
+			if s.superseded || w.otherHigherOrEqualOwnsOutpoint(k, c.Offer, remOp, liveOutpoints, liveOfferByOp) {
+				// Either this alias was disqualified (e.g. rival maker) or
+				// another higher/non-superseded watcher entry already follows
+				// the remainder coin; retire this tail while preserving any
+				// pending delist obligation so a superseded alias never follows
+				// the remainder.
+				w.retireSupersededTail(k)
+				return CovEntry{}, false, nil
+			}
+			rem := repointCovEntry(c.Offer, k, sp.Txid, sp.Input*2+1, prev.record.Remainder, true)
+			return rem, true, nil
+		}
+		s := &step{
+			prevTxid: prev.prevTxid, prevVout: prev.prevVout, prevSize: sp.PrevValue,
+			prevReRested: c.ReRested, prevOffer: c.Offer,
+			spender: sp.Txid, k: sp.Input,
+			refund: prev.refund, partial: false, unlisted: true, alias: true, required: req,
+			final: final, removed: final,
+		}
+		tr := w.tracks[k]
+		if tr == nil {
+			tr = &track{delisted: true}
+			w.tracks[k] = tr
+		} else {
+			tr.delisted = true
+		}
+		tr.steps = append(tr.steps, s)
+		w.applyAliasPrecedence(k, s)
+		if final || s.superseded {
+			w.retireSupersededTail(k)
+		}
+		return CovEntry{}, false, nil
+	}
+
+	s := &step{
+		prevTxid: prev.prevTxid, prevVout: prev.prevVout, prevSize: sp.PrevValue,
+		prevReRested: c.ReRested, prevOffer: c.Offer,
+		spender: sp.Txid, k: sp.Input,
+		refund: prev.refund, partial: prev.partial, unlisted: false, alias: true, required: req,
+		record: offerstore.CovenantFill{Remainder: prev.record.Remainder},
+	}
+	tr := w.tracks[k]
+	if tr == nil {
+		tr = &track{}
+		w.tracks[k] = tr
+	}
+	tr.steps = append(tr.steps, s)
+	w.applyAliasPrecedence(k, s)
+	if s.superseded {
+		// Disqualified alias (e.g. rival maker or older same-maker offer) must
+		// never repoint onto or claim the canonical remainder; delist/retire it.
+		if c.Gated != nil {
+			if gb, ok := w.book.(interface{ RemoveGatedExpired(offerstore.Key) error }); ok && gb.RemoveGatedExpired(k) == nil {
+				s.removed = true
+			} else {
+				_ = w.book.ReconcileLive(k, 0)
+				w.gatedTail[k] = &gatedFollow{entry: cloneCovEntry(c), pendingDelist: true, superseded: true}
+			}
+		} else if err := w.book.RemoveGhost(k, "superseded alias"); err == nil {
+			s.removed = true
+		} else {
+			_ = w.book.ReconcileLive(k, 0)
+		}
+		return CovEntry{}, false, nil
+	}
+
+	if prev.partial {
+		rem := repointCovEntry(c.Offer, k, sp.Txid, sp.Input*2+1, prev.record.Remainder, true)
+		size := prev.record.Remainder
+		if c.Gated != nil {
+			// Keep Active=0 until the next pass inspects the remainder coin
+			// and confirms it is still unspent via ReconcileLive.
+			size = 0
+		}
+		if err := w.book.Repoint(k, sp.Txid, sp.Input*2+1, size, true); err != nil {
+			if c.Gated != nil {
+				_ = w.book.ReconcileLive(k, 0)
+			}
+			return rem, true, err
+		}
+		w.book.SetAnchorConfs(k, uint32(depth))
+		if final {
+			s.final = true
+		}
+		return rem, true, nil
 	}
 	w.book.SetAnchorConfs(k, uint32(depth))
 	if final {
 		s.final = true
-		if !s.partial {
-			s.removed = true
-			if s.refund {
-				return w.book.RemoveRefunded(k, sp.Txid)
+		var rerr error
+		if prev.refund {
+			rerr = w.book.RemoveRefunded(k, sp.Txid)
+		} else {
+			rerr = w.book.RemoveFilled(k, sp.Txid)
+		}
+		if rerr != nil {
+			if herr := w.book.HoldForSpend(k, sp.Txid); herr == nil {
+				s.held = true
+			} else if c.Gated != nil {
+				_ = w.book.ReconcileLive(k, 0)
 			}
-			return w.book.RemoveFilled(k, sp.Txid)
+			return CovEntry{}, false, rerr
+		}
+		s.removed = true
+		return CovEntry{}, false, nil
+	}
+	if err := w.book.HoldForSpend(k, sp.Txid); err != nil {
+		if c.Gated != nil {
+			_ = w.book.ReconcileLive(k, 0)
+		}
+		return CovEntry{}, false, err
+	}
+	s.held = true
+	return CovEntry{}, false, nil
+}
+
+// offerSupersedes reports whether candidate (ck, co) outranks existing (ek, eo)
+// under offerstore's followLocked/claimLocked precedence: only an offer from
+// the same maker created at or after eo supersedes it.
+func offerSupersedes(ck offerstore.Key, co *seqobv1.Offer, ek offerstore.Key, eo *seqobv1.Offer) bool {
+	if ck == ek || ck.MakerPubkey != ek.MakerPubkey {
+		return false
+	}
+	return co.GetCreatedAtUnix() >= eo.GetCreatedAtUnix()
+}
+
+// applyAliasPrecedence reconciles supersession between newly attached alias
+// step s (on key k) and every other track referencing the same spend:
+// eligibility is anchored to the canonical (non-alias) step's maker, so a
+// rival-maker alias is always marked superseded and never disqualifies a
+// legitimate same-maker successor. Among same-maker offers, the newest
+// CreatedAtUnix (breaking ties in favor of the newly attached successor) stays
+// unsuperseded while all others are marked superseded.
+func (w *Watcher) applyAliasPrecedence(k offerstore.Key, s *step) {
+	canonicalMaker := ""
+	for ok, otr := range w.tracks {
+		if otr == nil {
+			continue
+		}
+		for _, os := range otr.steps {
+			if !os.alias && os.prevTxid == s.prevTxid && os.prevVout == s.prevVout && os.spender == s.spender && os.k == s.k {
+				canonicalMaker = ok.MakerPubkey
+				break
+			}
+		}
+		if canonicalMaker != "" {
+			break
 		}
 	}
-	return nil
+	if canonicalMaker == "" || k.MakerPubkey != canonicalMaker {
+		s.superseded = true
+		return
+	}
+	for ok, otr := range w.tracks {
+		if ok == k || otr == nil || ok.MakerPubkey != canonicalMaker {
+			continue
+		}
+		for _, os := range otr.steps {
+			if os.prevTxid == s.prevTxid && os.prevVout == s.prevVout && os.spender == s.spender && os.k == s.k {
+				if offerSupersedes(k, s.prevOffer, ok, os.prevOffer) {
+					os.superseded = true
+					// Retire predecessor ok's tail ONLY when it still sits on
+					// this superseded step's immediate remainder (or the same
+					// original outpoint), preserving downstream remainder tails
+					// (e.g. fill2:1 after two partial fills) until k catches up.
+					if gf := w.gatedTail[ok]; gf != nil {
+						gt, gv := gf.entry.outpoint()
+						tailOp := fmt.Sprintf("%s:%d", gt, gv)
+						origOp := fmt.Sprintf("%s:%d", os.prevTxid, os.prevVout)
+						remOp := fmt.Sprintf("%s:%d", os.spender, os.k*2+1)
+						if tailOp == origOp || (os.partial && tailOp == remOp) {
+							w.retireSupersededTail(ok)
+						}
+					}
+				} else {
+					s.superseded = true
+				}
+			}
+		}
+	}
+}
+
+// otherCovSupersedesOutpoint reports whether another live listing in covs
+// outranks (k, o) at (txid, vout) under offerSupersedes.
+func otherCovSupersedesOutpoint(covs []CovEntry, k offerstore.Key, o *seqobv1.Offer, txid string, vout uint32) bool {
+	for _, c := range covs {
+		if !offerSupersedes(c.Key, c.Offer, k, o) {
+			continue
+		}
+		ct, cv := c.outpoint()
+		if ct == txid && cv == vout {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *Watcher) otherLiveBookSupersedesOutpoint(k offerstore.Key, o *seqobv1.Offer, txid string, vout uint32) bool {
+	return otherCovSupersedesOutpoint(w.book.SnapshotCovenants(), k, o, txid, vout)
+}
+
+// hasPendingSupersedingAncestor reports whether any active (non-superseded)
+// live listing or unlisted tail from the same maker with >= CreatedAtUnix is
+// still pointing at an ancestor outpoint already spent by k's track OR at the
+// spent parent outpoint of entry's current remainder outpoint (handling a
+// freshly loaded older listing on fill1:1 that has no tracked steps of its own).
+func (w *Watcher) hasPendingSupersedingAncestor(k offerstore.Key, o *seqobv1.Offer, entry CovEntry, covs []CovEntry, inBook map[offerstore.Key]bool) bool {
+	ancestors := make(map[string]bool)
+	if tr := w.tracks[k]; tr != nil {
+		for _, s := range tr.steps {
+			ancestors[fmt.Sprintf("%s:%d", s.prevTxid, s.prevVout)] = true
+		}
+	}
+	curT, curV := entry.outpoint()
+	curOp := fmt.Sprintf("%s:%d", curT, curV)
+	// Walk tracked partial-fill ancestry transitively (e.g. fill2:1 -> fill1:1 -> X)
+	// so multi-hop remainders still defer to an upstream successor on X.
+	frontier := map[string]bool{curOp: true}
+	for op := range ancestors {
+		frontier[op] = true
+	}
+	for {
+		added := false
+		for _, otr := range w.tracks {
+			if otr == nil {
+				continue
+			}
+			for _, s := range otr.steps {
+				if !s.partial {
+					continue
+				}
+				remOp := fmt.Sprintf("%s:%d", s.spender, s.k*2+1)
+				if frontier[remOp] {
+					parentOp := fmt.Sprintf("%s:%d", s.prevTxid, s.prevVout)
+					if !ancestors[parentOp] {
+						ancestors[parentOp] = true
+						frontier[parentOp] = true
+						added = true
+					}
+				}
+			}
+		}
+		if !added {
+			break
+		}
+	}
+	if len(ancestors) == 0 {
+		return false
+	}
+	for _, c := range covs {
+		if !inBook[c.Key] || !offerSupersedes(c.Key, c.Offer, k, o) {
+			continue
+		}
+		t, v := c.outpoint()
+		if ancestors[fmt.Sprintf("%s:%d", t, v)] {
+			return true
+		}
+	}
+	for tk, tgf := range w.gatedTail {
+		if tgf == nil || tgf.superseded || !offerSupersedes(tk, tgf.entry.Offer, k, o) {
+			continue
+		}
+		t, v := tgf.entry.outpoint()
+		if ancestors[fmt.Sprintf("%s:%d", t, v)] {
+			return true
+		}
+	}
+	return false
+}
+
+// tailOutranks reports whether competing tail (ak, agf) outranks (bk, bgf) on
+// the same outpoint, preserving pending book obligations and matching
+// offerstore's followLocked/claimLocked precedence.
+func tailOutranks(ak offerstore.Key, agf *gatedFollow, bk offerstore.Key, bgf *gatedFollow) bool {
+	if agf == nil || bgf == nil {
+		return agf != nil
+	}
+	if agf.superseded != bgf.superseded {
+		return !agf.superseded
+	}
+	if ak.MakerPubkey == bk.MakerPubkey {
+		ac, bc := agf.entry.Offer.GetCreatedAtUnix(), bgf.entry.Offer.GetCreatedAtUnix()
+		if ac != bc {
+			return ac > bc
+		}
+	}
+	ap := agf.pendingDelist || agf.pendingRestore
+	bp := bgf.pendingDelist || bgf.pendingRestore
+	if ap != bp {
+		return ap
+	}
+	if ak.MakerPubkey == bk.MakerPubkey {
+		if agf.fromUndo != bgf.fromUndo {
+			return !agf.fromUndo
+		}
+	} else if agf.fromUndo != bgf.fromUndo {
+		// Different makers: the watcher-followed order restored by undo outranks
+		// an unfollowed rival sweep on the same coin (followLocked).
+		return agf.fromUndo
+	}
+	if ak.MakerPubkey != bk.MakerPubkey {
+		return ak.MakerPubkey < bk.MakerPubkey
+	}
+	return ak.OfferID < bk.OfferID
+}
+
+func (w *Watcher) otherTailSupersedesOutpoint(k offerstore.Key, o *seqobv1.Offer, op string) bool {
+	for other, gf := range w.gatedTail {
+		if other == k || gf == nil || gf.superseded {
+			continue
+		}
+		if !offerSupersedes(other, gf.entry.Offer, k, o) {
+			continue
+		}
+		t, v := gf.entry.outpoint()
+		if fmt.Sprintf("%s:%d", t, v) == op {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *Watcher) otherTrackSupersedesOutpoint(k offerstore.Key, o *seqobv1.Offer, op string, inBook map[offerstore.Key]bool) bool {
+	for other, tr := range w.tracks {
+		if other == k || tr == nil || len(tr.steps) == 0 {
+			continue
+		}
+		if !inBook[other] {
+			gf := w.gatedTail[other]
+			if gf == nil || gf.superseded {
+				continue
+			}
+		}
+		s := tr.steps[len(tr.steps)-1]
+		if s.superseded || !s.partial || s.prevOffer == nil {
+			continue
+		}
+		if !offerSupersedes(other, s.prevOffer, k, o) {
+			continue
+		}
+		if fmt.Sprintf("%s:%d", s.spender, s.k*2+1) == op {
+			return true
+		}
+	}
+	return false
+}
+
+func otherLiveSupersedesOutpoint(k offerstore.Key, o *seqobv1.Offer, op string, liveOutpoints map[string]offerstore.Key, liveOfferByOp map[string]CovEntry) bool {
+	owner, ok := liveOutpoints[op]
+	if !ok || owner == k {
+		return false
+	}
+	lo, hasOffer := liveOfferByOp[op]
+	if !hasOffer {
+		return false
+	}
+	return offerSupersedes(owner, lo.Offer, k, o)
+}
+
+// otherHigherOrEqualOwnsOutpoint checks whether another live listing or tail
+// owns op without being superseded by (k, o). If another live listing or tail
+// at op IS superseded by (k, o) (e.g. older same-maker C already on fill1:1
+// while newer same-maker B aliases fill1), that superseded owner does not
+// block (k, o) from claiming op.
+func (w *Watcher) otherHigherOrEqualOwnsOutpoint(k offerstore.Key, o *seqobv1.Offer, op string, liveOutpoints map[string]offerstore.Key, liveOfferByOp map[string]CovEntry) bool {
+	if owner, ok := liveOutpoints[op]; ok && owner != k && !w.lastStepSuperseded(owner) {
+		if lo, hasOffer := liveOfferByOp[op]; hasOffer && offerSupersedes(k, o, owner, lo.Offer) {
+			// Newer (k, o) supersedes live listing owner at op; clear stale
+			// live claim so (k, o) takes remainder ownership.
+			delete(liveOutpoints, op)
+			delete(liveOfferByOp, op)
+		} else {
+			return true
+		}
+	}
+	var toRetire []offerstore.Key
+	for other, gf := range w.gatedTail {
+		if other == k || gf == nil || gf.superseded {
+			continue
+		}
+		t, v := gf.entry.outpoint()
+		if fmt.Sprintf("%s:%d", t, v) != op {
+			continue
+		}
+		if offerSupersedes(k, o, other, gf.entry.Offer) {
+			toRetire = append(toRetire, other)
+			continue
+		}
+		return true
+	}
+	for _, other := range toRetire {
+		w.retireSupersededTail(other)
+	}
+	return false
+}
+
+func (w *Watcher) ingestDrainedGated(entries []CovEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	// Snapshot tails that ALREADY owned their outpoints before this drain batch
+	// and keep preExisting immutable across the whole batch so eligibility never
+	// depends on Go-map drain order; defer retirement of superseded pre-existing
+	// entries until after every entry in the batch has been checked.
+	preExisting := make(map[offerstore.Key]*gatedFollow, len(w.gatedTail))
+	for k, gf := range w.gatedTail {
+		if gf != nil && !gf.superseded {
+			preExisting[k] = gf
+		}
+	}
+	toRetire := make(map[offerstore.Key]bool)
+	for _, c := range entries {
+		if c.Gated == nil {
+			continue
+		}
+		if tr := w.tracks[c.Key]; tr != nil {
+			tr.delisted = true
+		}
+		if w.lastStepSuperseded(c.Key) {
+			continue
+		}
+		if _, exists := w.gatedTail[c.Key]; exists {
+			continue
+		}
+		entry := w.authoritativeGatedEntry(c)
+		txid, vout := entry.outpoint()
+		op := fmt.Sprintf("%s:%d", txid, vout)
+		blocked := false
+		var superseded []offerstore.Key
+		for other, ogf := range preExisting {
+			if other == c.Key {
+				continue
+			}
+			ot, ov := ogf.entry.outpoint()
+			if fmt.Sprintf("%s:%d", ot, ov) != op {
+				continue
+			}
+			if !offerSupersedes(c.Key, entry.Offer, other, ogf.entry.Offer) {
+				blocked = true
+				break
+			}
+			// A pre-existing pending book obligation (pendingDelist/pendingRestore)
+			// yields to a strictly newer same-maker successor, while an equal-timestamp
+			// duplicate cannot knock off an in-flight pendingDelist.
+			if (ogf.pendingDelist || ogf.pendingRestore) &&
+				entry.Offer.GetCreatedAtUnix() == ogf.entry.Offer.GetCreatedAtUnix() {
+				blocked = true
+				break
+			}
+			superseded = append(superseded, other)
+		}
+		if !blocked {
+			for _, other := range superseded {
+				toRetire[other] = true
+			}
+			w.gatedTail[c.Key] = &gatedFollow{entry: entry}
+		}
+	}
+	for other := range toRetire {
+		w.retireSupersededTail(other)
+	}
+}
+
+func (w *Watcher) retireGatedTail(k offerstore.Key) {
+	if gf, ok := w.gatedTail[k]; ok && !gf.pendingDelist && !gf.pendingRestore {
+		delete(w.gatedTail, k)
+	}
+}
+
+// retireSupersededTail retires a tail that lost outpoint ownership to a live
+// listing or higher-precedence tail while preserving any pending book delist
+// obligation as superseded (so Step 2 still retries delisting without Step 2b
+// ever attributing spends to it).
+func (w *Watcher) retireSupersededTail(k offerstore.Key) {
+	gf, ok := w.gatedTail[k]
+	if !ok {
+		return
+	}
+	if !gf.pendingDelist && !gf.pendingRestore {
+		delete(w.gatedTail, k)
+		return
+	}
+	if gf.pendingRestore {
+		gf.pendingRestore = false
+		gf.needsReopen = false
+		gf.pendingDelist = true
+	}
+	gf.superseded = true
+}
+
+func (w *Watcher) lastStepSuperseded(k offerstore.Key) bool {
+	tr := w.tracks[k]
+	return tr != nil && len(tr.steps) > 0 && tr.steps[len(tr.steps)-1].superseded
+}
+
+func (w *Watcher) spentWhole(k offerstore.Key) bool {
+	tr := w.tracks[k]
+	return tr != nil && len(tr.steps) > 0 && !tr.steps[len(tr.steps)-1].partial
+}
+
+func (w *Watcher) delistGated(k offerstore.Key, st *Stats) bool {
+	gb, ok := w.book.(interface{ RemoveGatedExpired(offerstore.Key) error })
+	if !ok {
+		_ = w.book.ReconcileLive(k, 0)
+		return false
+	}
+	if err := gb.RemoveGatedExpired(k); err != nil {
+		st.Errors++
+		w.log.Printf("watcher: %s/%s: delist the expired gated order: %v", k.MakerPubkey, k.OfferID, err)
+		_ = w.book.ReconcileLive(k, 0)
+		return false
+	}
+	if tr := w.tracks[k]; tr != nil {
+		tr.delisted = true
+	}
+	return true
+}
+
+func (w *Watcher) authoritativeGatedEntry(c CovEntry) CovEntry {
+	if tr := w.tracks[c.Key]; tr != nil && len(tr.steps) > 0 {
+		last := tr.steps[len(tr.steps)-1]
+		txid, vout := c.outpoint()
+		if !last.superseded && last.partial && last.prevTxid == txid && last.prevVout == vout {
+			return repointCovEntry(c.Offer, c.Key, last.spender, last.k*2+1, last.record.Remainder, true)
+		}
+	}
+	return cloneCovEntry(c)
+}
+
+func cloneCovEntry(c CovEntry) CovEntry {
+	if c.Offer == nil {
+		return c
+	}
+	o := proto.Clone(c.Offer).(*seqobv1.Offer)
+	return CovEntry{
+		Key: c.Key, Offer: o,
+		Terms: o.GetCovenant(), Sim: o.GetSimplicityCovenant(), Round: o.GetRoundOrder(), Gated: o.GetGatedOrder(),
+		Active: c.Active, ReRested: c.ReRested,
+	}
+}
+
+func repointCovEntry(src *seqobv1.Offer, k offerstore.Key, txid string, vout uint32, size uint64, reRested bool) CovEntry {
+	o := proto.Clone(src).(*seqobv1.Offer)
+	offer.SetCovenantOutpoint(o, txid, vout)
+	return CovEntry{
+		Key: k, Offer: o,
+		Terms: o.GetCovenant(), Sim: o.GetSimplicityCovenant(), Round: o.GetRoundOrder(), Gated: o.GetGatedOrder(),
+		Active: size, ReRested: reRested,
+	}
+}
+
+// gatedExpiryFinal reports whether a delisted gated order's expiry has passed
+// on chain AND the block at which expiry passed is final (certified and buried
+// to the order's required anchor depth).
+//
+// When the chain view exposes BlockStatus (production rpcChain), median time
+// past is read directly from the header of the block whose finality is being
+// checked, so tip advances between Tip() and Inspect() can never attribute a
+// later block's MTP to an earlier block.
+func (w *Watcher) gatedExpiryFinal(gf *gatedFollow, tipHash string, tipHeight int64, a AnchorTip, anchorKnown bool) bool {
+	if gf == nil || gf.entry.Gated == nil {
+		return true
+	}
+	expiry := int64(gf.entry.Gated.GetExpiry())
+	req := w.required(gf.entry.Offer)
+
+	if bsv, ok := w.chain.(interface {
+		BlockStatus(string) (TxStatus, error)
+	}); ok && tipHash != "" {
+		if !anchorKnown {
+			return false
+		}
+		if !gf.expirySeen {
+			bs, err := bsv.BlockStatus(tipHash)
+			if err != nil || !bs.InChain || bs.MedianTime < expiry {
+				return false
+			}
+			gf.expirySeen = true
+			gf.expiryBlock = tipHash
+			gf.expiryHeight = bs.Height
+			_, _, final := finality(bs, a, anchorKnown, req)
+			return final
+		}
+		bs, err := bsv.BlockStatus(gf.expiryBlock)
+		if err != nil {
+			return false
+		}
+		if !bs.InChain {
+			tbs, terr := bsv.BlockStatus(tipHash)
+			if terr != nil || !tbs.InChain || tbs.MedianTime < expiry {
+				gf.expirySeen = false
+				return false
+			}
+			gf.expiryBlock = tipHash
+			gf.expiryHeight = tbs.Height
+			_, _, final := finality(tbs, a, anchorKnown, req)
+			return final
+		}
+		if bs.MedianTime < expiry {
+			gf.expirySeen = false
+			return false
+		}
+		_, _, final := finality(bs, a, anchorKnown, req)
+		return final
+	}
+
+	// Fallback for minimal test ChainViews without BlockStatus.
+	if m, ok := w.chain.(interface{ TipMedianTime() (int64, error) }); ok {
+		mtp, err := m.TipMedianTime()
+		if err != nil {
+			return false
+		}
+		if mtp < expiry {
+			gf.expirySeen = false
+			return false
+		}
+	} else if w.nowTime().Unix() < expiry {
+		gf.expirySeen = false
+		return false
+	}
+	if !anchorKnown {
+		return false
+	}
+	if gf.expirySeen && (tipHeight < gf.expiryHeight || a.Anchored != gf.expiryAnchored) {
+		gf.expirySeen = false
+	}
+	if !gf.expirySeen {
+		if a.Anchored && a.Status != "ok" {
+			return false
+		}
+		gf.expirySeen = true
+		gf.expiryHeight = tipHeight
+		gf.expiryAnchor = a.Height
+		gf.expiryAnchored = a.Anchored
+	}
+	if a.Anchored {
+		if a.Status != "ok" {
+			return false
+		}
+		if a.Height < gf.expiryAnchor {
+			gf.expiryAnchor = a.Height
+			return false
+		}
+		return a.Height-gf.expiryAnchor >= req
+	}
+	return tipHeight-gf.expiryHeight >= req
 }
 
 func restNote(f offerstore.CovenantFill) string {

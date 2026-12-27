@@ -301,6 +301,7 @@ type gatedBook struct {
 
 func (b *gatedBook) RemoveGatedExpired(k offerstore.Key) error {
 	b.delisted = append(b.delisted, k)
+	b.remove(k)
 	return nil
 }
 
