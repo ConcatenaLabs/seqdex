@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -63,20 +64,30 @@ import (
 // script}; OUT = {asset, value, script}.
 
 type poolJSON struct {
-	Base         string    `json:"base"`
-	Quote        string    `json:"quote"`
-	Bid          [2]uint64 `json:"bid"`
-	Ask          [2]uint64 `json:"ask"`
-	MinLot       uint64    `json:"min_lot"`
-	ReserveBase  uint64    `json:"reserve_base"`
-	ReserveQuote uint64    `json:"reserve_quote"`
-	MakerKey     string    `json:"maker_key"`
+	Base            string    `json:"base"`
+	Quote           string    `json:"quote"`
+	Bid             [2]uint64 `json:"bid"`
+	Ask             [2]uint64 `json:"ask"`
+	MinLot          uint64    `json:"min_lot"`
+	ReserveBase     uint64    `json:"reserve_base"`
+	ReserveQuote    uint64    `json:"reserve_quote"`
+	MakerKey        string    `json:"maker_key"`
+	TemplateVersion int       `json:"template_version,omitempty"`
 }
 
 func (p poolJSON) pool() covenant.SimPool {
+	var tmpl *covenant.PoolTemplate
+	switch p.TemplateVersion {
+	case 0, 2:
+		tmpl = covenant.SimPoolV2
+	case 1:
+		tmpl = covenant.SimPoolV1
+	default:
+		die("pool template_version must be 2 or 1")
+	}
 	sp := covenant.SimPool{Base: hex32(p.Base, "base"), Quote: hex32(p.Quote, "quote"), BidNum: p.Bid[0], BidDen: p.Bid[1],
 		AskNum: p.Ask[0], AskDen: p.Ask[1], MinLot: p.MinLot, ReserveBase: p.ReserveBase, ReserveQuote: p.ReserveQuote,
-		MakerKey: hex32(p.MakerKey, "maker_key")}
+		MakerKey: hex32(p.MakerKey, "maker_key"), Template: tmpl}
 	if err := sp.Validate(); err != nil {
 		die("pool terms: %v", err)
 	}
@@ -220,11 +231,12 @@ func poolRound(cmd string) bool {
 			Pool poolJSON `json:"pool"`
 		}
 		readSpec(&s)
-		t, err := s.Pool.pool().Derive()
+		p := s.Pool.pool()
+		t, err := p.Derive()
 		if err != nil {
 			die("derive: %v", err)
 		}
-		treeOut(t, covenant.PoolTemplateHash, covenant.PoolCMR)
+		treeOut(t, p.Tmpl().TemplateHash, p.Tmpl().CMR)
 	case "roundderive":
 		var s struct {
 			Order orderJSON `json:"order"`
@@ -281,7 +293,7 @@ func poolRound(cmd string) bool {
 		tx, _ := buildTx(coins, outs, 0, 0xffffffff)
 		res := map[string]interface{}{"base": s.Base, "quote": dq}
 		if !s.Unchecked {
-			m, err := p.CheckFill(covenant.Explicit(p.Base, xc.Value, spk), covenant.Explicit(p.Quote, yc.Value, spk),
+			m, err := p.CheckFill(covenant.Explicit(xc.Asset, xc.Value, xc.Script), covenant.Explicit(yc.Asset, yc.Value, yc.Script),
 				covenant.OutputsOf(tx), 0, s.Sell)
 			if err != nil {
 				die("the pool's program would refuse this fill: %v", err)
@@ -313,11 +325,35 @@ func poolRound(cmd string) bool {
 			coins = append(coins, c.coin())
 		}
 		tx, spent := buildTx(coins, s.Outputs, 0, 0xffffffff)
-		t, _ := p.Derive()
+		t, err := p.Derive()
+		if err != nil {
+			die("derive: %v", err)
+		}
+		for i := range s.Coins {
+			rc := coins[i]
+			if rc.Asset != p.Base && rc.Asset != p.Quote {
+				die("pool coin %d holds asset %x, neither pool base nor quote", i, rc.Asset)
+			}
+			if !bytes.Equal(rc.Script, t.ScriptPubKey) {
+				hint := ""
+				for _, alt := range covenant.PoolTemplates() {
+					if alt == p.Tmpl() {
+						continue
+					}
+					ap := p
+					ap.Template = alt
+					if at, aerr := ap.Derive(); aerr == nil && bytes.Equal(rc.Script, at.ScriptPubKey) {
+						hint = fmt.Sprintf(" (matches template_version %d; set \"template_version\": %d in pool spec)", alt.Version, alt.Version)
+						break
+					}
+				}
+				die("pool coin %d script %x does not match pool template_version %d script %x%s", i, rc.Script, p.Tmpl().Version, t.ScriptPubKey, hint)
+			}
+		}
 		k := key(s.MakerPriv, "maker_priv")
 		g := hex32(s.Genesis, "genesis")
 		for i := range s.Coins {
-			h, err := covenant.SimSigAllHash(g, tx, spent, uint32(i), covenant.PoolCMR, t.ControlBlock)
+			h, err := covenant.SimSigAllHash(g, tx, spent, uint32(i), p.Tmpl().CMR, t.ControlBlock)
 			if err != nil {
 				die("sig_all_hash: %v", err)
 			}

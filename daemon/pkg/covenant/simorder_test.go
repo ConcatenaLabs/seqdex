@@ -15,14 +15,14 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 )
 
-// The vendored templates, version 2 in seqdex_order_2/ and version 1 in
-// seqdex_order/: each one's descriptor, golden vectors and pruned programs,
-// copied byte for byte from sequentia-contracts at the commit its PIN.json
-// names.
-var simDirs = map[*SimTemplate]string{SimOrderV2: "seqdex_order_2", SimOrderV1: "seqdex_order"}
+// The vendored templates, version 3 in seqdex_order_3/, version 2 in
+// seqdex_order_2/ and version 1 in seqdex_order/: each one's descriptor,
+// golden vectors and pruned programs, copied byte for byte from
+// sequentia-contracts at the commit its PIN.json names.
+var simDirs = map[*SimTemplate]string{SimOrderV3: "seqdex_order_3", SimOrderV2: "seqdex_order_2", SimOrderV1: "seqdex_order"}
 
 func readJSON(t *testing.T, name string, v interface{}) []byte {
-	return readJSONIn(t, "seqdex_order_2", name, v)
+	return readJSONIn(t, "seqdex_order_3", name, v)
 }
 
 func readJSONIn(t *testing.T, dir, name string, v interface{}) []byte {
@@ -52,8 +52,9 @@ func canonical(t *testing.T, v interface{}) []byte {
 }
 
 func TestSimOrderTemplateIsPinned(t *testing.T) {
-	if SimOrderTemplateHash != SimOrderV2.TemplateHash || SimOrderCMR != SimOrderV2.CMR || SimOrderV1.CMR == SimOrderV2.CMR {
-		t.Fatal("new orders are not version 2's, or the versions share a root")
+	if SimOrderTemplateHash != SimOrderV3.TemplateHash || SimOrderCMR != SimOrderV3.CMR ||
+		SimOrderV1.CMR == SimOrderV2.CMR || SimOrderV2.CMR == SimOrderV3.CMR || SimOrderV1.CMR == SimOrderV3.CMR {
+		t.Fatal("new orders are not version 3's, or versions share a root")
 	}
 	for tm, dir := range simDirs {
 		templateIsPinned(t, tm, dir)
@@ -214,20 +215,35 @@ func TestSimOrderTerms(t *testing.T) {
 // and root, and the same terms give each version its own address.
 func TestSimOrderWitnesses(t *testing.T) {
 	o := testSimOrder(t)
-	x2, _ := o.Derive()
+	x3, _ := o.Derive()
+	o2 := o
+	o2.Template = SimOrderV2
+	x2, _ := o2.Derive()
 	o1 := o
 	o1.Template = SimOrderV1
 	x1, _ := o1.Derive()
-	if bytes.Equal(x1.ScriptPubKey, x2.ScriptPubKey) {
-		t.Fatal("version 1 and version 2 derive one address")
+	if bytes.Equal(x1.ScriptPubKey, x2.ScriptPubKey) || bytes.Equal(x2.ScriptPubKey, x3.ScriptPubKey) || bytes.Equal(x1.ScriptPubKey, x3.ScriptPubKey) {
+		t.Fatal("versions 1, 2, and 3 must derive distinct addresses")
 	}
-	if o2 := o; true {
-		o2.Template = SimOrderV2
-		if x, _ := o2.Derive(); !bytes.Equal(x.ScriptPubKey, x2.ScriptPubKey) {
-			t.Fatal("an order naming no version is not version 2")
+	if oDef := o; true {
+		oDef.Template = SimOrderV3
+		if x, _ := oDef.Derive(); !bytes.Equal(x.ScriptPubKey, x3.ScriptPubKey) {
+			t.Fatal("an order naming no version is not version 3")
 		}
 	}
-	for tm, sizes := range map[*SimTemplate][3]int{SimOrderV2: {1105, 994, 516}, SimOrderV1: {1092, 981, 505}} {
+	// Per-order FillPath must reject a witness from another version.
+	w2, err := o2.FillWitness(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f, _ := o.FillPath(w2); f {
+		t.Fatal("version 3 order accepted a version 2 witness")
+	}
+	for tm, sizes := range map[*SimTemplate][3]int{
+		SimOrderV3: {1136, 1024, 546},
+		SimOrderV2: {1105, 994, 516},
+		SimOrderV1: {1092, 981, 505},
+	} {
 		o := o
 		o.Template = tm
 		witnesses(t, o, sizes)
@@ -250,6 +266,9 @@ func witnesses(t *testing.T, o SimOrder, sizes [3]int) {
 		}
 		if f, p := SimFillPath(w); !f || p != partial {
 			t.Fatalf("partial=%v: SimFillPath reads %v %v", partial, f, p)
+		}
+		if f, p := o.FillPath(w); !f || p != partial {
+			t.Fatalf("partial=%v: FillPath reads %v %v", partial, f, p)
 		}
 	}
 	if len(simPrograms["fill"]) != sizes[0] || len(simPrograms["fill_whole"]) != sizes[1] || len(simPrograms["refund_time"]) != sizes[2] {
@@ -415,5 +434,92 @@ func pinned(t *testing.T, dir string) {
 		if hex.EncodeToString(h[:]) != want {
 			t.Errorf("%s hashes to %x, PIN.json says %s", name, h, want)
 		}
+	}
+}
+
+func TestSimOrderCheckFillTxIssuanceGuard(t *testing.T) {
+	o := testSimOrder(t)
+	const locked = 2_000_000
+	creditVal := CeilPrice(locked, o.RateNum, o.RateDen)
+
+	buildRaw := func(inIss []bool) []byte {
+		var b []byte
+		b = binary.LittleEndian.AppendUint32(b, 2) // version
+		b = append(b, 0x00)                        // witness flag 0
+		b = append(b, byte(len(inIss)))
+		for i, iss := range inIss {
+			b = append(b, make([]byte, 32)...) // prevout txid
+			vout := uint32(i)
+			if iss {
+				vout |= 1 << 31
+			}
+			b = binary.LittleEndian.AppendUint32(b, vout)
+			b = append(b, 0x00) // empty scriptSig
+			b = binary.LittleEndian.AppendUint32(b, 0xffffffff)
+			if iss {
+				b = append(b, make([]byte, 64)...) // nonce + entropy
+				b = append(b, 0x01)
+				b = binary.BigEndian.AppendUint64(b, 1000) // explicit issuance amount
+				b = append(b, 0x00)                        // null inflation keys
+				b = append(b, 8)                           // denomination
+			}
+		}
+		b = append(b, 1) // 1 output: maker credit at 2*0 = 0
+		b = append(b, 0x01)
+		b = append(b, o.AssetB[:]...)
+		b = append(b, 0x01)
+		b = binary.BigEndian.AppendUint64(b, creditVal)
+		b = append(b, 0x00) // null nonce
+		b = append(b, byte(len(o.MakerScript)))
+		b = append(b, o.MakerScript...)
+		b = binary.LittleEndian.AppendUint32(b, 0) // locktime
+		return b
+	}
+
+	// Default (v3) accepts clean input 0 and even allows issuance on another input (1).
+	if _, err := o.CheckFillTx(buildRaw([]bool{false, true}), 0, locked, false); err != nil {
+		t.Fatalf("v3 CheckFillTx with issuance on input 1 failed: %v", err)
+	}
+	// Default (v3) refuses an issuance on order input k=0.
+	if _, err := o.CheckFillTx(buildRaw([]bool{true}), 0, locked, false); err == nil || !strings.Contains(err.Error(), "carries an asset issuance") {
+		t.Fatalf("v3 CheckFillTx with issuance on input 0: got %v, want issuance refusal", err)
+	}
+	// Legacy v2 does not enforce the input issuance guard on-chain.
+	o2 := o
+	o2.Template = SimOrderV2
+	if _, err := o2.CheckFillTx(buildRaw([]bool{true}), 0, locked, false); err != nil {
+		t.Fatalf("v2 CheckFillTx with issuance on input 0: unexpected %v", err)
+	}
+}
+
+func TestSpecSimTermsTemplateHash(t *testing.T) {
+	o := testSimOrder(t)
+	base := SpecSimTerms{
+		AssetA:         hex.EncodeToString(o.AssetA[:]),
+		AssetB:         hex.EncodeToString(o.AssetB[:]),
+		RateNum:        o.RateNum,
+		RateDen:        o.RateDen,
+		MinLot:         o.MinLot,
+		MakerScript:    hex.EncodeToString(o.MakerScript),
+		ExpiryLocktime: o.Expiry,
+		RefundKey:      hex.EncodeToString(o.RefundKey[:]),
+	}
+	// Omitted template_hash defaults to SimOrderV3 (Template == nil).
+	def, err := base.SimOrder()
+	if err != nil || def.Tmpl() != SimOrderV3 {
+		t.Fatalf("omitted template_hash: tmpl=%v err=%v", def.Tmpl(), err)
+	}
+	for _, want := range []*SimTemplate{SimOrderV3, SimOrderV2, SimOrderV1} {
+		s := base
+		s.TemplateHash = strings.ToUpper(want.TemplateHash)
+		got, err := s.SimOrder()
+		if err != nil || got.Template != want {
+			t.Fatalf("template v%d: got=%v err=%v", want.Version, got.Template, err)
+		}
+	}
+	bad := base
+	bad.TemplateHash = strings.Repeat("00", 32)
+	if _, err := bad.SimOrder(); err == nil {
+		t.Fatal("unknown template_hash accepted by SpecSimTerms")
 	}
 }

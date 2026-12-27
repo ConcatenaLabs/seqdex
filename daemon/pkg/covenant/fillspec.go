@@ -53,12 +53,18 @@ type SpecSimTerms struct {
 	MakerScript    string `json:"maker_script"`
 	ExpiryLocktime uint32 `json:"expiry_locktime"`
 	RefundKey      string `json:"refund_key"`
+	TemplateHash   string `json:"template_hash,omitempty"`
 }
 
 // SimOrder is the order the terms describe.
 func (t SpecSimTerms) SimOrder() (SimOrder, error) {
 	var o SimOrder
 	var err error
+	if t.TemplateHash != "" {
+		if o.Template, err = SimTemplateOf(t.TemplateHash); err != nil {
+			return o, err
+		}
+	}
 	if o.AssetA, err = hex32(t.AssetA, "asset_a"); err != nil {
 		return o, err
 	}

@@ -126,21 +126,61 @@ func TestSimplicityOfferVerifiesAfterTheRelayMovesIt(t *testing.T) {
 	}
 }
 
-// An offer names its version by the template hash it signs: version 2's
-// derives version 2's address, version 1's its own, and they differ.
-func TestSimOrderOfTakesEitherVersion(t *testing.T) {
+// An offer names its version by the template hash it signs: version 3's,
+// version 2's and version 1's each derive their own distinct address.
+func TestSimOrderOfTakesAllVersions(t *testing.T) {
 	v1 := simVectorOffer()
 	v2 := simVectorOffer()
 	v2.GetSimplicityCovenant().TemplateHash = strings.ToUpper(covenant.SimOrderV2.TemplateHash)
+	v3 := simVectorOffer()
+	v3.GetSimplicityCovenant().TemplateHash = strings.ToUpper(covenant.SimOrderV3.TemplateHash)
 	o1, err1 := SimOrderOf(v1.GetSimplicityCovenant())
 	o2, err2 := SimOrderOf(v2.GetSimplicityCovenant())
-	if err1 != nil || err2 != nil || o1.Template != covenant.SimOrderV1 || o2.Template != covenant.SimOrderV2 {
-		t.Fatalf("%v %v / %v %v", o1.Template, err1, o2.Template, err2)
+	o3, err3 := SimOrderOf(v3.GetSimplicityCovenant())
+	if err1 != nil || err2 != nil || err3 != nil ||
+		o1.Template != covenant.SimOrderV1 || o2.Template != covenant.SimOrderV2 || o3.Template != covenant.SimOrderV3 {
+		t.Fatalf("%v %v / %v %v / %v %v", o1.Template, err1, o2.Template, err2, o3.Template, err3)
 	}
 	x1, _ := o1.Derive()
 	x2, _ := o2.Derive()
-	if bytes.Equal(x1.ScriptPubKey, x2.ScriptPubKey) {
-		t.Fatal("one address for both versions")
+	x3, _ := o3.Derive()
+	if bytes.Equal(x1.ScriptPubKey, x2.ScriptPubKey) || bytes.Equal(x2.ScriptPubKey, x3.ScriptPubKey) || bytes.Equal(x1.ScriptPubKey, x3.ScriptPubKey) {
+		t.Fatal("versions must derive distinct addresses")
+	}
+}
+
+// PoolOf accepts both version 2 (current) and version 1 (legacy) templates,
+// derives distinct addresses, and PoolKey keeps them distinct even for identical terms.
+func TestPoolOfTakesBothVersions(t *testing.T) {
+	k := sha256.Sum256([]byte("pool maker key"))
+	_, pub := btcec.PrivKeyFromBytes(k[:])
+	mk := schnorr.SerializePubKey(pub)
+	mkOffer := func(hash string) *seqobv1.Offer {
+		return &seqobv1.Offer{
+			Settlement: &seqobv1.Offer_Pool{Pool: &seqobv1.PoolTerms{
+				Base: strings.Repeat("11", 32), Quote: strings.Repeat("22", 32),
+				BidNum: 9, BidDen: 10, AskNum: 11, AskDen: 10,
+				MinLot: 1000, ReserveBase: 5000, ReserveQuote: 5000,
+				MakerKey: mk, TemplateHash: hash,
+			}},
+		}
+	}
+	o1 := mkOffer(strings.ToUpper(covenant.SimPoolV1.TemplateHash))
+	o2 := mkOffer(strings.ToUpper(covenant.SimPoolV2.TemplateHash))
+	p1, err1 := PoolOf(o1.GetPool())
+	p2, err2 := PoolOf(o2.GetPool())
+	if err1 != nil || err2 != nil || p1.Template != covenant.SimPoolV1 || p2.Template != covenant.SimPoolV2 {
+		t.Fatalf("%v %v / %v %v", p1.Template, err1, p2.Template, err2)
+	}
+	s1, _ := p1.Script()
+	s2, _ := p2.Script()
+	if bytes.Equal(s1, s2) {
+		t.Fatal("version 1 and version 2 pools derived one address")
+	}
+	k1, ok1 := PoolKey(o1)
+	k2, ok2 := PoolKey(o2)
+	if !ok1 || !ok2 || k1 == k2 {
+		t.Fatalf("PoolKey v1=%q (%v) v2=%q (%v) must be distinct", k1, ok1, k2, ok2)
 	}
 }
 

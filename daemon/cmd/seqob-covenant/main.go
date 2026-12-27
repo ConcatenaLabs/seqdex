@@ -143,8 +143,7 @@ func simFlags(fs *flag.FlagSet) func() covenant.SimOrder {
 	maker := fs.String("maker", "", "the maker's payout scriptPubKey (hex): a plain key's script, never an Arca leaf or board script")
 	expiry := fs.Uint("expiry", 0, "refund lock time: a height below 500000000, a median time (unix seconds) from it")
 	refund := fs.String("refund", "", "the refund key (32-byte x-only hex)")
-	version := fs.Int("template-version", 2, "seqdex/order version: 2, which every new order uses, or 1 for an order resting under "+
-		"version 1 (its fills take an annex no one signs)")
+	version := fs.Int("template-version", 3, "seqdex/order version: 3, which every new order uses, or 2 / 1 for legacy resting orders")
 	return func() covenant.SimOrder {
 		m, err := hex.DecodeString(*maker)
 		if err != nil || len(m) == 0 {
@@ -155,12 +154,14 @@ func simFlags(fs *flag.FlagSet) func() covenant.SimOrder {
 		}
 		var tmpl *covenant.SimTemplate
 		switch *version {
+		case 3:
+			tmpl = covenant.SimOrderV3
 		case 2:
 			tmpl = covenant.SimOrderV2
 		case 1:
 			tmpl = covenant.SimOrderV1
 		default:
-			die("-template-version must be 2 or 1")
+			die("-template-version must be 3, 2 or 1")
 		}
 		o := covenant.SimOrder{
 			AssetA: hex32(*a, "-a"), AssetB: hex32(*b, "-b"), RateNum: *num, RateDen: *den, MinLot: *minlot,
@@ -248,20 +249,11 @@ func main() {
 		if err != nil {
 			die("-tx: %v", err)
 		}
-		inIssuance, outs, err := covenant.ReadTx(raw)
-		if err != nil {
+		if _, _, err := covenant.ReadTx(raw); err != nil {
 			die("-tx: %v", err)
 		}
 		kIdx := inputIndex(*k)
-		if uint64(kIdx) >= uint64(len(inIssuance)) {
-			emit(map[string]interface{}{"ok": false, "error": fmt.Sprintf("no input %d in transaction (%d inputs)", kIdx, len(inIssuance))})
-			return
-		}
-		t, err := o.Derive()
-		if err != nil {
-			die("derive: %v", err)
-		}
-		c, err := o.CheckFill(covenant.Explicit(o.AssetA, *locked, t.ScriptPubKey), outs, kIdx, *partial)
+		c, err := o.CheckFillTx(raw, kIdx, *locked, *partial)
 		if err != nil {
 			emit(map[string]interface{}{"ok": false, "error": err.Error()})
 			return

@@ -316,7 +316,7 @@ func (w *Watcher) recordPoolSpend(pb PoolBook, e offerstore.PoolEntry, s poolSid
 	}
 	j := uint64(sp.Input)
 	outs := sp.Outputs
-	path := covenant.PoolPath(sp.Witness)
+	path := s.pool.Path(sp.Witness)
 	x1, okx := s.poolAgain(outs, 2*j, s.pool.Base)
 	y1, oky := s.poolAgain(outs, 2*j+1, s.pool.Quote)
 	step := &poolStep{prev: s.coins, spender: sp.Txid, required: w.required(e.Offer)}
@@ -385,7 +385,7 @@ func (w *Watcher) recordPoolSpend(pb PoolBook, e offerstore.PoolEntry, s poolSid
 // is held at 0.
 func (w *Watcher) recordQuoteSpend(pb PoolBook, e offerstore.PoolEntry, s poolSide, x uint64, sp *SpenderTx, a AnchorTip, anchorKnown bool, st *Stats) {
 	ts, err := w.chain.TxStatus(sp.Txid)
-	if err != nil || !ts.InChain || sp.Input == 0 || covenant.PoolPath(sp.Witness) != "pair" {
+	if err != nil || !ts.InChain || sp.Input == 0 || s.pool.Path(sp.Witness) != "pair" {
 		pb.ReconcilePool(e.Key, 0)
 		return
 	}

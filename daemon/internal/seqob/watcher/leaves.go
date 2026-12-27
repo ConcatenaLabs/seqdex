@@ -95,7 +95,7 @@ func ReadSimFill(o covenant.SimOrder, sp *SpenderTx, locked uint64) (FillReading
 	if err != nil {
 		return r, err
 	}
-	fill, partial := covenant.SimFillPath(sp.Witness)
+	fill, partial := o.FillPath(sp.Witness)
 	if !fill {
 		r.Refund = true
 		return r, nil

@@ -322,6 +322,12 @@ func cmdBook(args []string) {
 			} else {
 				program = "  program=unknown template " + sc.GetTemplateHash()
 			}
+		} else if pt := o.GetPool(); pt != nil {
+			if t, err := covenant.PoolTemplateOf(pt.GetTemplateHash()); err == nil {
+				program = "  program=" + t.Name()
+			} else {
+				program = "  program=unknown template " + pt.GetTemplateHash()
+			}
 		}
 		fmt.Printf("  %s  dir=%s base=%d listed=%d  give %d %s  want %d %s  maker=%s%s\n",
 			o.GetOfferId(), shortDir(o.GetTradeDir()), o.GetBaseAmount(), listed,

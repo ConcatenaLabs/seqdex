@@ -168,10 +168,10 @@ func RoundOrderOf(t *seqobv1.RoundOrderTerms) (covenant.RoundOrder, error) {
 
 // SimOrderOf is the Simplicity order a SimplicityCovenantTerms describes, its
 // terms checked (covenant.SimOrder.Validate) and its template one of the
-// versions this build pins: seqdex/order version 2, which every new order
-// uses, or version 1, for an order resting from before it. The template hash
-// is signed, so the maker's offer names the version. Asset ids are
-// internal-order hex.
+// versions this build pins: seqdex/order version 3, which every new order
+// uses, or version 2 / version 1, for orders resting from before it. The
+// template hash is signed, so the maker's offer names the version. Asset ids
+// are internal-order hex.
 func SimOrderOf(t *seqobv1.SimplicityCovenantTerms) (covenant.SimOrder, error) {
 	var o covenant.SimOrder
 	if t == nil {
