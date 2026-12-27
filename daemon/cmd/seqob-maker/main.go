@@ -538,7 +538,7 @@ func main() {
 				return svc.Transaction().LockUtxos(ctx, *account, us)
 			},
 			func() (string, []ports.Utxo, error) {
-				signed, us, _, err := svc.CompleteSwap(*account, swapReqAdapter{req}, *msats, true, blind)
+				signed, us, _, err := svc.CompleteSwapWithFeeAsset(*account, swapReqAdapter{req}, *msats, true, blind, *feeAsset)
 				return signed, us, err
 			}, coinSpent)
 		if err != nil {

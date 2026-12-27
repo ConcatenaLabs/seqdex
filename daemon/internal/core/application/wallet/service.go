@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"math/bits"
 	"runtime/debug"
+	"strings"
 	"sync"
 
 	"github.com/aejkcs50/seqdex/daemon/internal/core/domain"
@@ -254,6 +255,17 @@ func (s *Service) SendToMany(
 func (s *Service) CompleteSwap(
 	account string, swapRequest ports.SwapRequest, msatsPerByte uint64,
 	feesToAdd bool, blind bool,
+) (string, []ports.Utxo, int64, error) {
+	return s.CompleteSwapWithFeeAsset(account, swapRequest, msatsPerByte, feesToAdd, blind, "")
+}
+
+// CompleteSwapWithFeeAsset behaves like CompleteSwap, but when the maker funds
+// the network fee and preferredFeeAsset is non-empty and fee-eligible on the
+// node, it pays the network fee in preferredFeeAsset instead of defaulting to
+// AssetR.
+func (s *Service) CompleteSwapWithFeeAsset(
+	account string, swapRequest ports.SwapRequest, msatsPerByte uint64,
+	feesToAdd bool, blind bool, preferredFeeAsset string,
 ) (string, []ports.Utxo, int64, error) {
 	ctx := context.Background()
 	// Confidential is opt-in in Sequentia: blind=false finalizes an EXPLICIT
@@ -541,31 +553,49 @@ func (s *Service) CompleteSwap(
 		// swaps never break.
 		nativeAsset := s.staticInfo.GetNativeAsset()
 		feeAssetNet := swapRequest.GetAssetR()
-		feeRate, eligible, rateErr := s.feeExchangeRate(feeAssetNet)
-		if rateErr != nil {
-			// The node could not be asked. Falling through to "not eligible" would
-			// re-route the fee through the native asset at par on every transient
-			// failure; refuse and let the taker retry instead.
-			return "", nil, -1, rateErr
+		var feeRate uint64
+		var eligible bool
+		var rateErr error
+		preferred := strings.ToLower(strings.TrimSpace(preferredFeeAsset))
+		if preferred != "" {
+			feeRate, eligible, rateErr = s.feeExchangeRate(preferred)
+			if rateErr != nil {
+				return "", nil, -1, rateErr
+			}
+			if eligible {
+				feeAssetNet = preferred
+			}
+		}
+		if !eligible {
+			feeAssetNet = swapRequest.GetAssetR()
+			feeRate, eligible, rateErr = s.feeExchangeRate(feeAssetNet)
+			if rateErr != nil {
+				// The node could not be asked. Falling through to "not eligible" would
+				// re-route the fee through the native asset at par on every transient
+				// failure; refuse and let the taker retry instead.
+				return "", nil, -1, rateErr
+			}
 		}
 		feeFundAccount := account
 		if !eligible {
-			// assetR isn't fee-eligible, so `account` (which holds assetR) can't
-			// fund a native fee. Fall back to the dedicated fee account in native.
+			// Neither the preferred asset nor assetR is fee-eligible, so fall
+			// back to the dedicated fee account in the native asset.
 			feeAssetNet = nativeAsset
 			feeRate = exchangeRateScale
 			feeFundAccount = domain.FeeAccount
+		} else if !strings.EqualFold(feeAssetNet, swapRequest.GetAssetR()) &&
+			!strings.EqualFold(feeAssetNet, swapRequest.GetAssetP()) &&
+			strings.EqualFold(feeAssetNet, nativeAsset) {
+			// A market pair of two non-native assets paying network fees in the
+			// native asset funds the fee from the dedicated fee account.
+			feeFundAccount = domain.FeeAccount
 		}
-		// NOTE: when feeAssetNet == nativeAsset here, assetR IS the native asset, so
-		// the market `account` already holds native UTXOs (it funds the give leg
-		// from them just above) and MUST fund the native fee from the same account.
-		// Routing the native fee through domain.FeeAccount in this case was a
-		// vestige of native-asset privilege (tdex assumed a market account never
-		// holds the native asset); it violated Sequentia's no-privileged-coin fee
-		// market AND broke every native-give swap whenever fee_account's UTXO was
-		// stale/spent (-> bad-txns-inputs-missingorspent). We therefore keep
-		// feeFundAccount = account for the native-give case, exactly mirroring the
-		// working non-native path.
+		// NOTE: when feeAssetNet == nativeAsset and nativeAsset is one of the
+		// pair's legs (AssetR or AssetP), the market `account` already holds
+		// native UTXOs and funds the native fee directly (preserving the
+		// no-privileged-coin fee market and avoiding stale fee_account UTXOs).
+		// Only when neither pair leg is native does native fee funding route
+		// through domain.FeeAccount.
 
 		// Convert the required native-equivalent fee into feeAssetNet (round UP).
 		dummyFeeInAsset, err := feeInAsset(dummyFeeAmount, feeRate)
@@ -581,7 +611,7 @@ func (s *Service) CompleteSwap(
 		// lift with "insufficient funds" until the coin had been split, and every lift
 		// pinned two coins for the lock window.
 		const changeDustFloor = 1000
-		feeFromGiveChange := feeAssetNet == swapRequest.GetAssetR() && feeFundAccount == account &&
+		feeFromGiveChange := strings.EqualFold(feeAssetNet, swapRequest.GetAssetR()) && feeFundAccount == account &&
 			giveChange > dummyFeeInAsset && giveChange-dummyFeeInAsset > changeDustFloor
 		if feeFromGiveChange {
 			last := outputs[len(outputs)-1].(output)
