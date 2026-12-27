@@ -1,7 +1,6 @@
 package elements_scanner
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"fmt"
@@ -18,31 +17,6 @@ import (
 	"github.com/vulpemventures/neutrino-elements/pkg/blockservice"
 	"github.com/vulpemventures/neutrino-elements/pkg/repository"
 )
-
-// unspentWatchItem is a scanner.WatchItem that matches an output by its exact
-// output script. It replaces scanner.NewUnspentWatchItemFromAddress, whose
-// internal address.ToOutputScript hardcodes the Liquid network HRPs and so
-// silently returns a nil item for Sequentia addresses (causing a nil-pointer
-// panic in the scanner). We build the item directly from the wallet-derived
-// output script, which is HRP-agnostic.
-type unspentWatchItem struct {
-	outputScript []byte
-}
-
-func (u *unspentWatchItem) Bytes() []byte { return u.outputScript }
-
-func (u *unspentWatchItem) Match(tx *transaction.Transaction) bool {
-	for _, out := range tx.Outputs {
-		if bytes.Equal(u.outputScript, out.Script) {
-			return true
-		}
-	}
-	return false
-}
-
-func (u *unspentWatchItem) EventType() scanner.EventType {
-	return scanner.UnspentUtxo
-}
 
 type reorgEvent struct {
 	forkHeight     uint32
@@ -772,14 +746,19 @@ func (s *scannerService) watchAddressesFromLocked(addressesInfo []domain.Address
 			continue
 		}
 
-		s.blindingKeys[info.Script] = info.BlindingKey
 		script, err := hex.DecodeString(info.Script)
-		if err != nil || len(script) == 0 {
+		if err != nil {
 			s.warn(err, "skip watching address with invalid script %q", info.Script)
 			continue
 		}
+		item, err := scanner.NewUnspentWatchItemFromScript(script)
+		if err != nil {
+			s.warn(err, "skip watching address with invalid script %q", info.Script)
+			continue
+		}
+		s.blindingKeys[info.Script] = info.BlindingKey
 		opts := []scanner.ScanRequestOption{
-			scanner.WithWatchItem(&unspentWatchItem{outputScript: script}),
+			scanner.WithWatchItem(item),
 			scanner.WithStartBlock(start),
 			scanner.WithPersistentWatch(),
 		}

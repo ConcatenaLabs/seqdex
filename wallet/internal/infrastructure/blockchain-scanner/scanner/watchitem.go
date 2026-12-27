@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"bytes"
+	"errors"
 
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/vulpemventures/go-elements/address"
@@ -74,8 +75,21 @@ func NewUnspentWatchItemFromAddress(addr string) (WatchItem, error) {
 		return nil, err
 	}
 
+	return NewUnspentWatchItemFromScript(script)
+}
+
+// NewUnspentWatchItemFromScript builds an UnspentWatchItem directly from an
+// output script, avoiding Liquid-only address HRP decoding so Sequentia
+// addresses work identically across all scanner implementations.
+func NewUnspentWatchItemFromScript(script []byte) (WatchItem, error) {
+	if len(script) == 0 {
+		return nil, errors.New("empty output script")
+	}
+
+	cp := make([]byte, len(script))
+	copy(cp, script)
 	return &UnspentWatchItem{
-		outputScript: script,
+		outputScript: cp,
 	}, nil
 }
 
