@@ -52,12 +52,18 @@ type poolCoins struct {
 }
 
 type poolStep struct {
-	prev     poolCoins
-	spender  string
-	withdraw bool
-	required int64
-	final    bool
-	move     offerstore.PoolMove
+	prev          poolCoins
+	spender       string
+	withdraw      bool
+	required      int64
+	final         bool
+	removed       bool
+	move          offerstore.PoolMove
+	block         string
+	height        int64
+	blockAnchor   int64
+	verifiedTip   int64
+	verifiedEpoch uint64
 }
 
 // poolSide is what the follower needs of one listed side.
@@ -167,7 +173,7 @@ func ProbePool(chain ChainView, o *seqobv1.Offer) (uint64, error) {
 }
 
 // reconcilePools runs the pool follower over every listed side.
-func (w *Watcher) reconcilePools(pb PoolBook, a AnchorTip, anchorKnown bool, st *Stats) {
+func (w *Watcher) reconcilePools(pb PoolBook, tipHeight int64, passEpoch uint64, a AnchorTip, anchorKnown bool, pass *passStatusCache, steady SteadyFloor, steadyOk bool, st *Stats) {
 	if w.poolTracks == nil {
 		w.poolTracks = map[offerstore.Key][]*poolStep{}
 	}
@@ -177,7 +183,7 @@ func (w *Watcher) reconcilePools(pb PoolBook, a AnchorTip, anchorKnown bool, st 
 			st.Errors++
 			continue
 		}
-		if !w.recheckPool(pb, e, s, a, anchorKnown, st) {
+		if !w.recheckPool(pb, e, s, tipHeight, passEpoch, a, anchorKnown, pass, steady, steadyOk, st) {
 			continue
 		}
 		if w.lastWithdrawn(e.Key) {
@@ -231,11 +237,16 @@ func (w *Watcher) lastWithdrawn(k offerstore.Key) bool {
 // whose transaction left the active chain undoes it and every move after it,
 // and the pool rests again where it rested before. It returns false when the
 // side left the book.
-func (w *Watcher) recheckPool(pb PoolBook, e offerstore.PoolEntry, s poolSide, a AnchorTip, anchorKnown bool, st *Stats) bool {
+func (w *Watcher) recheckPool(pb PoolBook, e offerstore.PoolEntry, s poolSide, tipHeight int64, passEpoch uint64, a AnchorTip, anchorKnown bool, pass *passStatusCache, steady SteadyFloor, steadyOk bool, st *Stats) bool {
 	tr := w.poolTracks[e.Key]
 	for i, step := range tr {
-		ts, err := w.chain.TxStatus(step.spender)
+		if steadyOk && step.final && (!step.withdraw || step.removed || i < len(tr)-1) && steady.Covers(step.height, step.blockAnchor, step.verifiedTip, step.verifiedEpoch, step.required, a.Height) {
+			continue
+		}
+		ts, err := pass.txStatus(step.spender, step.block)
 		if err != nil {
+			step.verifiedTip = 0
+			step.verifiedEpoch = 0
 			st.Errors++
 			return true
 		}
@@ -256,6 +267,16 @@ func (w *Watcher) recheckPool(pb PoolBook, e offerstore.PoolEntry, s poolSide, a
 			w.poolTracks[e.Key] = tr[:i]
 			return true
 		}
+		step.block = ts.Block
+		step.height = ts.Height
+		step.blockAnchor = ts.BlockAnchor
+		if passEpoch > 0 && ts.Height > 0 && ts.Height <= tipHeight && pass.isAncestorOfTip(ts.Block, ts.Height) {
+			step.verifiedTip = tipHeight
+			step.verifiedEpoch = passEpoch
+		} else {
+			step.verifiedTip = 0
+			step.verifiedEpoch = 0
+		}
 		depth, _, final := finality(ts, a, anchorKnown, step.required)
 		m := step.move
 		m.Block, m.Height, m.AnchorDepth, m.State = ts.Block, ts.Height, depth, offerstore.FillConfirmed
@@ -269,13 +290,17 @@ func (w *Watcher) recheckPool(pb PoolBook, e offerstore.PoolEntry, s poolSide, a
 		if final && !step.final {
 			step.final = true
 			st.Final++
-			if step.withdraw && i == len(tr)-1 {
-				w.log.Printf("watcher: pool %s/%s withdrawn by its maker in %s, FINAL: delisted", e.Key.MakerPubkey, e.Key.OfferID, short(step.spender))
-				if err := pb.RemovePool(e.Key, seqobv1.OfferStatus_OFFER_STATUS_CANCELLED); err != nil {
-					st.Errors++
-				}
-				return false
+		} else if !final && anchorKnown && step.final {
+			step.final = false
+		}
+		if final && step.withdraw && i == len(tr)-1 && !step.removed {
+			w.log.Printf("watcher: pool %s/%s withdrawn by its maker in %s, FINAL: delisted", e.Key.MakerPubkey, e.Key.OfferID, short(step.spender))
+			if err := pb.RemovePool(e.Key, seqobv1.OfferStatus_OFFER_STATUS_CANCELLED); err != nil {
+				st.Errors++
+			} else {
+				step.removed = true
 			}
+			return false
 		}
 	}
 	return true
@@ -372,6 +397,8 @@ func (w *Watcher) recordPoolSpend(pb PoolBook, e offerstore.PoolEntry, s poolSid
 	if final {
 		if err := pb.RemovePool(e.Key, seqobv1.OfferStatus_OFFER_STATUS_CANCELLED); err != nil {
 			st.Errors++
+		} else {
+			step.removed = true
 		}
 	}
 }

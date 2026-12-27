@@ -19,21 +19,46 @@ type InteractiveBook interface {
 // certified and its anchor buried the required depth, undone (its trade
 // retracted) when its block leaves the active chain, and recorded again with
 // its trade when it is mined again.
-func (w *Watcher) followInteractive(a AnchorTip, anchorKnown bool, st *Stats) {
+func (w *Watcher) followInteractive(tipHeight int64, passEpoch uint64, a AnchorTip, anchorKnown bool, pass *passStatusCache, steady SteadyFloor, steadyOk bool, st *Stats) {
 	ib, ok := w.book.(InteractiveBook)
 	if !ok {
 		return
 	}
-	for _, iw := range ib.InteractiveWatches() {
+	if w.interactiveMeta == nil {
+		w.interactiveMeta = make(map[interactiveKey]*interactiveMeta)
+	}
+	watches := ib.InteractiveWatches()
+	seenKeys := make(map[interactiveKey]struct{}, len(watches))
+	for _, iw := range watches {
 		k := iw.Order
-		ts, err := w.chain.TxStatus(iw.Txid)
+		mk := interactiveKey{order: k, txid: iw.Txid}
+		seenKeys[mk] = struct{}{}
+		required := w.finalDepth
+		if iw.Required > required {
+			required = iw.Required
+		}
+		meta := w.interactiveMeta[mk]
+		rec, live := ib.InteractiveRecord(k, iw.Txid, iw)
+		if steadyOk && meta != nil && meta.final && live && rec.State == offerstore.FillFinal && rec.Block == meta.block &&
+			steady.Covers(meta.height, meta.blockAnchor, meta.verifiedTip, meta.verifiedEpoch, required, a.Height) {
+			continue
+		}
+		knownBlock := ""
+		if meta != nil {
+			knownBlock = meta.block
+		}
+		ts, err := pass.txStatus(iw.Txid, knownBlock)
 		if err != nil {
+			if meta != nil {
+				meta.verifiedTip = 0
+				meta.verifiedEpoch = 0
+			}
 			st.Errors++
 			w.log.Printf("watcher: %s/%s interactive fill %s: status: %v", k.MakerPubkey, k.OfferID, short(iw.Txid), err)
 			continue
 		}
-		rec, live := ib.InteractiveRecord(k, iw.Txid, iw)
 		if !ts.InChain {
+			delete(w.interactiveMeta, mk)
 			if live && rec.State != offerstore.FillPending {
 				why := "its transaction left the active chain"
 				if ts.InMempool {
@@ -47,11 +72,22 @@ func (w *Watcher) followInteractive(a AnchorTip, anchorKnown bool, st *Stats) {
 			}
 			continue
 		}
-		required := w.finalDepth
-		if iw.Required > required {
-			required = iw.Required
-		}
 		depth, certified, final := finality(ts, a, anchorKnown, required)
+		if meta == nil {
+			meta = &interactiveMeta{}
+			w.interactiveMeta[mk] = meta
+		}
+		meta.block = ts.Block
+		meta.height = ts.Height
+		meta.blockAnchor = ts.BlockAnchor
+		if passEpoch > 0 && ts.Height > 0 && ts.Height <= tipHeight && pass.isAncestorOfTip(ts.Block, ts.Height) {
+			meta.verifiedTip = tipHeight
+			meta.verifiedEpoch = passEpoch
+		} else {
+			meta.verifiedTip = 0
+			meta.verifiedEpoch = 0
+		}
+		meta.final = final
 		next := rec
 		if !live {
 			next = offerstore.CovenantFill{Order: k, Pair: iw.Offer.GetPair(), Txid: iw.Txid, Filled: iw.Filled,
@@ -74,6 +110,11 @@ func (w *Watcher) followInteractive(a AnchorTip, anchorKnown bool, st *Stats) {
 				st.Final++
 				w.log.Printf("watcher: %s/%s interactive fill %s FINAL (certified, anchor depth %d >= %d)", k.MakerPubkey, k.OfferID, short(iw.Txid), depth, required)
 			}
+		}
+	}
+	for mk := range w.interactiveMeta {
+		if _, ok := seenKeys[mk]; !ok {
+			delete(w.interactiveMeta, mk)
 		}
 	}
 }
