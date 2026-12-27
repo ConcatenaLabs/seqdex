@@ -11,10 +11,14 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcutil/base58"
+	"github.com/vulpemventures/go-elements/address"
+	"github.com/vulpemventures/go-elements/blech32"
 	"google.golang.org/protobuf/proto"
 
 	seqobv1 "github.com/aejkcs50/seqdex/daemon/api-spec/protobuf/gen/seqob/v1"
 	"github.com/aejkcs50/seqdex/daemon/internal/seqob/offer"
+	"github.com/aejkcs50/seqdex/daemon/pkg/seqnet"
 )
 
 var now = time.Unix(1750000000, 0)
@@ -301,15 +305,39 @@ func TestLivenessProbeWired(t *testing.T) {
 func TestConfidentialOfferRules(t *testing.T) {
 	k := key(t)
 	blindingPub := hex.EncodeToString(k.PubKey().SerializeCompressed())
-
-	// Accepted: confidential + blinding pub + blech32 (tsqb1) receive address.
-	good := signed(t, k, func(o *seqobv1.Offer) {
-		o.Confidential = true
-		o.GetSameChain().MakerRecvAddress = "tsqb1qexampleblindedaddressxxxxxxxxxxxxxxxxxxxxxxxxx"
-		o.GetSameChain().MakerBlindingPub = blindingPub
+	prog := make([]byte, 20)
+	for i := range prog {
+		prog[i] = byte(i + 1)
+	}
+	tsqbConf, err := address.ToBlech32(&address.Blech32{
+		Prefix:    seqnet.SequentiaTestnet.Blech32,
+		Version:   0,
+		Program:   prog,
+		PublicKey: k.PubKey().SerializeCompressed(),
 	})
-	if err := New(cfg(), nil).ValidateOffer(context.Background(), good, ""); err != nil {
-		t.Fatalf("valid confidential offer rejected: %v", err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	regConf, err := address.ToBlech32(&address.Blech32{
+		Prefix:    seqnet.SequentiaRegtest.Blech32,
+		Version:   0,
+		Program:   prog,
+		PublicKey: k.PubKey().SerializeCompressed(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Accepted: confidential + blinding pub + valid blech32 (tsqb1 or regtest bcrt1) receive address.
+	for _, validConf := range []string{tsqbConf, regConf} {
+		good := signed(t, k, func(o *seqobv1.Offer) {
+			o.Confidential = true
+			o.GetSameChain().MakerRecvAddress = validConf
+			o.GetSameChain().MakerBlindingPub = blindingPub
+		})
+		if err := New(cfg(), nil).ValidateOffer(context.Background(), good, ""); err != nil {
+			t.Fatalf("valid confidential offer (%q) rejected: %v", validConf, err)
+		}
 	}
 
 	// Rejected: confidential but transparent (tb1) receive address.
@@ -322,10 +350,26 @@ func TestConfidentialOfferRules(t *testing.T) {
 		t.Fatal("confidential offer with a transparent receive address must be rejected")
 	}
 
+	// Rejected: confidential offer whose maker_blinding_pub does not match the
+	// blinding key embedded in maker_recv_address.
+	otherKey := key(t)
+	otherBlindingPub := hex.EncodeToString(otherKey.PubKey().SerializeCompressed())
+	if otherBlindingPub == blindingPub {
+		t.Fatal("expected distinct blinding keys")
+	}
+	mismatchBlind := signed(t, k, func(o *seqobv1.Offer) {
+		o.Confidential = true
+		o.GetSameChain().MakerRecvAddress = tsqbConf
+		o.GetSameChain().MakerBlindingPub = otherBlindingPub
+	})
+	if err := New(cfg(), nil).ValidateOffer(context.Background(), mismatchBlind, ""); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("confidential offer with mismatched maker_blinding_pub must be rejected, got: %v", err)
+	}
+
 	// Rejected: confidential but no maker_blinding_pub (only one leg could blind).
 	noBlind := signed(t, k, func(o *seqobv1.Offer) {
 		o.Confidential = true
-		o.GetSameChain().MakerRecvAddress = "tsqb1qexampleblindedaddressxxxxxxxxxxxxxxxxxxxxxxxxx"
+		o.GetSameChain().MakerRecvAddress = tsqbConf
 	})
 	if err := New(cfg(), nil).ValidateOffer(context.Background(), noBlind, ""); err == nil {
 		t.Fatal("confidential offer without maker_blinding_pub must be rejected")
@@ -336,6 +380,163 @@ func TestConfidentialOfferRules(t *testing.T) {
 	plain := signed(t, k, nil)
 	if err := New(cfg(), nil).ValidateOffer(context.Background(), plain, ""); err != nil {
 		t.Fatalf("transparent offer must still validate: %v", err)
+	}
+
+	// Rejected: transparent offer carrying a Sequentia blech32 (tsqb1 / sqb1) address,
+	// including valid blech32, uppercase, and mixed-case variants.
+	for _, blinded := range []string{
+		tsqbConf,
+		strings.ToUpper(tsqbConf),
+		"tsqb1qexampleblindedaddressxxxxxxxxxxxxxxxxxxxxxxxxx",
+		"sqb1qexampleblindedaddressxxxxxxxxxxxxxxxxxxxxxxxxxx",
+		"TsQb1qexampleblindedaddressxxxxxxxxxxxxxxxxxxxxxxxxx",
+	} {
+		badTransparent := signed(t, k, func(o *seqobv1.Offer) {
+			o.Confidential = false
+			o.GetSameChain().MakerRecvAddress = blinded
+		})
+		if err := New(cfg(), nil).ValidateOffer(context.Background(), badTransparent, ""); err == nil {
+			t.Fatalf("transparent offer with blinded address %q must be rejected", blinded)
+		}
+	}
+
+	// Rejected: confidential offer carrying malformed tsqb1/sqb1, mixed-case, foreign, or base58 blinded address.
+	b58Plain := address.ToBase58(&address.Base58{Version: seqnet.SequentiaTestnet.PubKeyHash, Data: prog})
+	b58Conf, err := seqnet.ToConfidential(&seqnet.AddressInfo{Address: b58Plain, BlindingKey: k.PubKey().SerializeCompressed()}, &seqnet.SequentiaTestnet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lqConf, err := address.ToBlech32(&address.Blech32{
+		Prefix:    "lq",
+		Version:   0,
+		Program:   prog,
+		PublicKey: k.PubKey().SerializeCompressed(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixedTsqb := strings.ToUpper(tsqbConf[:4]) + tsqbConf[4:]
+	// Deterministic blech32 fixture guaranteed to contain 'K' (uppercased) so
+	// substituting U+212A (Kelvin sign) always produces a distinct non-ASCII test input.
+	fixedPub := make([]byte, 33)
+	fixedPub[0] = 0x02
+	for i := 1; i < len(fixedPub); i++ {
+		fixedPub[i] = byte(i)
+	}
+	fixedTsqb, err := address.ToBlech32(&address.Blech32{
+		Prefix:    seqnet.SequentiaTestnet.Blech32,
+		Version:   0,
+		Program:   prog,
+		PublicKey: fixedPub,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	upperFixed := strings.ToUpper(fixedTsqb)
+	kelvinTsqb := strings.Replace(upperFixed, "K", "\u212a", 1)
+	if kelvinTsqb == upperFixed {
+		t.Fatalf("deterministic blech32 fixture %q unexpectedly lacked 'K'", upperFixed)
+	}
+	for _, invalidConf := range []string{
+		"tsqb1",
+		"sqb1",
+		"tsqb1invalid",
+		mixedTsqb,
+		" " + tsqbConf,
+		tsqbConf + " ",
+		tsqbConf + "\n",
+		kelvinTsqb,
+		b58Conf,
+		lqConf,
+	} {
+		badConf := signed(t, k, func(o *seqobv1.Offer) {
+			o.Confidential = true
+			o.GetSameChain().MakerRecvAddress = invalidConf
+			o.GetSameChain().MakerBlindingPub = blindingPub
+		})
+		if err := New(cfg(), nil).ValidateOffer(context.Background(), badConf, ""); err == nil {
+			t.Fatalf("confidential offer with invalid/foreign address %q must be rejected", invalidConf)
+		}
+	}
+
+	// Rejected: transparent offer carrying base58 confidential, foreign blech32 (lq1), or valid regtest blech32.
+	for _, otherBlinded := range []string{b58Conf, lqConf, regConf} {
+		badOther := signed(t, k, func(o *seqobv1.Offer) {
+			o.Confidential = false
+			o.GetSameChain().MakerRecvAddress = otherBlinded
+		})
+		if err := New(cfg(), nil).ValidateOffer(context.Background(), badOther, ""); err == nil {
+			t.Fatalf("transparent offer with blinded address %q must be rejected", otherBlinded)
+		}
+	}
+
+	// Accepted: transparent offer carrying unconfidential base58 address.
+	goodB58Transparent := signed(t, k, func(o *seqobv1.Offer) {
+		o.Confidential = false
+		o.GetSameChain().MakerRecvAddress = b58Plain
+	})
+	if err := New(cfg(), nil).ValidateOffer(context.Background(), goodB58Transparent, ""); err != nil {
+		t.Fatalf("transparent offer with unconfidential base58 address rejected: %v", err)
+	}
+
+	// Accepted: transparent offer carrying a valid regtest unconfidential bech32 address (bcrt1...).
+	regPlain, err := address.ToBech32(&address.Bech32{
+		Prefix:  seqnet.SequentiaRegtest.Bech32,
+		Version: 0,
+		Program: prog,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodRegTransparent := signed(t, k, func(o *seqobv1.Offer) {
+		o.Confidential = false
+		o.GetSameChain().MakerRecvAddress = regPlain
+	})
+	if err := New(cfg(), nil).ValidateOffer(context.Background(), goodRegTransparent, ""); err != nil {
+		t.Fatalf("transparent offer with unconfidential regtest bech32 address rejected: %v", err)
+	}
+
+	// Rejected: transparent offer publishing maker_blinding_pub.
+	badBlindPub := signed(t, k, func(o *seqobv1.Offer) {
+		o.Confidential = false
+		o.GetSameChain().MakerBlindingPub = blindingPub
+	})
+	if err := New(cfg(), nil).ValidateOffer(context.Background(), badBlindPub, ""); err == nil {
+		t.Fatal("transparent offer with maker_blinding_pub must be rejected")
+	}
+
+	// Rejected: restricted asset quote carrying a blinded receive address.
+	baseHex := strings.Repeat("11", 32)
+	quoteHex := strings.Repeat("22", 32)
+	badRestricted := signed(t, k, func(o *seqobv1.Offer) {
+		o.Confidential = false
+		o.Pair = &seqobv1.AssetPair{BaseAsset: baseHex, QuoteAsset: quoteHex}
+		o.OfferAsset = baseHex
+		o.WantAsset = quoteHex
+		o.Settlement = &seqobv1.Offer_Restricted{Restricted: &seqobv1.RestrictedTerms{
+			PolicyServer:     "https://policy.example.com",
+			PolicyX:          make([]byte, 32),
+			MakerAid:         strings.Repeat("ab", 20),
+			MakerRecvAddress: tsqbConf,
+		}}
+	})
+	if err := New(cfg(), nil).ValidateOffer(context.Background(), badRestricted, ""); err == nil || !strings.Contains(err.Error(), "blinded") {
+		t.Fatalf("restricted quote with blinded address must be rejected with blinded error, got: %v", err)
+	}
+
+	// Malformed blech32 (including short witness v1+) and base58 payloads of every length never panic.
+	shortV1, err := blech32.Encode("bcrt", []byte{1, 0, 1, 2, 3, 4}, blech32.BLECH32M)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"", "1", "bcrt1", "bcrt1qqqqqqqqqqqq", "tsqb1", "a", shortV1} {
+		_ = isBlindedAddress(s)
+		_ = isAnyBlindedAddress(s)
+	}
+	for n := 0; n <= 80; n++ {
+		for _, ver := range []byte{0, seqnet.SequentiaTestnet.PubKeyHash, seqnet.SequentiaTestnet.Confidential} {
+			_ = isAnyBlindedAddress(base58.CheckEncode(make([]byte, n), ver))
+		}
 	}
 }
 

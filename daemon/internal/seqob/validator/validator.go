@@ -28,7 +28,9 @@ import (
 	seqobv1 "github.com/aejkcs50/seqdex/daemon/api-spec/protobuf/gen/seqob/v1"
 	"github.com/aejkcs50/seqdex/daemon/internal/seqob/offer"
 	"github.com/aejkcs50/seqdex/daemon/pkg/covenant"
+	"github.com/aejkcs50/seqdex/daemon/pkg/seqnet"
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/vulpemventures/go-elements/address"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -298,6 +300,10 @@ func (v *Validator) checkTerms(o *seqobv1.Offer) error {
 	}
 	if o.GetConfidential() {
 		if err := v.checkConfidential(o); err != nil {
+			return err
+		}
+	} else {
+		if err := v.checkTransparent(o); err != nil {
 			return err
 		}
 	}
@@ -700,6 +706,9 @@ func checkRestricted(o *seqobv1.Offer) error {
 	if rt.GetMakerRecvAddress() == "" {
 		return fmt.Errorf("a restricted quote for an asset names maker_recv_address")
 	}
+	if isAnyBlindedAddress(rt.GetMakerRecvAddress()) {
+		return fmt.Errorf("restricted quote maker_recv_address must not be a blinded address")
+	}
 	if rt.GetPotAsset() != "" || rt.GetPotAmount() != 0 {
 		return fmt.Errorf("a restricted quote for an asset has no fee pot")
 	}
@@ -770,19 +779,74 @@ func (v *Validator) checkConfidential(o *seqobv1.Offer) error {
 		return fmt.Errorf("maker_blinding_pub invalid: %v", err)
 	}
 	addr := sc.GetMakerRecvAddress()
-	if !isBlindedAddress(addr) {
+	bl, err := decodeSequentiaBlindedAddress(addr)
+	if err != nil {
 		return fmt.Errorf("confidential offer maker_recv_address must be a blinded (blech32) address")
+	}
+	if !bytes.Equal(bl.PublicKey, b) {
+		return fmt.Errorf("confidential offer maker_blinding_pub does not match maker_recv_address blinding key")
 	}
 	return nil
 }
 
-// isBlindedAddress reports whether addr is a Sequentia confidential (blinded)
-// address: the opt-in blech32 form uses the tsqb (testnet) / sqb (mainnet) HRP,
-// distinct from the transparent bech32 tb1/bc1 form (Principle 6). A confidential
-// offer must receive to a blinded address so the maker's leg blinds on-chain.
+// checkTransparent enforces that an explicit (non-confidential) same-chain
+// offer never advertises a blinded receive address or blinding public key,
+// keeping the default transparent book strictly unblinded.
+func (v *Validator) checkTransparent(o *seqobv1.Offer) error {
+	sc := o.GetSameChain()
+	if sc == nil {
+		return nil
+	}
+	if sc.GetMakerBlindingPub() != "" {
+		return fmt.Errorf("transparent offer must not publish maker_blinding_pub")
+	}
+	if isAnyBlindedAddress(sc.GetMakerRecvAddress()) {
+		return fmt.Errorf("transparent offer maker_recv_address must not be a blinded (blech32) address")
+	}
+	return nil
+}
+
+// decodeSequentiaBlindedAddress decodes addr as a valid Sequentia confidential
+// (blech32) address accepted on the blinded book: HRP tsqb (testnet), sqb
+// (mainnet), or bcrt (regtest).
+func decodeSequentiaBlindedAddress(addr string) (*address.Blech32, error) {
+	bl, err := seqnet.DecodeBlech32(addr)
+	if err != nil {
+		return nil, err
+	}
+	switch strings.ToLower(bl.Prefix) {
+	case "tsqb", "sqb", "bcrt":
+		return bl, nil
+	default:
+		return nil, fmt.Errorf("unsupported blinded HRP %q", bl.Prefix)
+	}
+}
+
+// isBlindedAddress reports whether addr is a valid Sequentia confidential
+// (blech32) address accepted on the blinded book.
 func isBlindedAddress(addr string) bool {
-	a := strings.ToLower(strings.TrimSpace(addr))
-	return strings.HasPrefix(a, "tsqb1") || strings.HasPrefix(a, "sqb1")
+	_, err := decodeSequentiaBlindedAddress(addr)
+	return err == nil
+}
+
+// isAnyBlindedAddress reports whether addr is any confidential (blinded)
+// address that must be refused on transparent or restricted offers: Sequentia
+// tsqb1/sqb1 HRPs (including malformed/mixed-case), any blech32 address
+// accepted by seqnet.DecodeBlech32 (2+ char HRP, including regtest bcrt1 and
+// Liquid/Elements lq1/tlq1/el1), or any valid base58 confidential address.
+func isAnyBlindedAddress(addr string) bool {
+	trimmed := strings.TrimSpace(addr)
+	a := strings.ToLower(trimmed)
+	if strings.HasPrefix(a, "tsqb1") || strings.HasPrefix(a, "sqb1") {
+		return true
+	}
+	if _, err := seqnet.DecodeBlech32(a); err == nil {
+		return true
+	}
+	if _, err := address.FromBase58Confidential(trimmed); err == nil {
+		return true
+	}
+	return false
 }
 
 // checkLightning validates a submarine-swap (asset on-chain <-> BTC-over-Lightning)
