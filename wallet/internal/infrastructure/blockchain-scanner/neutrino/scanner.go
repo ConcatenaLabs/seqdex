@@ -2,6 +2,7 @@ package neutrino_scanner
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -77,8 +78,18 @@ func (s *scannerService) watchAddresses(addressesInfo []domain.AddressInfo) {
 			continue
 		}
 
+		script, err := hex.DecodeString(info.Script)
+		if err != nil {
+			s.warn(err, "skip watching address with invalid script %q", info.Script)
+			continue
+		}
+		item, err := scanner.NewUnspentWatchItemFromScript(script)
+		if err != nil {
+			s.warn(err, "skip watching address with invalid script %q", info.Script)
+			continue
+		}
+
 		s.blindingKeys[info.Script] = info.BlindingKey
-		item, _ := scanner.NewUnspentWatchItemFromAddress(info.Address)
 		s.svc.Watch(
 			scanner.WithWatchItem(item),
 			scanner.WithStartBlock(s.startingBlockHeight),
@@ -96,16 +107,28 @@ func (s *scannerService) watchUtxos(utxos []domain.UtxoInfo) {
 	defer s.lock.Unlock()
 
 	for _, u := range utxos {
-		hash, _ := elementsutil.TxIDToBytes(u.TxID)
-		item, _ := scanner.NewSpentWatchItemFromInput(
+		hash, err := elementsutil.TxIDToBytes(u.TxID)
+		if err != nil {
+			s.warn(err, "skip watching utxo %s with invalid txid", u.UtxoKey)
+			continue
+		}
+		if len(hash) != chainhash.HashSize || len(u.Script) == 0 {
+			s.warn(errors.New("invalid txid length or empty script"), "skip watching utxo %s", u.UtxoKey)
+			continue
+		}
+		item, err := scanner.NewSpentWatchItemFromInput(
 			&transaction.TxInput{Hash: hash, Index: u.VOut}, u.Script,
 		)
+		if err != nil {
+			s.warn(err, "skip watching utxo %s: failed to build spent watch item", u.UtxoKey)
+			continue
+		}
 		s.svc.Watch(
 			scanner.WithWatchItem(item),
 			scanner.WithStartBlock(s.startingBlockHeight),
 		)
 
-		s.log("start watching utxo %s for account %s", u, s.accountName)
+		s.log("start watching utxo %s for account %s", u.UtxoKey, s.accountName)
 	}
 }
 

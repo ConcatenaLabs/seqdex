@@ -82,7 +82,9 @@ func TestWatchExternalScriptDeliversEveryReport(t *testing.T) {
 		require.NoError(t, err)
 		asset := append([]byte{1}, make([]byte, 32)...)
 		tx.AddOutput(transaction.NewTxOutput(asset, value, []byte{0x51}))
-		require.True(t, (&unspentWatchItem{outputScript: []byte{0x51}}).Match(tx))
+		item, err := scanner.NewUnspentWatchItemFromScript([]byte{0x51})
+		require.NoError(t, err)
+		require.True(t, item.Match(tx))
 		select {
 		case reports <- scanner.Report{Transaction: tx}:
 		case <-time.After(time.Second):
