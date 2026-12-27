@@ -1217,80 +1217,175 @@ func (ts *TransactionService) scheduleUtxoUnlocker() {
 	}
 }
 
+const maxUnlockerConsecutiveErrors = 12
+
+func (ts *TransactionService) unlockerRetryDuration() time.Duration {
+	retryDuration := 5 * time.Second
+	if ts.utxoExpiryDuration > 0 && ts.utxoExpiryDuration < retryDuration {
+		retryDuration = ts.utxoExpiryDuration
+	}
+	if retryDuration < 10*time.Millisecond {
+		retryDuration = 10 * time.Millisecond
+	}
+	return retryDuration
+}
+
 // spawnUtxoUnlocker groups the locked utxos identified by the given keys by their
 // locking timestamps, and then creates a goroutine for each group in order to unlock
 // the utxos if they are still locked when their expiration time comes.
 func (ts *TransactionService) spawnUtxoUnlocker(utxoKeys []domain.UtxoKey) {
+	if len(utxoKeys) == 0 {
+		return
+	}
 	ctx := context.Background()
-	utxos, _ := ts.repoManager.UtxoRepository().GetUtxosByKey(ctx, utxoKeys)
+	retryDuration := ts.unlockerRetryDuration()
+	utxos, err := ts.repoManager.UtxoRepository().GetUtxosByKey(ctx, utxoKeys)
+	if err != nil {
+		keysCopy := append([]domain.UtxoKey(nil), utxoKeys...)
+		ts.log("failed to fetch utxo(s) %s for unlocker, retrying: %s", UtxoKeys(keysCopy), err)
+		go func() {
+			t := time.NewTicker(retryDuration)
+			defer t.Stop()
+			for attempt := 1; attempt <= maxUnlockerConsecutiveErrors; attempt++ {
+				<-t.C
+				utxos, err := ts.repoManager.UtxoRepository().GetUtxosByKey(ctx, keysCopy)
+				if err != nil {
+					ts.log("retry %d/%d fetching utxo(s) %s for unlocker failed: %s",
+						attempt, maxUnlockerConsecutiveErrors, UtxoKeys(keysCopy), err)
+					continue
+				}
+				ts.spawnUnlockersForUtxos(utxos, retryDuration)
+				return
+			}
+			ts.log("giving up spawning unlocker for utxo(s) %s after %d errors",
+				UtxoKeys(keysCopy), maxUnlockerConsecutiveErrors)
+		}()
+		return
+	}
+	ts.spawnUnlockersForUtxos(utxos, retryDuration)
+}
 
-	utxosByLockTimestamp := make(map[int64][]domain.UtxoKey)
+func (ts *TransactionService) spawnUnlockersForUtxos(utxos []*domain.Utxo, retryDuration time.Duration) {
+	ctx := context.Background()
+
+	type lockGroupKey struct {
+		lockTimestamp   int64
+		expiryTimestamp int64
+	}
+	utxosByLock := make(map[lockGroupKey][]domain.UtxoKey)
 	for _, u := range utxos {
-		utxosByLockTimestamp[u.LockTimestamp] = append(
-			utxosByLockTimestamp[u.LockTimestamp], u.Key(),
-		)
+		if !u.IsLocked() {
+			continue
+		}
+		gk := lockGroupKey{
+			lockTimestamp:   u.LockTimestamp,
+			expiryTimestamp: u.LockExpiryTimestamp,
+		}
+		utxosByLock[gk] = append(utxosByLock[gk], u.Key())
 	}
 
-	for timestamp := range utxosByLockTimestamp {
-		keys := utxosByLockTimestamp[timestamp]
-		unlockTime := ts.utxoExpiryDuration - time.Since(time.Unix(timestamp, 0))
+	for gk, keys := range utxosByLock {
+		var unlockTime time.Duration
+		if gk.expiryTimestamp > 0 {
+			unlockTime = time.Until(time.Unix(gk.expiryTimestamp, 0)) + time.Millisecond
+		} else {
+			unlockTime = ts.utxoExpiryDuration - time.Since(time.Unix(gk.lockTimestamp, 0))
+		}
+		if unlockTime <= 0 {
+			unlockTime = time.Millisecond
+		}
 		t := time.NewTicker(unlockTime)
-		quitChan := make(chan struct{})
-		go func(keys []domain.UtxoKey, t *time.Ticker, quitChan chan struct{}) {
+		go func(lockTimestamp int64, keys []domain.UtxoKey, t *time.Ticker, unlockTime, retryDuration time.Duration) {
+			defer t.Stop()
 			ts.log("spawning unlocker for utxo(s) %s", UtxoKeys(keys))
 			ts.log(fmt.Sprintf(
 				"utxo(s) will be eventually unlocked in ~%.0f seconds",
 				math.Round(unlockTime.Seconds()/10)*10,
 			))
 
-			for {
-				select {
-				case <-quitChan:
-					return
-				case <-t.C:
-					utxos, _ := ts.repoManager.UtxoRepository().GetUtxosByKey(ctx, keys)
-					utxosToUnlock := make([]domain.UtxoKey, 0, len(utxos))
-					spentUtxos := make([]domain.UtxoKey, 0, len(utxos))
-					for _, u := range utxos {
-						if u.IsSpent() {
-							spentUtxos = append(spentUtxos, u.Key())
-
-						} else if u.IsLocked() {
+			consecutiveErrors := 0
+			partialRetries := 0
+			for range t.C {
+				utxos, err := ts.repoManager.UtxoRepository().GetUtxosByKey(ctx, keys)
+				if err != nil {
+					consecutiveErrors++
+					ts.log("unlocker failed to fetch utxo(s) %s (%d/%d): %s",
+						UtxoKeys(keys), consecutiveErrors, maxUnlockerConsecutiveErrors, err)
+					if consecutiveErrors >= maxUnlockerConsecutiveErrors {
+						return
+					}
+					t.Reset(retryDuration)
+					continue
+				}
+				utxosToUnlock := make([]domain.UtxoKey, 0, len(utxos))
+				spentUtxos := make([]domain.UtxoKey, 0, len(utxos))
+				var nextWait time.Duration
+				for _, u := range utxos {
+					if u.IsSpent() {
+						spentUtxos = append(spentUtxos, u.Key())
+					} else if u.IsLocked() && u.LockTimestamp == lockTimestamp {
+						if u.CanUnlock() {
 							utxosToUnlock = append(utxosToUnlock, u.Key())
-						}
-					}
-
-					if len(utxosToUnlock) > 0 {
-						// In case of errors here, the ticker is possibly reset to a shortest
-						// duration to keep retring to unlock the locked utxos as soon as
-						// possible.
-						count, err := ts.repoManager.UtxoRepository().UnlockUtxos(
-							ctx, utxosToUnlock,
-						)
-						if err != nil {
-							shortDuration := 5 * time.Second
-							if shortDuration < unlockTime {
-								t.Reset(shortDuration)
+						} else {
+							wait := time.Until(time.Unix(u.LockExpiryTimestamp, 0)) + time.Millisecond
+							if wait < 10*time.Millisecond {
+								wait = 10 * time.Millisecond
 							}
-							continue
+							if nextWait == 0 || wait < nextWait {
+								nextWait = wait
+							}
 						}
-
-						if count > 0 {
-							ts.log("unlocked %d utxo(s) %s", count, UtxoKeys(keys))
-						}
-						t.Stop()
-					}
-					if len(spentUtxos) > 0 {
-						ts.log(
-							"utxo(s) %s have been spent, skipping unlocking",
-							UtxoKeys(spentUtxos),
-						)
-						t.Stop()
-						quitChan <- struct{}{}
 					}
 				}
+
+				if len(utxosToUnlock) > 0 {
+					// In case of errors here, the ticker is reset to retry
+					// unlocking the locked utxos as soon as possible.
+					count, err := ts.repoManager.UtxoRepository().UnlockUtxos(
+						ctx, utxosToUnlock,
+					)
+					if err != nil {
+						consecutiveErrors++
+						ts.log("unlocker failed to unlock utxo(s) %s (%d/%d): %s",
+							UtxoKeys(utxosToUnlock), consecutiveErrors, maxUnlockerConsecutiveErrors, err)
+						if consecutiveErrors >= maxUnlockerConsecutiveErrors {
+							return
+						}
+						t.Reset(retryDuration)
+						continue
+					}
+					consecutiveErrors = 0
+
+					if count > 0 {
+						ts.log("unlocked %d utxo(s) %s", count, UtxoKeys(utxosToUnlock))
+					}
+					if count < len(utxosToUnlock) {
+						partialRetries++
+						if partialRetries < maxUnlockerConsecutiveErrors {
+							t.Reset(retryDuration)
+							continue
+						}
+						ts.log("unlocker giving up on partial unlock for utxo(s) %s after %d attempts",
+							UtxoKeys(utxosToUnlock), partialRetries)
+					} else {
+						partialRetries = 0
+					}
+				} else {
+					consecutiveErrors = 0
+				}
+				if len(spentUtxos) > 0 {
+					ts.log(
+						"utxo(s) %s have been spent, skipping unlocking",
+						UtxoKeys(spentUtxos),
+					)
+				}
+				if nextWait > 0 {
+					t.Reset(nextWait)
+					continue
+				}
+				return
 			}
-		}(keys, t, quitChan)
+		}(gk.lockTimestamp, keys, t, unlockTime, retryDuration)
 	}
 }
 
