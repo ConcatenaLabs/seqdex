@@ -3,6 +3,7 @@ package offerstore
 import (
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -888,5 +889,82 @@ func TestSubmitAtTellsSubscribersTheListedSize(t *testing.T) {
 	case ev := <-ch:
 		t.Fatalf("an order at its signed size sent %+v", ev)
 	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestGetAndSnapshotMakerReturnDetachedCopies(t *testing.T) {
+	s := New(nil)
+	k := key(t)
+	o := mkOffer(t, k, "race-offer", uint64(time.Now().Add(time.Hour).Unix()))
+	o.BaseAmount = 1000
+	o.OfferAmount = 1000
+	if err := offer.SignOffer(o, k); err != nil {
+		t.Fatal(err)
+	}
+	offerKey, err := s.Submit(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutating a returned copy from Get or SnapshotMaker must not affect stored state.
+	got, ok := s.Get(offerKey)
+	if !ok {
+		t.Fatal("expected offer in store")
+	}
+	got.ActiveAmount = 1
+	got.Status = seqobv1.OfferStatus_OFFER_STATUS_FILLED
+	again, ok := s.Get(offerKey)
+	if !ok || again.ActiveAmount != 1000 || again.Status != seqobv1.OfferStatus_OFFER_STATUS_OPEN {
+		t.Fatalf("Get leaked live entry: %+v", again)
+	}
+	snap := s.SnapshotMaker(offerKey.MakerPubkey)
+	if len(snap) != 1 {
+		t.Fatalf("expected 1 maker entry, got %d", len(snap))
+	}
+	snap[0].ActiveAmount = 2
+	snap[0].Status = seqobv1.OfferStatus_OFFER_STATUS_CANCELLED
+	again, ok = s.Get(offerKey)
+	if !ok || again.ActiveAmount != 1000 || again.Status != seqobv1.OfferStatus_OFFER_STATUS_OPEN {
+		t.Fatalf("SnapshotMaker leaked live entry: %+v", again)
+	}
+
+	// Concurrent Get + SnapshotMaker readers with ApplyPartialFill writers must be race-free.
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			if err := s.ApplyPartialFill(offerKey, 1, "tx", 0); err != nil {
+				t.Errorf("ApplyPartialFill %d: %v", i, err)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			if e, ok := s.Get(offerKey); ok {
+				_ = e.ActiveAmount
+				_ = e.Status
+				_ = e.SettleTxid
+				_ = e.AnchorConfs
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			for _, e := range s.SnapshotMaker(offerKey.MakerPubkey) {
+				_ = e.ActiveAmount
+				_ = e.Status
+				_ = e.SettleTxid
+				_ = e.AnchorConfs
+			}
+		}
+	}()
+	wg.Wait()
+
+	final, ok := s.Get(offerKey)
+	if !ok || final.ActiveAmount != 800 {
+		t.Fatalf("expected ActiveAmount=800 after 200 fills, got %+v (ok=%v)", final, ok)
 	}
 }

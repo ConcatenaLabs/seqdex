@@ -392,12 +392,19 @@ func (s *Store) Cancel(c *seqobv1.OfferCancel) error {
 	return nil
 }
 
-// Get returns a copy-free snapshot of the entry for k.
+// Get returns a value copy of the entry for k so callers can read its mutable
+// fields (ActiveAmount, Status, SettleTxid, AnchorConfs) without racing
+// concurrent store mutations. The enclosed *Offer is replaced rather than
+// mutated in place, so sharing its pointer is safe.
 func (s *Store) Get(k Key) (*Entry, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	e, ok := s.entries[k]
-	return e, ok
+	if !ok {
+		return nil, false
+	}
+	cp := *e
+	return &cp, true
 }
 
 // RestingMakerSig returns the maker_sig of the offer currently resting under
@@ -467,14 +474,16 @@ func (s *Store) SnapshotPairEntries(p *seqobv1.AssetPair, confidential bool) []E
 	return out
 }
 
-// SnapshotMaker returns all live offers posted by a given maker_pubkey.
+// SnapshotMaker returns value copies of all live entries posted by a given
+// maker_pubkey so callers can read mutable lifecycle fields safely.
 func (s *Store) SnapshotMaker(makerPubkey string) []*Entry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]*Entry, 0)
 	for k, e := range s.entries {
 		if k.MakerPubkey == makerPubkey {
-			out = append(out, e)
+			cp := *e
+			out = append(out, &cp)
 		}
 	}
 	return out
