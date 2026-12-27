@@ -13,6 +13,8 @@ import (
 	"github.com/aejkcs50/seqdex/daemon/pkg/explorer"
 	"github.com/aejkcs50/seqdex/daemon/pkg/explorer/esplora"
 	"github.com/aejkcs50/seqdex/daemon/pkg/seqnet"
+	"github.com/vulpemventures/go-elements/elementsutil"
+	"github.com/vulpemventures/go-elements/psetv2"
 )
 
 const (
@@ -62,8 +64,12 @@ func TestProposalBlindsOutputsWhenSpendingConfidentialCoins(t *testing.T) {
 
 func TestProposalStaysExplicitOnExplicitCoins(t *testing.T) {
 	b := confTestBackend(t, nil)
+	expUtxo := esplora.NewUnconfidentialWitnessUtxo(strings.Repeat("22", 32), 1, 1_000_000, confPayAsset, takerScript(b))
+	if len(expUtxo.AssetBlinder()) != 0 || len(expUtxo.ValueBlinder()) != 0 {
+		t.Fatalf("precondition failed: explicit fixture must have empty blinders")
+	}
 	b.FetchUtxos = func(string, [][]byte) ([]explorer.Utxo, error) {
-		return []explorer.Utxo{esplora.NewUnconfidentialWitnessUtxo(strings.Repeat("22", 32), 1, 1_000_000, confPayAsset, takerScript(b))}, nil
+		return []explorer.Utxo{expUtxo}, nil
 	}
 	req := ProposalReq{PayAsset: confPayAsset, PayAmount: 400_000, RecvAsset: confRecvAsset, RecvAmount: 10}
 	out, err := b.ProposerBuildRequest(req, LegConfidentiality{})
@@ -72,5 +78,81 @@ func TestProposalStaysExplicitOnExplicitCoins(t *testing.T) {
 	}
 	if psetHasConfidentialOutput(out.GetTransaction()) {
 		t.Fatal("an explicit wallet spending explicit coins must not blind (transparent by default)")
+	}
+	if len(out.GetUnblindedInputs()) != 1 {
+		t.Fatalf("expected 1 unblinded input, got %d", len(out.GetUnblindedInputs()))
+	}
+	in := out.GetUnblindedInputs()[0]
+	wantZero := strings.Repeat("0", 64)
+	if in.GetAssetBlinder() != wantZero || in.GetAmountBlinder() != wantZero {
+		t.Fatalf("explicit input must carry canonical zero blinders, got asset=%q amount=%q",
+			in.GetAssetBlinder(), in.GetAmountBlinder())
+	}
+	if requestIsConfidential(out) {
+		t.Fatal("zero blinders on explicit input must not mark request confidential")
+	}
+}
+
+func TestProposalMixedConfidentialAndExplicitCarriesZeroBlinderForExplicit(t *testing.T) {
+	b := confTestBackend(t, nil)
+	confUtxo := confidentialCoin(takerScript(b), 500_000)
+	expTxid := strings.Repeat("33", 32)
+	expUtxo := esplora.NewUnconfidentialWitnessUtxo(expTxid, 0, 500_000, confPayAsset, takerScript(b))
+	if len(expUtxo.AssetBlinder()) != 0 || len(expUtxo.ValueBlinder()) != 0 {
+		t.Fatalf("precondition failed: explicit fixture must have empty blinders")
+	}
+	b.FetchUtxos = func(string, [][]byte) ([]explorer.Utxo, error) {
+		return []explorer.Utxo{confUtxo, expUtxo}, nil
+	}
+	req := ProposalReq{PayAsset: confPayAsset, PayAmount: 800_000, RecvAsset: confRecvAsset, RecvAmount: 10}
+	out, err := b.ProposerBuildRequest(req, LegConfidentiality{})
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if !psetHasConfidentialOutput(out.GetTransaction()) {
+		t.Fatal("mixed confidential+explicit inputs must blind taker outputs")
+	}
+	if !requestIsConfidential(out) {
+		t.Fatal("mixed confidential+explicit request must be marked confidential")
+	}
+	ptx, err := psetv2.NewPsetFromBase64(out.GetTransaction())
+	if err != nil {
+		t.Fatalf("parse pset: %v", err)
+	}
+	if len(out.GetUnblindedInputs()) != 2 || len(ptx.Inputs) != 2 {
+		t.Fatalf("expected 2 unblinded inputs and 2 pset inputs, got %d / %d",
+			len(out.GetUnblindedInputs()), len(ptx.Inputs))
+	}
+	wantConfAsset := elementsutil.TxIDFromBytes(confUtxo.AssetBlinder())
+	wantConfAmount := elementsutil.TxIDFromBytes(confUtxo.ValueBlinder())
+	wantZero := strings.Repeat("0", 64)
+	seenIdx := map[uint32]bool{}
+	var matchedConf, matchedExp bool
+	for _, in := range out.GetUnblindedInputs() {
+		idx := in.GetIndex()
+		if seenIdx[idx] || int(idx) >= len(ptx.Inputs) {
+			t.Fatalf("invalid or duplicate index %d", idx)
+		}
+		seenIdx[idx] = true
+		txid := elementsutil.TxIDFromBytes(ptx.Inputs[idx].PreviousTxid)
+		switch txid {
+		case confUtxo.Hash():
+			if in.GetAssetBlinder() != wantConfAsset || in.GetAmountBlinder() != wantConfAmount {
+				t.Fatalf("confidential input %d blinders mismatch: got (%q, %q), want (%q, %q)",
+					idx, in.GetAssetBlinder(), in.GetAmountBlinder(), wantConfAsset, wantConfAmount)
+			}
+			matchedConf = true
+		case expTxid:
+			if in.GetAssetBlinder() != wantZero || in.GetAmountBlinder() != wantZero {
+				t.Fatalf("explicit input %d must carry canonical zero blinders, got (%q, %q)",
+					idx, in.GetAssetBlinder(), in.GetAmountBlinder())
+			}
+			matchedExp = true
+		default:
+			t.Fatalf("unexpected input txid %s at index %d", txid, idx)
+		}
+	}
+	if !matchedConf || !matchedExp {
+		t.Fatalf("expected both confidential and explicit inputs matched, conf=%v exp=%v", matchedConf, matchedExp)
 	}
 }

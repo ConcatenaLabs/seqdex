@@ -289,6 +289,229 @@ func TestCompleteSwapConfidentialTakerCoin(t *testing.T) {
 	}, 1, 2)
 }
 
+type revealedCustom struct {
+	revealed
+	assetBlinder  string
+	amountBlinder string
+}
+
+func (r revealedCustom) GetAssetBlinder() string  { return r.assetBlinder }
+func (r revealedCustom) GetAmountBlinder() string { return r.amountBlinder }
+
+// Explicit taker input with empty blinders in a blinded swap: normalizeExplicitBlinders
+// fills the canonical 64-zero blinder so ocean-wallet's BlindPset accepts it, while
+// leaving confidential, partially-blinded, malformed, nil, or out-of-range inputs untouched.
+func TestNormalizeExplicitBlinders(t *testing.T) {
+	wantZero := strings.Repeat("0", 64)
+	if zeroBlinderHex != wantZero {
+		t.Fatalf("zeroBlinderHex=%q, want 64 zeros", zeroBlinderHex)
+	}
+	if raw, err := hex.DecodeString(zeroBlinderHex); err != nil || len(raw) != 32 {
+		t.Fatalf("zeroBlinderHex must decode to 32 bytes: len=%d err=%v", len(raw), err)
+	}
+
+	explicitPtx, err := psetv2.NewPsetFromBase64(takerPset(t, []takerIn{takerCoin}, []takerOut{takerRecv, takerChange}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := revealedCustom{revealed{0, tNative, takerCoin.value}, "", ""}
+	origSlice := []ports.UnblindedInput{orig}
+	got := normalizeExplicitBlinders(explicitPtx, origSlice)
+	if len(got) != 1 || got[0].GetAssetBlinder() != wantZero || got[0].GetAmountBlinder() != wantZero {
+		t.Fatalf("explicit prevout with empty blinders must normalize to 64 zeros, got asset=%q amount=%q",
+			got[0].GetAssetBlinder(), got[0].GetAmountBlinder())
+	}
+	if origSlice[0].GetAssetBlinder() != "" || origSlice[0].GetAmountBlinder() != "" {
+		t.Fatal("normalizeExplicitBlinders must not mutate the input slice")
+	}
+
+	// Half-empty blinders on explicit prevout: fill only the missing half; preserve invalid non-empty hex.
+	halfAsset := normalizeExplicitBlinders(explicitPtx, []ports.UnblindedInput{
+		revealedCustom{revealed{0, tNative, takerCoin.value}, "", "not-hex"},
+	})
+	if halfAsset[0].GetAssetBlinder() != wantZero || halfAsset[0].GetAmountBlinder() != "not-hex" {
+		t.Fatalf("half-empty asset: got (%q, %q)", halfAsset[0].GetAssetBlinder(), halfAsset[0].GetAmountBlinder())
+	}
+	halfAmount := normalizeExplicitBlinders(explicitPtx, []ports.UnblindedInput{
+		revealedCustom{revealed{0, tNative, takerCoin.value}, "bad-hex", ""},
+	})
+	if halfAmount[0].GetAssetBlinder() != "bad-hex" || halfAmount[0].GetAmountBlinder() != wantZero {
+		t.Fatalf("half-empty amount: got (%q, %q)", halfAmount[0].GetAssetBlinder(), halfAmount[0].GetAmountBlinder())
+	}
+
+	// Nil ptx, nil element, out-of-range index, max uint32 index: must not panic or rewrite.
+	if gotNilPtx := normalizeExplicitBlinders(nil, origSlice); gotNilPtx[0].GetAmountBlinder() != "" {
+		t.Fatal("nil ptx must return reveals unchanged")
+	}
+	edge := normalizeExplicitBlinders(explicitPtx, []ports.UnblindedInput{
+		nil,
+		revealedCustom{revealed{1, tNative, takerCoin.value}, "", ""},
+		revealedCustom{revealed{math.MaxUint32, tNative, takerCoin.value}, "", ""},
+	})
+	if edge[0] != nil || edge[1].GetAmountBlinder() != "" || edge[2].GetAmountBlinder() != "" {
+		t.Fatalf("edge cases must pass through untouched: %+v", edge)
+	}
+
+	// Missing prevout must not be rewritten.
+	noPrevPtx, err := psetv2.New(
+		[]psetv2.InputArgs{{Txid: takerCoin.txid, TxIndex: takerCoin.vout}},
+		[]psetv2.OutputArgs{{Asset: takerRecv.asset, Amount: takerRecv.value, Script: mustHex(t, takerRecv.script)}},
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotNoPrev := normalizeExplicitBlinders(noPrevPtx, origSlice); gotNoPrev[0].GetAssetBlinder() != "" || gotNoPrev[0].GetAmountBlinder() != "" {
+		t.Fatal("missing prevout must not be normalized")
+	}
+
+	// Confidential prevout with empty blinders must NOT be rewritten to zero.
+	prevout, rangeProof, _, _ := confidentialCoin(t, tNative, takerCoin.value, mustHex(t, takerCoin.script))
+	confPtx, err := psetv2.New(
+		[]psetv2.InputArgs{{Txid: takerCoin.txid, TxIndex: takerCoin.vout}},
+		[]psetv2.OutputArgs{{Asset: takerRecv.asset, Amount: takerRecv.value, Script: mustHex(t, takerRecv.script)}},
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := psetv2.NewUpdater(confPtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := u.AddInWitnessUtxo(0, prevout); err != nil {
+		t.Fatal(err)
+	}
+	if err := u.AddInUtxoRangeProof(0, rangeProof); err != nil {
+		t.Fatal(err)
+	}
+	gotConf := normalizeExplicitBlinders(confPtx, origSlice)
+	if gotConf[0].GetAssetBlinder() != "" || gotConf[0].GetAmountBlinder() != "" {
+		t.Fatalf("confidential prevout with empty blinders must not be rewritten, got asset=%q amount=%q",
+			gotConf[0].GetAssetBlinder(), gotConf[0].GetAmountBlinder())
+	}
+
+	// Partially-blinded prevout with empty Nonce (so TxOutput.IsConfidential() is false,
+	// but Value is a 33-byte commitment 0x08..): asset is explicit, value is NOT explicit.
+	partialPrev := *explicitPtx.Inputs[0].GetUtxo()
+	partialPrev.Nonce = []byte{0x00}
+	partialPrev.Value = append([]byte{0x08}, make([]byte, 32)...)
+	partialPtx, err := psetv2.New(
+		[]psetv2.InputArgs{{Txid: takerCoin.txid, TxIndex: takerCoin.vout}},
+		[]psetv2.OutputArgs{{Asset: takerRecv.asset, Amount: takerRecv.value, Script: mustHex(t, takerRecv.script)}},
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pu, err := psetv2.NewUpdater(partialPtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pu.AddInWitnessUtxo(0, &partialPrev); err != nil {
+		t.Fatal(err)
+	}
+	// Explicit taker input with empty blinders in a blinded swap: normalizeExplicitBlinders
+	// fills canonical 64-zero blinders per explicit field so ocean-wallet's BlindPset accepts
+	// explicit inputs, while leaving confidential or non-explicit fields untouched.
+	gotPartial := normalizeExplicitBlinders(partialPtx, origSlice)
+	if gotPartial[0].GetAssetBlinder() != wantZero || gotPartial[0].GetAmountBlinder() != "" {
+		t.Fatalf("partially-blinded prevout must not zero confidential value blinder, got asset=%q amount=%q",
+			gotPartial[0].GetAssetBlinder(), gotPartial[0].GetAmountBlinder())
+	}
+
+	// Mirror partial case: committed asset (0x0a..) with explicit value and null nonce.
+	partialAssetPrev := *explicitPtx.Inputs[0].GetUtxo()
+	partialAssetPrev.Nonce = []byte{0x00}
+	partialAssetPrev.Asset = append([]byte{0x0a}, make([]byte, 32)...)
+	partialAssetPtx, err := psetv2.New(
+		[]psetv2.InputArgs{{Txid: takerCoin.txid, TxIndex: takerCoin.vout}},
+		[]psetv2.OutputArgs{{Asset: takerRecv.asset, Amount: takerRecv.value, Script: mustHex(t, takerRecv.script)}},
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pau, err := psetv2.NewUpdater(partialAssetPtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pau.AddInWitnessUtxo(0, &partialAssetPrev); err != nil {
+		t.Fatal(err)
+	}
+	gotPartialAsset := normalizeExplicitBlinders(partialAssetPtx, origSlice)
+	if gotPartialAsset[0].GetAssetBlinder() != "" || gotPartialAsset[0].GetAmountBlinder() != wantZero {
+		t.Fatalf("committed-asset prevout must not zero confidential asset blinder, got asset=%q amount=%q",
+			gotPartialAsset[0].GetAssetBlinder(), gotPartialAsset[0].GetAmountBlinder())
+	}
+	if gotPartialAsset[0].GetIndex() != 0 || gotPartialAsset[0].GetAsset() != tNative || gotPartialAsset[0].GetAmount() != takerCoin.value {
+		t.Fatalf("wrapped input must preserve index/asset/amount")
+	}
+}
+
+func TestCompleteSwapBlindedAcceptsExplicitTakerInputWithEmptyBlinders(t *testing.T) {
+	give := newCoin("give", tMarket, tUSD, 1_500_000)
+	fee := newCoin("fee", domain.FeeAccount, tNative, 10_000)
+	w := newSwapWallet(give, fee)
+	w.queue([]fakeCoin{give}, 500_000)
+	w.queue([]fakeCoin{fee}, 10_000-650)
+	s := newSwapService(w, nil)
+
+	req := plainRequest(t)
+	req.reveal = []ports.UnblindedInput{revealedCustom{revealed{0, tNative, takerCoin.value}, "", ""}}
+	signed, coins, _, err := s.CompleteSwap(tMarket, req, 100, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSwap(t, w, signed, coins, []fakeCoin{give, fee}, []wantOut{
+		{asset: tNative, value: 3_000_000, maker: true, blind: true},
+		{asset: tUSD, value: 500_000, maker: true, blind: true},
+		{asset: tNative, value: 9_500, maker: true, blind: true},
+		{asset: tNative, value: 500, fee: true},
+	}, 1, 2)
+}
+
+func TestCompleteSwapBlindedRejectsConfidentialTakerInputWithEmptyBlinders(t *testing.T) {
+	give := newCoin("give", tMarket, tUSD, 1_500_000)
+	fee := newCoin("fee", domain.FeeAccount, tNative, 10_000)
+	w := newSwapWallet(give, fee)
+	w.queue([]fakeCoin{give}, 500_000)
+	w.queue([]fakeCoin{fee}, 10_000-650)
+	s := newSwapService(w, nil)
+
+	prevout, rangeProof, _, _ := confidentialCoin(t, tNative, takerCoin.value, mustHex(t, takerCoin.script))
+	p, err := psetv2.New(
+		[]psetv2.InputArgs{{Txid: takerCoin.txid, TxIndex: takerCoin.vout}},
+		[]psetv2.OutputArgs{
+			{Asset: takerRecv.asset, Amount: takerRecv.value, Script: mustHex(t, takerRecv.script)},
+			{Asset: takerChange.asset, Amount: takerChange.value, Script: mustHex(t, takerChange.script)},
+		}, nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := psetv2.NewUpdater(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := u.AddInWitnessUtxo(0, prevout); err != nil {
+		t.Fatal(err)
+	}
+	if err := u.AddInUtxoRangeProof(0, rangeProof); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := p.ToBase64()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := swapReq{
+		assetP: tNative, amountP: 3_000_000, assetR: tUSD, amountR: 1_000_000, tx: tx,
+		reveal: []ports.UnblindedInput{revealedCustom{revealed{0, tNative, takerCoin.value}, "", ""}},
+	}
+	signed, _, _, err := s.CompleteSwap(tMarket, req, 100, true, true)
+	mustRefuseUnsigned(t, w, signed, err, "missing unblinded input amount blinder")
+}
+
 func mustHex(t *testing.T, s string) []byte {
 	t.Helper()
 	b, err := hex.DecodeString(s)
