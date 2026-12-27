@@ -145,6 +145,14 @@ type Watcher struct {
 	// poolTracks holds, per side of a pool, the moves the pool follower has
 	// recorded, oldest first (pools.go).
 	poolTracks map[offerstore.Key][]*poolStep
+
+	// steady tracks active-chain continuity and a live-verified explicit-finality
+	// horizon so already-final fills at height <= RefHeight skip redundant RPCs.
+	steady steadyTracker
+
+	// interactiveMeta remembers per-fill block/anchor verification metadata for
+	// followInteractive across passes.
+	interactiveMeta map[interactiveKey]*interactiveMeta
 }
 
 // gatedFollow tracks a delisted gated order's live coin until its expiry is
@@ -171,8 +179,8 @@ type step struct {
 	prevReRested bool
 	prevOffer    *seqobv1.Offer // the order as it rested before this spend
 
-	spender  string
-	k        uint32
+	spender    string
+	k          uint32
 	refund     bool
 	partial    bool
 	unlisted   bool // recorded after the gated order was already delisted from the book
@@ -184,6 +192,12 @@ type step struct {
 	held    bool // HoldForSpend succeeded for this listed non-partial spend
 	final   bool
 	removed bool // the order left the book when this step became final
+
+	block         string
+	height        int64
+	blockAnchor   int64
+	verifiedTip   int64
+	verifiedEpoch uint64
 }
 
 type track struct {
@@ -201,13 +215,14 @@ func New(chain ChainView, book BookController, log Logger) *Watcher {
 		log = nopLogger{}
 	}
 	return &Watcher{
-		chain:      chain,
-		book:       book,
-		log:        log,
-		finalDepth: DefaultFinalAnchorDepth,
-		now:        time.Now,
-		tracks:     map[offerstore.Key]*track{},
-		gatedTail:  map[offerstore.Key]*gatedFollow{},
+		chain:           chain,
+		book:            book,
+		log:             log,
+		finalDepth:      DefaultFinalAnchorDepth,
+		now:             time.Now,
+		tracks:          map[offerstore.Key]*track{},
+		gatedTail:       map[offerstore.Key]*gatedFollow{},
+		interactiveMeta: map[interactiveKey]*interactiveMeta{},
 	}
 }
 
@@ -285,13 +300,16 @@ func (w *Watcher) ReconcileOnce() (Stats, error) {
 		w.ingestDrainedGated(dg.DrainExpiredGated())
 	}
 
+	pass := newPassStatusCache(w.chain, &w.steady, tipHash, tipHeight)
+	steady, steadyOk, _, passEpoch := w.steady.beginPass(w.chain, tipHash, tipHeight, anchor, aerr == nil, w.finalDepth)
+
 	// 1. The fills already recorded: still in the chain (and final yet?), or undone.
 	for k, tr := range w.tracks {
-		w.recheck(k, tr, anchor, aerr == nil, &st)
+		w.recheckPass(k, tr, tipHeight, passEpoch, anchor, aerr == nil, pass, steady, steadyOk, &st)
 	}
 
 	// 1b. The interactive fills the relay recorded: their transactions' standing.
-	w.followInteractive(anchor, aerr == nil, &st)
+	w.followInteractive(tipHeight, passEpoch, anchor, aerr == nil, pass, steady, steadyOk, &st)
 
 	// 2. The resting orders.
 	if st.ReorgSeen {
@@ -877,9 +895,10 @@ func (w *Watcher) ReconcileOnce() (Stats, error) {
 	}
 	// 3. The pools, when the book lists them.
 	if pb, ok := w.book.(PoolBook); ok {
-		w.reconcilePools(pb, anchor, aerr == nil, &st)
+		w.reconcilePools(pb, tipHeight, passEpoch, anchor, aerr == nil, pass, steady, steadyOk, &st)
 	}
 	w.prune()
+	w.steady.endPass(w.chain, tipHash, tipHeight, aerr == nil)
 	return st, nil
 }
 
@@ -943,9 +962,18 @@ func (w *Watcher) required(o *seqobv1.Offer) int64 {
 // once a full fill or a refund is final); the first that is not undoes itself
 // and every fill after it, and the order rests again where it rested before.
 func (w *Watcher) recheck(k offerstore.Key, tr *track, a AnchorTip, anchorKnown bool, st *Stats) {
+	w.recheckPass(k, tr, 0, 0, a, anchorKnown, newPassStatusCache(w.chain, nil, "", 0), SteadyFloor{}, false, st)
+}
+
+func (w *Watcher) recheckPass(k offerstore.Key, tr *track, tipHeight int64, passEpoch uint64, a AnchorTip, anchorKnown bool, pass *passStatusCache, steady SteadyFloor, steadyOk bool, st *Stats) {
 	for i, s := range tr.steps {
-		ts, err := w.chain.TxStatus(s.spender)
+		if steadyOk && s.final && (s.removed || s.partial || i < len(tr.steps)-1) && steady.Covers(s.height, s.blockAnchor, s.verifiedTip, s.verifiedEpoch, s.required, a.Height) {
+			continue
+		}
+		ts, err := pass.txStatus(s.spender, s.block)
 		if err != nil {
+			s.verifiedTip = 0
+			s.verifiedEpoch = 0
 			st.Errors++
 			w.log.Printf("watcher: %s/%s: status of %s: %v", k.MakerPubkey, k.OfferID, short(s.spender), err)
 			return
@@ -957,6 +985,16 @@ func (w *Watcher) recheck(k offerstore.Key, tr *track, a AnchorTip, anchorKnown 
 			}
 			w.undo(k, tr, i, why, st)
 			return
+		}
+		s.block = ts.Block
+		s.height = ts.Height
+		s.blockAnchor = ts.BlockAnchor
+		if passEpoch > 0 && ts.Height > 0 && ts.Height <= tipHeight && pass.isAncestorOfTip(ts.Block, ts.Height) {
+			s.verifiedTip = tipHeight
+			s.verifiedEpoch = passEpoch
+		} else {
+			s.verifiedTip = 0
+			s.verifiedEpoch = 0
 		}
 		depth, certified, final := finality(ts, a, anchorKnown, s.required)
 		if !s.refund && !s.alias {

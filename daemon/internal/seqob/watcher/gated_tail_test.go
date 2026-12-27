@@ -5132,8 +5132,8 @@ func TestGatedUnlistedNewerSameMakerAliasTransfersRemainderInBothOrders(t *testi
 	// supersedes A AND covering A-first ordering with a single failed delist on A
 	// so Step 2b's liveOutpoints check does NOT retire B's authoritative remainder!
 	for _, tc := range []struct {
-		name           string
-		bFirst         bool
+		name            string
+		bFirst          bool
 		failFirstDelist bool
 	}{
 		{"B-first", true, false},

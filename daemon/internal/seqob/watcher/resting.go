@@ -351,17 +351,24 @@ type Resting struct {
 	mu      sync.Mutex
 	fills   map[string]*treeFill // transfer id -> the fill
 	roundOf map[string]leafPos   // order id -> the batch output its first coin rests in
+	steady  steadyTracker
 }
 
 // treeFill is a fill the follower has seen, and how far it has recorded it.
 type treeFill struct {
-	rec      offerstore.CovenantFill // without its chain fields
-	offer    *seqobv1.Offer          // the order as listed when the fill was seen: its price
-	op       *arcaOperator
-	orderID  string
-	recorded bool // a live (not undone) record is held
-	final    bool
-	seen     time.Time
+	rec           offerstore.CovenantFill // without its chain fields
+	offer         *seqobv1.Offer          // the order as listed when the fill was seen: its price
+	op            *arcaOperator
+	orderID       string
+	recorded      bool // a live (not undone) record is held
+	final         bool
+	seen          time.Time
+	roundTxid     string
+	block         string
+	height        int64
+	blockAnchor   int64
+	verifiedTip   int64
+	verifiedEpoch uint64
 }
 
 // NewResting returns a follower of the operators ops follows, measuring fills
@@ -601,24 +608,47 @@ func (r *Resting) measure() {
 		return
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].seen.Before(list[j].seen) })
+	tipHash, tipHeight, tipErr := r.chain.Tip()
 	a, aerr := r.chain.Anchor()
+	pass := newPassStatusCache(r.chain, &r.steady, tipHash, tipHeight)
+	steady, steadyOk, tipFinal, passEpoch := r.steady.beginPass(r.chain, tipHash, tipHeight, a, tipErr == nil && aerr == nil, r.finalDepth)
+	_, isSteadyChain := r.chain.(SteadyChain)
+	var retire []string
 	for _, f := range list {
-		pos, ok := r.roundOfOrder(f.op, f.orderID)
-		if !ok {
+		r.mu.Lock()
+		fRecorded, fFinal, fRound, fBlock, fHeight, fAnchor, fVerified, fEpoch := f.recorded, f.final, f.roundTxid, f.block, f.height, f.blockAnchor, f.verifiedTip, f.verifiedEpoch
+		r.mu.Unlock()
+		if steadyOk && fFinal && fRecorded && r.now().Sub(f.seen) <= keepFinal &&
+			steady.Covers(fHeight, fAnchor, fVerified, fEpoch, f.rec.RequiredDepth, a.Height) {
 			continue
 		}
-		ts, err := r.chain.TxStatus(pos.Txid)
+		pos, ok := r.roundOfOrder(f.op, f.orderID)
+		if !ok {
+			r.mu.Lock()
+			f.verifiedTip, f.verifiedEpoch = 0, 0
+			r.mu.Unlock()
+			continue
+		}
+		knownBlock := ""
+		if fRound == pos.Txid {
+			knownBlock = fBlock
+		}
+		ts, err := pass.txStatus(pos.Txid, knownBlock)
 		if err != nil {
+			r.mu.Lock()
+			f.verifiedTip, f.verifiedEpoch = 0, 0
+			r.mu.Unlock()
 			continue
 		}
 		rec := f.rec
 		rec.Taker.RoundTxid, rec.Taker.BatchVouts = pos.Txid, []uint32{pos.Vout}
 		if !ts.InChain {
-			if f.recorded {
+			if fRecorded {
 				rec.State, rec.Reason = offerstore.FillUndone, "the round its order rests on, "+short(pos.Txid)+", left the active chain"
 				r.book.UpdateCovenantFill(rec)
 				r.mu.Lock()
 				f.recorded, f.final = false, false
+				f.roundTxid, f.block, f.height, f.blockAnchor, f.verifiedTip, f.verifiedEpoch = "", "", 0, 0, 0, 0
 				r.mu.Unlock()
 				r.log.Printf("resting fill %s undone: %s", short(f.rec.Txid), rec.Reason)
 			}
@@ -630,18 +660,40 @@ func (r *Resting) measure() {
 		if final {
 			rec.State = offerstore.FillFinal
 		}
-		if !f.recorded {
+		if !fRecorded {
 			r.book.RecordCovenantFill(rec, f.offer)
 		} else {
 			r.book.UpdateCovenantFill(rec)
 		}
+		onTip := !isSteadyChain || (fEpoch == passEpoch && fVerified > 0 && fBlock == ts.Block) || pass.isAncestorOfTip(ts.Block, ts.Height)
 		r.mu.Lock()
 		if final && !f.final {
 			r.log.Printf("resting fill %s final: its round %s at anchor depth %d", short(f.rec.Txid), short(pos.Txid), depth)
 		}
 		f.recorded, f.final = true, final
-		if final && r.now().Sub(f.seen) > keepFinal {
-			delete(r.fills, f.rec.Txid)
+		f.roundTxid, f.block, f.height, f.blockAnchor = pos.Txid, ts.Block, ts.Height, ts.BlockAnchor
+		if tipErr == nil && passEpoch > 0 && ts.Height > 0 && ts.Height <= tipHeight && onTip {
+			f.verifiedTip = tipHeight
+			f.verifiedEpoch = passEpoch
+		} else {
+			f.verifiedTip = 0
+			f.verifiedEpoch = 0
+		}
+		retireOK := final && r.now().Sub(f.seen) > keepFinal
+		if isSteadyChain {
+			retireOK = retireOK && onTip && tipFinal && steady.CoversTipAnchored(ts.Height, ts.BlockAnchor, rec.RequiredDepth, a.Height)
+		}
+		if retireOK {
+			retire = append(retire, f.rec.Txid)
+		}
+		r.mu.Unlock()
+	}
+	if r.steady.endPass(r.chain, tipHash, tipHeight, tipErr == nil && aerr == nil) && len(retire) > 0 {
+		r.mu.Lock()
+		for _, txid := range retire {
+			if f, ok := r.fills[txid]; ok && f.final && r.now().Sub(f.seen) > keepFinal {
+				delete(r.fills, txid)
+			}
 		}
 		r.mu.Unlock()
 	}

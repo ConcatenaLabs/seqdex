@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aejkcs50/seqdex/daemon/internal/posfinality"
@@ -30,6 +31,22 @@ type rpcChain struct {
 	// scanWindow bounds how far back from the tip Inspect walks to find a
 	// confirmed spender (regtest fills confirm within a few blocks).
 	scanWindow int64
+
+	// headerMu guards headerLinks (bounded immutable block-hash ->
+	// (height, previousblockhash) cache) and strideLinks (height-aligned
+	// 256-block immutable skip-list edges). Resumable cursors are owned per
+	// reconciliation loop in steadyTracker so shared rpcChain callers cannot
+	// interfere with each other.
+	headerMu       sync.Mutex
+	headerLinks    map[string]headerLink
+	strideLinks    map[string]headerLink
+	maxHeaderCache int
+	maxStrideCache int
+}
+
+type headerLink struct {
+	height   int64
+	prevHash string
 }
 
 // NewRPCChain builds a ChainView for host:port with cookie basic-auth.
@@ -303,6 +320,9 @@ func (c *rpcChain) BlockStatus(blockHash string) (TxStatus, error) {
 		posfinality.Header
 	}
 	if err := c.call(&hdr, "getblockheader", blockHash, true); err != nil {
+		if strings.Contains(err.Error(), "Block not found") {
+			return ts, nil
+		}
 		return ts, err
 	}
 	if hdr.Confirmations > 0 {
@@ -482,4 +502,219 @@ func (c *rpcChain) TipMedianTime() (int64, error) {
 		return 0, err
 	}
 	return hdr.MedianTime, nil
+}
+
+const (
+	// maxAncestryRPCsPerCall bounds uncached getblockheader RPCs in a single
+	// IsAncestor call. Height-aligned 256-block strideLinks plus owner-scoped
+	// resumable cursors (AncestryCursor) guarantee monotonic completion at any
+	// depth even across headerLinks and strideLinks rollover.
+	maxAncestryRPCsPerCall = 512
+	ancestryStride         = 256
+	maxHeaderLinks         = 65536
+	maxStrideLinks         = 8192
+)
+
+type steadyHeader struct {
+	Confirmations int64  `json:"confirmations"`
+	Height        int64  `json:"height"`
+	PrevHash      string `json:"previousblockhash"`
+	AnchorHeight  *int64 `json:"anchorheight"`
+	posfinality.Header
+}
+
+func (c *rpcChain) getHeaderLink(hash string) (headerLink, bool, error) {
+	c.headerMu.Lock()
+	if link, ok := c.headerLinks[hash]; ok {
+		c.headerMu.Unlock()
+		return link, false, nil
+	}
+	c.headerMu.Unlock()
+
+	hdr, err := c.readSteadyHeader(hash)
+	if err != nil {
+		return headerLink{}, true, err
+	}
+	link := headerLink{height: hdr.Height, prevHash: hdr.PrevHash}
+	if link.height > 0 && link.prevHash != "" {
+		limit := c.maxHeaderCache
+		if limit <= 0 {
+			limit = maxHeaderLinks
+		}
+		c.headerMu.Lock()
+		if c.headerLinks == nil || len(c.headerLinks) >= limit {
+			c.headerLinks = make(map[string]headerLink, 1024)
+		}
+		c.headerLinks[hash] = link
+		c.headerMu.Unlock()
+	}
+	return link, true, nil
+}
+
+func (c *rpcChain) getStrideLink(hash string) (headerLink, bool) {
+	c.headerMu.Lock()
+	link, ok := c.strideLinks[hash]
+	c.headerMu.Unlock()
+	return link, ok
+}
+
+func (c *rpcChain) putStrideLink(fromHash string, toLink headerLink) {
+	if fromHash == "" || toLink.prevHash == "" || toLink.height <= 0 {
+		return
+	}
+	limit := c.maxStrideCache
+	if limit <= 0 {
+		limit = maxStrideLinks
+	}
+	c.headerMu.Lock()
+	if c.strideLinks == nil || len(c.strideLinks) >= limit {
+		c.strideLinks = make(map[string]headerLink, 256)
+	}
+	c.strideLinks[fromHash] = toLink
+	c.headerMu.Unlock()
+}
+
+// IsAncestor proves via immutable SHA256-linked previousblockhash headers
+// anchored at tipHash that ancHash at ancHeight is an ancestor of tipHash at
+// tipHeight.
+func (c *rpcChain) IsAncestor(tipHash string, tipHeight int64, ancHash string, ancHeight int64) (bool, error) {
+	return c.IsAncestorResumable(tipHash, tipHeight, ancHash, ancHeight, nil)
+}
+
+// IsAncestorResumable performs at most maxAncestryRPCsPerCall (512) uncached
+// RPCs while traversing immutable cached edges, globally height-aligned
+// 256-block strideLinks, and an optional caller-owned AncestryCursor. When
+// paused at the per-call budget, cursor is updated in place so the caller can
+// resume independently of shared-rpcChain activity and cache rollover.
+func (c *rpcChain) IsAncestorResumable(tipHash string, tipHeight int64, ancHash string, ancHeight int64, cursor *AncestryCursor) (bool, error) {
+	if tipHash == "" || ancHash == "" || tipHeight < ancHeight || ancHeight <= 0 {
+		return false, nil
+	}
+	if tipHeight == ancHeight {
+		return tipHash == ancHash, nil
+	}
+
+	hasCursor := cursor != nil && cursor.AnchorHash != "" && cursor.CurHash != ""
+	cur := tipHash
+	rpcMisses := 0
+	var boundaryHash string
+	var boundaryHeight int64
+	if tipHeight%ancestryStride == 0 {
+		boundaryHash = cur
+		boundaryHeight = tipHeight
+	}
+	for h := tipHeight; h > ancHeight; {
+		if hasCursor && cur == cursor.AnchorHash && cursor.CurHeight >= ancHeight && cursor.CurHeight < h {
+			cur = cursor.CurHash
+			h = cursor.CurHeight
+			hasCursor = false
+			if h%ancestryStride == 0 {
+				boundaryHash = cur
+				boundaryHeight = h
+			} else {
+				boundaryHash = ""
+				boundaryHeight = 0
+			}
+			continue
+		}
+		if h%ancestryStride == 0 {
+			if hop, ok := c.getStrideLink(cur); ok && hop.height >= ancHeight && hop.height < h {
+				cur = hop.prevHash
+				h = hop.height
+				boundaryHash = cur
+				boundaryHeight = h
+				continue
+			}
+		}
+		link, missed, err := c.getHeaderLink(cur)
+		if err != nil {
+			return false, err
+		}
+		if link.height != h || link.prevHash == "" {
+			return false, nil
+		}
+		cur = link.prevHash
+		h--
+		if h%ancestryStride == 0 {
+			if boundaryHash != "" && boundaryHeight-h == ancestryStride {
+				c.putStrideLink(boundaryHash, headerLink{height: h, prevHash: cur})
+			}
+			boundaryHash = cur
+			boundaryHeight = h
+		}
+		if missed {
+			rpcMisses++
+			if rpcMisses >= maxAncestryRPCsPerCall && h > ancHeight {
+				if cursor != nil {
+					cursor.AnchorHash = tipHash
+					cursor.CurHash = cur
+					cursor.CurHeight = h
+				}
+				return false, nil
+			}
+		}
+	}
+	if cursor != nil {
+		cursor.AnchorHash = ""
+		cursor.CurHash = ""
+		cursor.CurHeight = 0
+	}
+	return cur == ancHash, nil
+}
+
+func (c *rpcChain) readSteadyHeader(hash string) (steadyHeader, error) {
+	var hdr steadyHeader
+	if err := c.call(&hdr, "getblockheader", hash, true); err != nil {
+		return steadyHeader{}, err
+	}
+	return hdr, nil
+}
+
+// ExplicitSteadyRef performs a single atomic getblockheader(tipHash, true)
+// verification that tipHash itself is the active leaf tip (Confirmations == 1)
+// with matching anchor height, standing explicit finality (posfinal == true),
+// no unresolved conflict, chain_operational == true, and anchordepth >=
+// max(1, minDepth). Anchoring the verdict directly to the leaf tip avoids any
+// multi-block or shared-ancestor ABA ambiguity.
+func (c *rpcChain) ExplicitSteadyRef(tipHash string, tipHeight int64, anchor AnchorTip, minDepth int64) (SteadyFloor, bool, error) {
+	if !anchor.Anchored || anchor.Status != "ok" || tipHash == "" || tipHeight <= 0 {
+		return SteadyFloor{}, false, nil
+	}
+	if minDepth < 1 {
+		minDepth = 1
+	}
+	tipHdr, err := c.readSteadyHeader(tipHash)
+	if err != nil {
+		return SteadyFloor{}, false, err
+	}
+	if tipHdr.Confirmations != 1 || tipHdr.Height != tipHeight || tipHdr.PosFinal == nil {
+		return SteadyFloor{}, false, nil
+	}
+	if tipHdr.AnchorHeight == nil || *tipHdr.AnchorHeight != anchor.Height {
+		return SteadyFloor{}, false, nil
+	}
+	if tipHdr.AnchorStatus == nil || *tipHdr.AnchorStatus != "standing" ||
+		tipHdr.UnresolvedConflict == nil || *tipHdr.UnresolvedConflict ||
+		tipHdr.ChainOperational == nil || !*tipHdr.ChainOperational {
+		return SteadyFloor{}, false, nil
+	}
+	final, present := tipHdr.Verdict()
+	if !present || !final || tipHdr.AnchorDepth == nil || *tipHdr.AnchorDepth < minDepth {
+		return SteadyFloor{}, false, nil
+	}
+	// Cache the immutable tip header link for subsequent IsAncestor walks.
+	if tipHdr.PrevHash != "" {
+		c.headerMu.Lock()
+		if c.headerLinks == nil || len(c.headerLinks) >= maxHeaderLinks {
+			c.headerLinks = make(map[string]headerLink, 1024)
+		}
+		c.headerLinks[tipHash] = headerLink{height: tipHdr.Height, prevHash: tipHdr.PrevHash}
+		c.headerMu.Unlock()
+	}
+	return SteadyFloor{
+		RefHeight:       tipHdr.Height,
+		RefHash:         tipHash,
+		RefAnchorHeight: *tipHdr.AnchorHeight,
+		RefDepth:        *tipHdr.AnchorDepth,
+	}, true, nil
 }
