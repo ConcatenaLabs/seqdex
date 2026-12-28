@@ -1588,20 +1588,21 @@ func runCrossMaker(cfg crossMakerConfig) {
 		}
 	}
 
-	// Advisory receive address for the resting offer, from the node wallet.
-	var recvAddr string
-	if err := seqChain.RPC().Call(&recvAddr, "getnewaddress"); err != nil {
-		fatal("getnewaddress on the Sequentia wallet: %v", err)
+	if err := os.MkdirAll(cfg.stateDir, 0o700); err != nil {
+		fatal("create -xstate-dir %s: %v", cfg.stateDir, err)
+	}
+
+	// Advisory receive address for the resting offer, reused per (chain, wallet)
+	// so supervised requotes do not leak unused keys into the node wallet.
+	recvAddr, err := resolveCrossAdvisoryRecvAddr(seqChain, cfg.stateDir, cfg.seqWallet)
+	if err != nil {
+		fatal("advisory receive address on the Sequentia wallet: %v", err)
 	}
 
 	o := buildCrossOffer(cfg.asset, cfg.side, cfg.assetAmt, cfg.btcAmt, cfg.spendFee, cfg.feeAsset,
 		cfg.expiry, cfg.minAnchor, recvAddr, cfg.makerPubHex, cfg.offerID)
 	if err := offer.SignOffer(o, cfg.makerKey); err != nil {
 		fatal("sign offer: %v", err)
-	}
-
-	if err := os.MkdirAll(cfg.stateDir, 0o700); err != nil {
-		fatal("create -xstate-dir %s: %v", cfg.stateDir, err)
 	}
 	// NOTE: pending-session resume is deliberately NOT done per-maker here. The fleet shares ONE
 	// -xstate-dir, so having every serving maker scan+resume on startup would make 144 makers herd on the
