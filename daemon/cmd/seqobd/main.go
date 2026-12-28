@@ -65,12 +65,21 @@ func env(key, def string) string {
 	return def
 }
 
+// envString defines a string flag whose value, when the flag is not given,
+// comes from the environment variable envKey. The value is never the flag's
+// printed default, so usage text written to logs shows no secret held in it.
+func envString(fs *flag.FlagSet, name, envKey, usage string) *string {
+	p := fs.String(name, "", usage+" (env "+envKey+")")
+	*p = os.Getenv(envKey)
+	return p
+}
+
 func main() {
 	var (
 		listen         = flag.String("listen", env("SEQOB_LISTEN", ":9955"), "HTTP listen address (env SEQOB_LISTEN)")
 		nodeRPC        = flag.String("node-rpc", env("SEQOB_NODE_RPC", ""), "read-only Sequentia node RPC host:port for the covenant chain-watcher (env SEQOB_NODE_RPC; empty disables the watcher)")
-		nodeUser       = flag.String("node-rpc-user", env("SEQOB_NODE_RPC_USER", ""), "node JSON-RPC username / cookie user (env SEQOB_NODE_RPC_USER)")
-		nodePass       = flag.String("node-rpc-pass", env("SEQOB_NODE_RPC_PASS", ""), "node JSON-RPC password / cookie pass (env SEQOB_NODE_RPC_PASS)")
+		nodeUser       = envString(flag.CommandLine, "node-rpc-user", "SEQOB_NODE_RPC_USER", "node JSON-RPC username / cookie user")
+		nodePass       = envString(flag.CommandLine, "node-rpc-pass", "SEQOB_NODE_RPC_PASS", "node JSON-RPC password / cookie pass")
 		watchInterval  = flag.Duration("watch-interval", 5*time.Second, "covenant chain-watcher reconcile interval")
 		sessionTTL     = flag.Duration("session-deadline", 2*time.Minute, "lift session co-sign deadline")
 		xsessionTTL    = flag.Duration("xsession-deadline", 3*time.Hour, "courier deadline for CROSS-CHAIN lift sessions (they span a real parent-chain confirmation; 0 = use -session-deadline)")
