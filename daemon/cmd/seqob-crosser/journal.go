@@ -93,12 +93,15 @@ func (j *Journal) SeedDrift() map[string]int64 {
 }
 
 // StrandedFor reports whether a pair has stranded state (execution stays blocked
-// for that pair until the operator clears it — see -clear-stranded).
+// for that pair until the operator clears it — see -clear-stranded). Pairs are
+// compared canonically so an orientation change across restarts cannot bypass a
+// stranded record.
 func (j *Journal) StrandedFor(pair string) bool {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	want := canonicalPairKey(pair)
 	for _, r := range j.st.Stranded {
-		if r.Pair == pair {
+		if canonicalPairKey(r.Pair) == want {
 			return true
 		}
 	}
