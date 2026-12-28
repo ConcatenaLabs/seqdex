@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -329,15 +330,39 @@ func buildUnion(offersByRelay map[string][]*seqobv1.Offer, base, quote string, n
 	return out
 }
 
+// canonicalPair maps an unordered asset pair to a deterministic [base, quote]
+// orientation: BTC-quoted markets always use BTC as quote (<asset>/BTC), and
+// asset/asset markets order lexicographically so random map order from relay
+// /v1/markets responses never flips pair keys across polls.
+func canonicalPair(a, b string) [2]string {
+	switch {
+	case a == offer.BTCSentinel:
+		return [2]string{b, a}
+	case b == offer.BTCSentinel:
+		return [2]string{a, b}
+	case a <= b:
+		return [2]string{a, b}
+	default:
+		return [2]string{b, a}
+	}
+}
+
+func canonicalPairKey(pair string) string {
+	parts := strings.SplitN(pair, "/", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return pair
+	}
+	c := canonicalPair(parts[0], parts[1])
+	return c[0] + "/" + c[1]
+}
+
 // DiscoverPairs asks every relay for its market list (-auto). Orientation
-// dedupe: if two relays serve the same two assets in opposite orientations, the
-// first-seen orientation wins, preferring the one quoted in BTC (cross/LN books
-// quote the asset in the BTC sentinel, matching the taker CLIs' <asset>/BTC
-// convention).
+// dedupe: every unordered pair maps to one deterministic canonical orientation
+// (preferring <asset>/BTC for BTC markets, lexicographical for asset/asset)
+// and the returned slice is sorted so per-pair state (in-flight guards,
+// backoff, stranded checks, and log deduplication) stays stable across polls.
 func DiscoverPairs(relays []string, logf func(string, ...interface{})) [][2]string {
-	type pk struct{ a, b string }
-	seen := map[pk][2]string{}
-	var order []pk
+	seen := map[[2]string]struct{}{}
 	for _, r := range relays {
 		var ml seqobv1.MarketList
 		if err := getProtoJSON(r+"/v1/markets", &ml); err != nil {
@@ -349,33 +374,18 @@ func DiscoverPairs(relays []string, logf func(string, ...interface{})) [][2]stri
 			if b == "" || q == "" || b == q {
 				continue
 			}
-			key := pk{a: minStr(b, q), b: maxStr(b, q)}
-			cur, ok := seen[key]
-			switch {
-			case !ok:
-				seen[key] = [2]string{b, q}
-				order = append(order, key)
-			case cur[1] != offer.BTCSentinel && q == offer.BTCSentinel:
-				seen[key] = [2]string{b, q} // upgrade to the BTC-quoted orientation
-			}
+			seen[canonicalPair(b, q)] = struct{}{}
 		}
 	}
-	out := make([][2]string, 0, len(order))
-	for _, k := range order {
-		out = append(out, seen[k])
+	out := make([][2]string, 0, len(seen))
+	for k := range seen {
+		out = append(out, k)
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i][0] != out[j][0] {
+			return out[i][0] < out[j][0]
+		}
+		return out[i][1] < out[j][1]
+	})
 	return out
-}
-
-func minStr(a, b string) string {
-	if a < b {
-		return a
-	}
-	return b
-}
-func maxStr(a, b string) string {
-	if a < b {
-		return b
-	}
-	return a
 }

@@ -2,11 +2,15 @@ package main
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
+	"google.golang.org/protobuf/encoding/protojson"
 
 	seqobv1 "github.com/aejkcs50/seqdex/daemon/api-spec/protobuf/gen/seqob/v1"
 	"github.com/aejkcs50/seqdex/daemon/internal/seqob/offer"
@@ -282,5 +286,123 @@ func TestPruneIdlePairStatesPreservesBackoffAndFailureStreak(t *testing.T) {
 		if _, ok := states[keep]; !ok {
 			t.Fatalf("pair %q should be preserved", keep)
 		}
+	}
+}
+
+func TestDiscoverPairsDeterministicAcrossRelayOrdering(t *testing.T) {
+	serveMarkets := func(pairs [][2]string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ml := &seqobv1.MarketList{}
+			for _, p := range pairs {
+				ml.Markets = append(ml.Markets, &seqobv1.Market{
+					Pair: &seqobv1.AssetPair{BaseAsset: p[0], QuoteAsset: p[1]},
+				})
+			}
+			b, err := protojson.Marshal(ml)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write(b)
+		}))
+	}
+
+	s1 := serveMarkets([][2]string{
+		{"zzzz", "aaaa"},
+		{"aaaa", "zzzz"},
+		{offer.BTCSentinel, "bbbb"},
+		{"cccc", offer.BTCSentinel},
+	})
+	defer s1.Close()
+
+	s2 := serveMarkets([][2]string{
+		{"cccc", offer.BTCSentinel},
+		{"bbbb", offer.BTCSentinel},
+		{"aaaa", "zzzz"},
+		{"zzzz", "aaaa"},
+	})
+	defer s2.Close()
+
+	got1 := DiscoverPairs([]string{s1.URL}, func(string, ...interface{}) {})
+	got2 := DiscoverPairs([]string{s2.URL}, func(string, ...interface{}) {})
+	want := [][2]string{
+		{"aaaa", "zzzz"},
+		{"bbbb", offer.BTCSentinel},
+		{"cccc", offer.BTCSentinel},
+	}
+	if len(got1) != len(want) || len(got2) != len(want) {
+		t.Fatalf("got1=%v got2=%v want=%v", got1, got2, want)
+	}
+	for i := range want {
+		if got1[i] != want[i] || got2[i] != want[i] {
+			t.Fatalf("index %d: got1=%v got2=%v want=%v", i, got1, got2, want)
+		}
+	}
+}
+
+func TestJournalStrandedForMatchesOppositeOrientation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal.json")
+	j, _, err := OpenJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Begin("zzzz/aaaa", &ExecRecord{Pair: "zzzz/aaaa", StartedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	// Reopen to promote in-flight record into Stranded.
+	j2, stranded, err := OpenJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stranded) != 1 {
+		t.Fatalf("expected 1 stranded record, got %d", len(stranded))
+	}
+	if !j2.StrandedFor("aaaa/zzzz") || !j2.StrandedFor("zzzz/aaaa") {
+		t.Fatal("StrandedFor should match both orientations of the stranded pair")
+	}
+	if j2.StrandedFor("aaaa/bbbb") {
+		t.Fatal("StrandedFor matched unrelated pair")
+	}
+}
+
+func TestCanonicalPairKeyAndReverseListedCrossDetection(t *testing.T) {
+	if got := canonicalPairKey(offer.BTCSentinel + "/assetA"); got != "assetA/"+offer.BTCSentinel {
+		t.Fatalf("BTC-base canonical key = %q", got)
+	}
+	if got := canonicalPairKey("assetA/" + offer.BTCSentinel); got != "assetA/"+offer.BTCSentinel {
+		t.Fatalf("BTC-quote canonical key = %q", got)
+	}
+	if got := canonicalPairKey("malformed"); got != "malformed" {
+		t.Fatalf("malformed canonical key = %q", got)
+	}
+
+	// Relay only advertises and serves orders on the reverse orientation zzzz/aaaa.
+	askRev := signOffer(mkOffer(FamPureLN, SideAsk, "zzzz", "aaaa", 100, 45)) // sells 100 zzzz for 45 aaaa -> canonical BID for 45 aaaa paying 100 zzzz
+	bidRev := signOffer(mkOffer(FamPureLN, SideBid, "zzzz", "aaaa", 100, 50)) // buys 100 zzzz for 50 aaaa -> canonical ASK for 50 aaaa wanting 100 zzzz
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/markets":
+			b, _ := protojson.Marshal(&seqobv1.MarketList{
+				Markets: []*seqobv1.Market{{Pair: &seqobv1.AssetPair{BaseAsset: "zzzz", QuoteAsset: "aaaa"}}},
+			})
+			_, _ = w.Write(b)
+		case "/v1/market/zzzz/aaaa/orderbook":
+			b, _ := protojson.Marshal(&seqobv1.PublicBook{Offers: []*seqobv1.Offer{askRev, bidRev}})
+			_, _ = w.Write(b)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	pairs := DiscoverPairs([]string{srv.URL}, func(string, ...interface{}) {})
+	if len(pairs) != 1 || pairs[0] != [2]string{"aaaa", "zzzz"} {
+		t.Fatalf("discovered pairs = %v, want [[aaaa zzzz]]", pairs)
+	}
+	raw, statuses := FetchPairOffers([]string{srv.URL}, pairs[0][0], pairs[0][1], func(string, ...interface{}) {})
+	union := ApplyStatuses(BuildUnion(raw, pairs[0][0], pairs[0][1], time.Now(), time.Minute, func(string, ...interface{}) {}), statuses)
+	d := Detect(union, execAll, gateOff())
+	if d.Plan == nil {
+		t.Fatalf("expected cross on canonical orientation from reverse-listed market, got skip=%q", d.Skip)
 	}
 }
