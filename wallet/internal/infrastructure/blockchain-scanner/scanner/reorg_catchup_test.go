@@ -774,7 +774,7 @@ func TestTransientRPCErrorDuringWalkbackFailsClosed(t *testing.T) {
 		close(ch)
 		// Verify neither 5000-height request had its StartHeight rewritten before the error.
 		var found8, found9 bool
-		for _, r := range s.requestsQueue.requests {
+		for _, r := range s.requestsQueue.allRequests() {
 			if string(r.Item.Bytes()) == string(script(8)) {
 				found8 = true
 				if r.StartHeight != 5000 || r.LastBlockHash == nil || !r.LastBlockHash.IsEqual(staleAt(4999)) {

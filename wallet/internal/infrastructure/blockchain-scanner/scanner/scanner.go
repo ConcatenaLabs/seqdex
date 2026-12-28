@@ -1423,9 +1423,15 @@ func (s *scannerService) scanOne(
 	// scannedHashes until it reaches and reconciles with those higher watches.
 	behindFrontier := s.requestsQueue.hasRequestAbove(*nextHeight)
 
-	itemsBytes := make([][]byte, len(*nextBatch))
-	for i, req := range *nextBatch {
-		itemsBytes[i] = req.Item.Bytes()
+	itemsBytes := make([][]byte, 0, len(*nextBatch))
+	seenItems := make(map[string]struct{}, len(*nextBatch))
+	for _, req := range *nextBatch {
+		b := req.Item.Bytes()
+		if _, dup := seenItems[string(b)]; dup {
+			continue
+		}
+		seenItems[string(b)] = struct{}{}
+		itemsBytes = append(itemsBytes, b)
 	}
 
 	// get the block hash for height
@@ -1555,6 +1561,11 @@ func (s *scannerService) blockFilterMatches(ctx context.Context, items [][]byte,
 	return matched, nil
 }
 
+type spentOutpoint struct {
+	hash  [chainhash.HashSize]byte
+	index uint32
+}
+
 func (s *scannerService) extractBlockMatches(blockHash *chainhash.Hash, requests []*ScanRequest) ([]Report, []*ScanRequest, error) {
 	block, err := s.blockService.GetBlock(blockHash)
 	if err != nil {
@@ -1566,25 +1577,111 @@ func (s *scannerService) extractBlockMatches(blockHash *chainhash.Hash, requests
 	}
 
 	results := make([]Report, 0)
-
 	remainRequests := make([]*ScanRequest, 0)
+	txs := block.TransactionsData.Transactions
+	if len(txs) == 0 {
+		remainRequests = append(remainRequests, requests...)
+		return results, remainRequests, nil
+	}
+
+	var needOutpoint, needScript bool
+	for _, req := range requests {
+		switch item := req.Item.(type) {
+		case *SpentWatchItem:
+			if item != nil && item.hash != nil {
+				needOutpoint = true
+			}
+		case *UnspentWatchItem:
+			if item != nil {
+				needScript = true
+			}
+		}
+		if needOutpoint && needScript {
+			break
+		}
+	}
+
+	var txsByOutpoint map[spentOutpoint][]*transaction.Transaction
+	if needOutpoint {
+		txsByOutpoint = make(map[spentOutpoint][]*transaction.Transaction)
+	}
+	var txsByScript map[string][]*transaction.Transaction
+	if needScript {
+		txsByScript = make(map[string][]*transaction.Transaction)
+	}
+	if needOutpoint || needScript {
+		for _, tx := range txs {
+			if needOutpoint {
+				for _, txInput := range tx.Inputs {
+					if len(txInput.Hash) != chainhash.HashSize {
+						continue
+					}
+					var key spentOutpoint
+					copy(key.hash[:], txInput.Hash)
+					key.index = txInput.Index
+					list := txsByOutpoint[key]
+					if len(list) == 0 || list[len(list)-1] != tx {
+						txsByOutpoint[key] = append(list, tx)
+					}
+				}
+			}
+			if needScript {
+				for _, txOutput := range tx.Outputs {
+					scriptKey := string(txOutput.Script)
+					list := txsByScript[scriptKey]
+					if len(list) == 0 || list[len(list)-1] != tx {
+						txsByScript[scriptKey] = append(list, tx)
+					}
+				}
+			}
+		}
+	}
 
 	for _, req := range requests {
-		reqMatchedAtLeastOneTime := false
-		for _, tx := range block.TransactionsData.Transactions {
-			if req.Item.Match(tx) {
-				reqMatchedAtLeastOneTime = true
-				results = append(results, Report{
-					Transaction: tx,
-					BlockHash:   blockHash,
-					BlockHeight: block.Header.Height,
-					Request:     req,
-				})
+		var matchedTxs []*transaction.Transaction
+		switch item := req.Item.(type) {
+		case *SpentWatchItem:
+			if item != nil && item.hash != nil {
+				var key spentOutpoint
+				copy(key.hash[:], item.hash[:])
+				key.index = item.index
+				matchedTxs = txsByOutpoint[key]
+			} else {
+				for _, tx := range txs {
+					if req.Item.Match(tx) {
+						matchedTxs = append(matchedTxs, tx)
+					}
+				}
+			}
+		case *UnspentWatchItem:
+			if item != nil {
+				matchedTxs = txsByScript[string(item.outputScript)]
+			} else {
+				for _, tx := range txs {
+					if req.Item.Match(tx) {
+						matchedTxs = append(matchedTxs, tx)
+					}
+				}
+			}
+		default:
+			for _, tx := range txs {
+				if req.Item.Match(tx) {
+					matchedTxs = append(matchedTxs, tx)
+				}
 			}
 		}
 
-		if !reqMatchedAtLeastOneTime {
+		if len(matchedTxs) == 0 {
 			remainRequests = append(remainRequests, req)
+			continue
+		}
+		for _, tx := range matchedTxs {
+			results = append(results, Report{
+				Transaction: tx,
+				BlockHash:   blockHash,
+				BlockHeight: block.Header.Height,
+				Request:     req,
+			})
 		}
 	}
 
