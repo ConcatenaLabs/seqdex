@@ -46,6 +46,7 @@ import (
 	"github.com/aejkcs50/seqdex/daemon/internal/seqob/offer"
 	"github.com/aejkcs50/seqdex/daemon/pkg/seqnet"
 	"github.com/aejkcs50/seqdex/daemon/pkg/swap"
+	"github.com/aejkcs50/seqdex/daemon/pkg/paylock"
 	"github.com/aejkcs50/seqdex/daemon/pkg/xchain"
 )
 
@@ -202,6 +203,10 @@ func main() {
 	allowZeroConf := flag.Bool("allow-zero-conf", false, "cross only: allow -min-btc-conf 0, accepting the counterparty BTC leg from the mempool. Set only for a trusted, configured LSP that already holds the other leg.")
 	spendFee := flag.Uint64("spend-fee", 1000, "cross: HTLC spend fee target in native sats (converted per-asset via the fee market)")
 	btcFeeRate := flag.Float64("btc-fee-rate", 0, "cross: the least sat/vB a BTC HTLC funding, claim or refund pays; it pays the live going rate, never under this (0: the chain's floor)")
+	payLockBin := flag.String("pay-lock-bin", "", "cross: SWK's paylock command; with -pay-lock-service, takers that ask for it settle with the payment lock instead of hash locks")
+	payLockService := flag.String("pay-lock-service", "", "cross: URL of the completion service that finishes a paid swap (paylock serve)")
+	payLockTokenFile := flag.String("pay-lock-service-token-file", "", "cross: file with the completion service's token")
+	payLockMargin := flag.Uint("pay-lock-margin", 0, "cross: Bitcoin blocks a payment-lock buyer has to confirm its payment (0: paylock's default, 6)")
 	xstateDir := flag.String("xstate-dir", "xmaker-sessions", "cross: directory for per-lift session state (keys/legs; the recovery material)")
 	resume := flag.Bool("resume", false, "instead of serving, finish every non-terminal session in -xstate-dir (post-restart on-chain claim/refund: cross, submarine, submarine-reverse, subasset, subasset-sell, gated) and exit; pass -maker-priv for sub-asset BUY claims. With -mode restricted, finish saved restricted swaps and DvP trades (with -quote-asset, resume DvP trades without -btc-rpc): claim BTC/assets, refund expired locks, or respend unmined DvP paying coins after their wait; exits non-zero while something is still owed")
 	lnSocket := flag.String("ln-socket", "", "lightning/pureln: the maker's SeqLN-on-Bitcoin lightning-rpc unix socket (BTC leg; required for -mode lightning and -mode pureln)")
@@ -249,6 +254,14 @@ func main() {
 		// per session. Only a key given explicitly is used here, never a generated one.
 		if *makerPriv != "" {
 			resumeIdentity = loadOrGenKey(*makerPriv)
+		}
+		if plc := (payLockConfig{bin: *payLockBin, service: *payLockService, tokenFile: *payLockTokenFile}); plc.enabled() {
+			payLocks := make(chan struct{})
+			go func() {
+				defer close(payLocks)
+				resumePayLocksFromFlags(plc, *xstateDir, *btcRPCURL, *btcWallet, *btcChainName, *xseqRPCURL, *xseqWallet, *spendFee, *btcFeeRate)
+			}()
+			defer func() { <-payLocks }()
 		}
 		resumeCrossSessions(*xstateDir, *btcRPCURL, *btcWallet, *btcChainName, *xseqRPCURL, *xseqWallet, *spendFee, *btcFeeRate, *lnSocket)
 		return
@@ -427,6 +440,8 @@ func main() {
 			minBTCConf: *minBTCConf, allowZeroConf: *allowZeroConf, spendFee: *spendFee, stateDir: *xstateDir,
 			btcFeeRate: *btcFeeRate,
 			requote:    *requote,
+			payLock: payLockConfig{bin: *payLockBin, service: *payLockService, tokenFile: *payLockTokenFile,
+				margin: uint32(*payLockMargin)},
 		})
 		return
 	}
@@ -1530,6 +1545,7 @@ type crossMakerConfig struct {
 	stateDir      string
 	btcFeeRate    float64
 	requote       bool
+	payLock       payLockConfig
 }
 
 // runCrossMaker posts a cross-chain offer and serves forward lifts with the
@@ -1620,7 +1636,13 @@ func runCrossMaker(cfg crossMakerConfig) {
 		cfg.assetAmt, cfg.asset, cfg.btcAmt, cfg.btcDelta, cfg.seqDelta, cfg.minBTCConf)
 	fmt.Printf("  taker lifts with: seqob-cli xlift -offer-id %s -maker-pubkey %s\n", o.GetOfferId(), cfg.makerPubHex)
 
-	serveCross(ws, wsURL, o, cfg, btcChain, seqChain)
+	var payLock *paylock.Wallet
+	if cfg.payLock.enabled() {
+		if payLock, err = cfg.payLock.wallet(cfg.btcRPCURL, cfg.seqRPCURL, btcChain, seqChain, cfg.spendFee); err != nil {
+			fatal("payment lock: %v", err)
+		}
+	}
+	serveCross(ws, wsURL, o, cfg, btcChain, seqChain, payLock)
 }
 
 // crossWS holds the (re)dialable relay connection: cross sessions run for many
@@ -1686,7 +1708,7 @@ func (w *crossWS) redialLoop(wsURL string, o *seqobv1.Offer) {
 // for cross offers, so serving further lifts would oversell the signed size at
 // a stale price; restart the maker to re-quote).
 func serveCross(ws *crossWS, wsURL string, o *seqobv1.Offer, cfg crossMakerConfig,
-	btcChain *xchain.BitcoinChain, seqChain *xchain.Chain) {
+	btcChain *xchain.BitcoinChain, seqChain *xchain.Chain, payLock *paylock.Wallet) {
 	var mu sync.Mutex
 	inboxes := make(map[string]chan []byte)
 	inFlight := 0
@@ -1961,6 +1983,35 @@ func serveCross(ws *crossWS, wsURL string, o *seqobv1.Offer, cfg crossMakerConfi
 					}
 					requoteExitIfPending(idle)
 				}()
+				var courier <-chan []byte = in
+				if payLock != nil {
+					first, req, err := client.ReadTermsRequest(cr, in, 25*time.Second)
+					if err != nil {
+						logf("no terms request: %v", err)
+						return
+					}
+					if req.PayLock != nil {
+						st, handled, err := servePayLock(payLock, cfg.stateDir, sid, reverse, client.PayLockParams{
+							Crypter: cr, Asset: o.GetPair().GetBaseAsset(), Atoms: sliceSeq, Sats: sliceBtc,
+							BtcTip: btcChain.BlockCount, Log: logf}, req, in, send)
+						if handled {
+							if err != nil {
+								logf("payment-lock lift ended: %v", err)
+							}
+							if st != nil && (st.Status == client.PayLockPaid || st.Status == client.PayLockDone) && err == nil {
+								settled, settleTxid = true, st.ClaimTxid
+								if settleTxid == "" {
+									settleTxid = st.Lock.Txid
+								}
+								filledSeq, filledBtc = sliceSeq, sliceBtc
+								logf("PAYMENT-LOCK SWAP SETTLED: %d atoms for %d sats, lock %s", sliceSeq, sliceBtc, st.Lock.Txid)
+							}
+							return
+						}
+						logf("%v; serving the hash lock", err)
+					}
+					courier = client.Replay(first, in)
+				}
 				if reverse {
 					// BUY: the maker holds the secret and funds the BTC leg first.
 					p := client.MakerReverseParams{
@@ -1974,7 +2025,7 @@ func serveCross(ws *crossWS, wsURL string, o *seqobv1.Offer, cfg crossMakerConfi
 						MinBTCConf: cfg.minBTCConf, AllowZeroConf: cfg.allowZeroConf, SpendFeeSats: cfg.spendFee, Log: logf,
 						OnUpdate: func(r *client.MakerReverseResult) { persistXSessionReverse(cfg.stateDir, sid, o.GetOfferId(), r) },
 					}
-					res, err := client.RunMakerReverse(p, in, send)
+					res, err := client.RunMakerReverse(p, courier, send)
 					if err != nil {
 						fmt.Printf("session %s: reverse cross lift ended: %v\n", sid, err)
 						if res != nil && res.BtcRefundTx != "" {
@@ -1998,7 +2049,7 @@ func serveCross(ws *crossWS, wsURL string, o *seqobv1.Offer, cfg crossMakerConfi
 					MinBTCConf: cfg.minBTCConf, AllowZeroConf: cfg.allowZeroConf, SpendFeeSats: cfg.spendFee, Log: logf,
 					OnUpdate: func(r *client.MakerForwardResult) { persistXSession(cfg.stateDir, sid, o.GetOfferId(), r) },
 				}
-				res, err := client.RunMakerForward(p, in, send)
+				res, err := client.RunMakerForward(p, courier, send)
 				if err != nil {
 					fmt.Printf("session %s: cross lift ended: %v\n", sid, err)
 					if res != nil && res.SeqRefundTx != "" {
