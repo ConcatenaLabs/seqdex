@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"sync"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protojson"
@@ -129,11 +130,157 @@ func ApplyStatuses(union []*NormOrder, statuses map[string]*seqobv1.OrderStatus)
 	return out
 }
 
+const (
+	defaultMaxTrackedUnknownOffers = 4096
+	defaultUnknownSummaryInterval  = 5 * time.Minute
+	defaultUnknownOfferTTL         = 10 * time.Minute
+)
+
+// unknownFamilyTracker deduplicates "unknown settlement family" drop logs so
+// each unrecognized offer is logged once when first seen and repeated drops on
+// subsequent polls are counted into a periodic summary. Entries are keyed by
+// offer identity (maker:id) per pair and evicted after a grace TTL so transient
+// relay outages do not re-trigger bursts while long-lived memory stays bounded.
+type unknownFamilyTracker struct {
+	mu           sync.Mutex
+	byPair       map[string]map[string]time.Time
+	totalTracked int
+	maxTracked   int
+	ttl          time.Duration
+	nextExpiry   time.Time
+	suppressed   uint64
+	overflow     uint64
+	windowStart  time.Time
+	summaryEvery time.Duration
+}
+
+func newUnknownFamilyTracker(maxTracked int, summaryEvery, ttl time.Duration) *unknownFamilyTracker {
+	if maxTracked <= 0 {
+		maxTracked = defaultMaxTrackedUnknownOffers
+	}
+	if summaryEvery <= 0 {
+		summaryEvery = defaultUnknownSummaryInterval
+	}
+	if ttl <= 0 {
+		ttl = defaultUnknownOfferTTL
+	}
+	return &unknownFamilyTracker{
+		byPair:       map[string]map[string]time.Time{},
+		maxTracked:   maxTracked,
+		ttl:          ttl,
+		summaryEvery: summaryEvery,
+	}
+}
+
+func (t *unknownFamilyTracker) sweepExpiredLocked(now time.Time) {
+	var earliest time.Time
+	for pairKey, pairSet := range t.byPair {
+		for offerKey, lastSeen := range pairSet {
+			exp := lastSeen.Add(t.ttl)
+			if !now.Before(exp) {
+				delete(pairSet, offerKey)
+				t.totalTracked--
+				continue
+			}
+			if earliest.IsZero() || exp.Before(earliest) {
+				earliest = exp
+			}
+		}
+		if len(pairSet) == 0 {
+			delete(t.byPair, pairKey)
+		}
+	}
+	t.nextExpiry = earliest
+}
+
+func (t *unknownFamilyTracker) observe(pairKey, relay, offerKey string, now time.Time, logf func(string, ...interface{})) {
+	t.mu.Lock()
+	pairSet := t.byPair[pairKey]
+	if _, ok := pairSet[offerKey]; ok {
+		pairSet[offerKey] = now
+		if t.suppressed == 0 && t.overflow == 0 {
+			t.windowStart = now
+		}
+		t.suppressed++
+		t.mu.Unlock()
+		return
+	}
+	if t.totalTracked >= t.maxTracked && !t.nextExpiry.IsZero() && !now.Before(t.nextExpiry) {
+		// Evict expired entries once the earliest tracked entry has aged out.
+		t.sweepExpiredLocked(now)
+		pairSet = t.byPair[pairKey]
+	}
+	if t.totalTracked >= t.maxTracked {
+		if t.suppressed == 0 && t.overflow == 0 {
+			t.windowStart = now
+		}
+		t.overflow++
+		t.mu.Unlock()
+		return
+	}
+	if pairSet == nil {
+		pairSet = map[string]time.Time{}
+		t.byPair[pairKey] = pairSet
+	}
+	pairSet[offerKey] = now
+	t.totalTracked++
+	if exp := now.Add(t.ttl); t.nextExpiry.IsZero() || exp.Before(t.nextExpiry) {
+		t.nextExpiry = exp
+	}
+	t.mu.Unlock()
+
+	logf("drop offer %s from %s: unknown settlement family", offerKey, relay)
+}
+
+func (t *unknownFamilyTracker) pruneExpired(now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.nextExpiry.IsZero() && !now.Before(t.nextExpiry) {
+		t.sweepExpiredLocked(now)
+	}
+}
+
+func (t *unknownFamilyTracker) maybeLogSummary(now time.Time, logf func(string, ...interface{})) {
+	t.mu.Lock()
+	if t.suppressed == 0 && t.overflow == 0 {
+		t.mu.Unlock()
+		return
+	}
+	if t.windowStart.IsZero() {
+		t.windowStart = now
+		t.mu.Unlock()
+		return
+	}
+	if now.Sub(t.windowStart) < t.summaryEvery {
+		t.mu.Unlock()
+		return
+	}
+	sup := t.suppressed
+	ovf := t.overflow
+	active := t.totalTracked
+	t.suppressed = 0
+	t.overflow = 0
+	t.windowStart = time.Time{}
+	t.mu.Unlock()
+
+	if ovf > 0 {
+		logf("unknown settlement family: %d active offer(s), %d repeat drop(s) suppressed, %d untracked drop(s) over cap", active, sup, ovf)
+		return
+	}
+	logf("unknown settlement family: %d active offer(s), %d repeat drop(s) suppressed", active, sup)
+}
+
 // BuildUnion normalizes, verifies, filters and dedupes one pair's raw offers
 // into the union book. minTTL drops offers expiring too soon to settle a leg
 // against. Pure given its inputs (now injected) — unit-tested.
 func BuildUnion(offersByRelay map[string][]*seqobv1.Offer, base, quote string, now time.Time, minTTL time.Duration, logf func(string, ...interface{})) []*NormOrder {
+	return buildUnion(offersByRelay, base, quote, now, minTTL, logf, nil)
+}
+
+func buildUnion(offersByRelay map[string][]*seqobv1.Offer, base, quote string, now time.Time, minTTL time.Duration, logf func(string, ...interface{}), unknownTracker *unknownFamilyTracker) []*NormOrder {
 	seen := map[string]bool{}
+	seenUnknown := map[string]bool{}
+	pairKey := base + "/" + quote
 	var out []*NormOrder
 	// Deterministic relay iteration so dedupe keeps a stable representative.
 	relays := make([]string, 0, len(offersByRelay))
@@ -158,7 +305,19 @@ func BuildUnion(offersByRelay map[string][]*seqobv1.Offer, base, quote string, n
 			}
 			n, why := Normalize(o, relay, base, quote)
 			if n == nil {
-				if why != "not this pair" {
+				switch why {
+				case "not this pair", "unsupported settlement family":
+				case "unknown settlement family":
+					if seenUnknown[key] {
+						continue
+					}
+					seenUnknown[key] = true
+					if unknownTracker != nil {
+						unknownTracker.observe(pairKey, relay, key, now, logf)
+					} else {
+						logf("drop offer %s from %s: %s", key, relay, why)
+					}
+				default:
 					logf("drop offer %s from %s: %s", key, relay, why)
 				}
 				continue

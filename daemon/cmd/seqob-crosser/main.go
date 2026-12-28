@@ -37,6 +37,7 @@ type pairState struct {
 	inFlight     bool
 	failStreak   int
 	backoffUntil time.Time
+	lastSkip     string
 }
 
 func main() {
@@ -75,6 +76,7 @@ func main() {
 	maxBackoff := flag.Duration("max-backoff", 30*time.Minute, "cap on the per-pair failure backoff")
 	clearStranded := flag.Bool("clear-stranded", false, "drop the journal's stranded records (AFTER resuming/refunding their driver state files) and exit")
 	logToStderr := flag.Bool("logtostderr", true, "log to stderr (the fleet idiom); false = stdout")
+	logNoCross := flag.Bool("log-no-cross", false, "log non-crossing detections on every poll (default: log only when a market's skip state changes)")
 	takeFlag := flag.String("take", "", `one trade and exit: "BASEHEX/QUOTEHEX" (quote may be "BTC"); prints one JSON line (take.go)`)
 	takeSide := flag.String("take-side", "buy", "with -take: buy (take the best ask) or sell (take the best bid)")
 	takeAmount := flag.Uint64("take-amount", 0, "with -take: about this many base atoms (the one offer taken may make it up to twice that, or less)")
@@ -169,6 +171,7 @@ func main() {
 
 	var mu sync.Mutex
 	states := map[string]*pairState{}
+	unknownDrops := newUnknownFamilyTracker(defaultMaxTrackedUnknownOffers, defaultUnknownSummaryInterval, defaultUnknownOfferTTL)
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
@@ -191,9 +194,11 @@ func main() {
 				pairs = fresh
 			}
 		}
+		activePairs := make(map[string]struct{}, len(pairs))
 		for _, p := range pairs {
 			base, quote := p[0], p[1]
 			pairKey := base + "/" + quote
+			activePairs[pairKey] = struct{}{}
 
 			mu.Lock()
 			st := states[pairKey]
@@ -208,12 +213,17 @@ func main() {
 			}
 
 			raw, statuses := FetchPairOffers(relays, base, quote, logf)
-			union := ApplyStatuses(BuildUnion(raw, base, quote, time.Now(), *minTTL, logf), statuses)
+			union := ApplyStatuses(buildUnion(raw, base, quote, time.Now(), *minTTL, logf, unknownDrops), statuses)
 			if len(union) == 0 {
 				continue
 			}
 			d := Detect(union, caps.Executable, gate)
-			logDetection(logf, pairKey, d)
+			mu.Lock()
+			emitDetection := shouldLogDetection(st, d, *logNoCross)
+			mu.Unlock()
+			if emitDetection {
+				logDetection(logf, pairKey, d)
+			}
 			if d.Plan == nil {
 				continue
 			}
@@ -252,6 +262,12 @@ func main() {
 				mu.Unlock()
 			}(pairKey, plan, st)
 		}
+		now := time.Now()
+		unknownDrops.pruneExpired(now)
+		unknownDrops.maybeLogSummary(now, logf)
+		mu.Lock()
+		pruneIdlePairStates(states, activePairs, now)
+		mu.Unlock()
 		select {
 		case <-ticker.C:
 		case sig := <-stop:
@@ -259,6 +275,37 @@ func main() {
 			return
 		}
 	}
+}
+
+func pruneIdlePairStates(states map[string]*pairState, activePairs map[string]struct{}, now time.Time) {
+	for k, st := range states {
+		if _, ok := activePairs[k]; !ok && !st.inFlight && st.failStreak == 0 && !now.Before(st.backoffUntil) {
+			delete(states, k)
+		}
+	}
+}
+
+// skipStateKey strips volatile counts and numeric details from Detection.Skip
+// so steady-state non-crossing markets log only when the skip category changes.
+func skipStateKey(skip string) string {
+	if i := strings.IndexByte(skip, ':'); i >= 0 {
+		skip = skip[:i]
+	}
+	if i := strings.Index(skip, " ("); i >= 0 {
+		skip = skip[:i]
+	}
+	return strings.TrimSpace(skip)
+}
+
+func shouldLogDetection(st *pairState, d Detection, logNoCross bool) bool {
+	if d.Plan != nil {
+		st.lastSkip = ""
+		return true
+	}
+	key := skipStateKey(d.Skip)
+	changed := st.lastSkip != key
+	st.lastSkip = key
+	return logNoCross || changed
 }
 
 func logDetection(logf func(string, ...interface{}), pair string, d Detection) {

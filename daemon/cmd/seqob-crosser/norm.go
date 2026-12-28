@@ -260,10 +260,22 @@ func classifyFamily(o *seqobv1.Offer) Family {
 			return FamSubmarine
 		}
 	default:
-		// A Simplicity covenant order (SimplicityCovenantTerms) lands here: the
-		// crosser's executor fills tapscript covenants only, so it skips one.
 		return FamUnknown
 	}
+}
+
+// isUnsupportedKnownSettlement reports whether the offer uses a known protobuf
+// settlement variant that seqob-crosser intentionally does not execute (for
+// example resting leaves, pools, Simplicity covenants, round orders, or
+// restricted/gated orders). The relay serves these on shared markets; skipping
+// them is routine rather than an unknown-protocol anomaly.
+func isUnsupportedKnownSettlement(o *seqobv1.Offer) bool {
+	return o.GetSimplicityCovenant() != nil ||
+		o.GetRestingLeaf() != nil ||
+		o.GetPool() != nil ||
+		o.GetRoundOrder() != nil ||
+		o.GetRestricted() != nil ||
+		o.GetGatedOrder() != nil
 }
 
 // makerSells reports whether the offer's MAKER gives up the canonical base
@@ -296,6 +308,9 @@ func Normalize(o *seqobv1.Offer, relay, base, quote string) (*NormOrder, string)
 	}
 	fam := classifyFamily(o)
 	if fam == FamUnknown {
+		if isUnsupportedKnownSettlement(o) {
+			return nil, "unsupported settlement family"
+		}
 		return nil, "unknown settlement family"
 	}
 
