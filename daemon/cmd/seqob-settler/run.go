@@ -40,8 +40,8 @@ func runSettler(args []string) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	relay := fs.String("relay", env("SEQOB_RELAY", "http://127.0.0.1:9955"), "relay base URL (env SEQOB_RELAY)")
 	nodeRPC := fs.String("node-rpc", env("SEQOB_NODE_RPC", ""), "Sequentia node RPC host:port (env SEQOB_NODE_RPC)")
-	nodeUser := fs.String("node-rpc-user", env("SEQOB_NODE_RPC_USER", ""), "node JSON-RPC user (env SEQOB_NODE_RPC_USER)")
-	nodePass := fs.String("node-rpc-pass", env("SEQOB_NODE_RPC_PASS", ""), "node JSON-RPC pass (env SEQOB_NODE_RPC_PASS)")
+	nodeUser := envString(fs, "node-rpc-user", "SEQOB_NODE_RPC_USER", "node JSON-RPC user")
+	nodePass := envString(fs, "node-rpc-pass", "SEQOB_NODE_RPC_PASS", "node JSON-RPC pass")
 	feeWallet := fs.String("fee-wallet", env("SEQOB_SETTLER_WALLET", ""), "node wallet holding the settler's bitcoin for fee+gap (env SEQOB_SETTLER_WALLET)")
 	gapValue := fs.Uint64("gap-value", 10000, "atoms for each full-fill bitcoin gap output (settler-owned, returned to the settler)")
 	feeAtoms := fs.Uint64("fee", 5000, "explicit network fee per joint tx, in atoms of the fee asset (raise if the node rejects for low fee)")
@@ -525,6 +525,15 @@ func env(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// envString defines a string flag whose value, when the flag is not given,
+// comes from the environment variable envKey. The value is never the flag's
+// printed default, so usage text written to logs shows no secret held in it.
+func envString(fs *flag.FlagSet, name, envKey, usage string) *string {
+	p := fs.String(name, "", usage+" (env "+envKey+")")
+	*p = os.Getenv(envKey)
+	return p
 }
 
 // splitHostPort parses "host:port" into (host, port).
