@@ -1,13 +1,33 @@
 package scanner
 
 import (
+	"sort"
 	"sync"
 
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 )
 
+type heightBucket struct {
+	reqs       []*ScanRequest
+	hashCounts map[chainhash.Hash]int
+}
+
+func newHeightBucket() *heightBucket {
+	return &heightBucket{
+		hashCounts: make(map[chainhash.Hash]int),
+	}
+}
+
+func (b *heightBucket) add(req *ScanRequest) {
+	b.reqs = append(b.reqs, req)
+	if req.LastBlockHash != nil {
+		b.hashCounts[*req.LastBlockHash]++
+	}
+}
+
 type scanRequestQueue struct {
-	requests     []*ScanRequest
+	byHeight     map[uint32]*heightBucket
+	total        int
 	inFlight     uint32
 	inFlightHash *chainhash.Hash
 	reconciling  bool
@@ -17,10 +37,30 @@ type scanRequestQueue struct {
 
 func newScanRequestQueue() *scanRequestQueue {
 	q := &scanRequestQueue{
-		requests: make([]*ScanRequest, 0),
+		byHeight: make(map[uint32]*heightBucket),
 	}
 	q.cond = sync.NewCond(&q.mu)
 	return q
+}
+
+func (queue *scanRequestQueue) insertLocked(req *ScanRequest) {
+	b := queue.byHeight[req.StartHeight]
+	if b == nil {
+		b = newHeightBucket()
+		queue.byHeight[req.StartHeight] = b
+	}
+	b.add(req)
+	queue.total++
+}
+
+func (queue *scanRequestQueue) allRequests() []*ScanRequest {
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
+	out := make([]*ScanRequest, 0, queue.total)
+	for _, b := range queue.byHeight {
+		out = append(out, b.reqs...)
+	}
+	return out
 }
 
 func (queue *scanRequestQueue) dequeueAtHeight(height uint32) []*ScanRequest {
@@ -36,25 +76,26 @@ func (queue *scanRequestQueue) dequeueAtHeightForReconcile(height uint32, lastHa
 	queue.mu.Lock()
 	defer queue.mu.Unlock()
 
-	var selected []*ScanRequest // requests starting at height
-	var remain []*ScanRequest   // remaining requests
-	var hasConflict bool
+	b := queue.byHeight[height]
+	if b == nil {
+		return nil, false
+	}
+	delete(queue.byHeight, height)
+	queue.total -= len(b.reqs)
 
-	for _, req := range queue.requests {
-		if req.StartHeight == height {
-			selected = append(selected, req)
-			if lastHash != nil && req.LastBlockHash != nil && !req.LastBlockHash.IsEqual(lastHash) {
+	var hasConflict bool
+	if lastHash != nil {
+		for h := range b.hashCounts {
+			if !h.IsEqual(lastHash) {
 				hasConflict = true
+				break
 			}
-		} else {
-			remain = append(remain, req)
 		}
 	}
-	queue.requests = remain
 	if hasConflict {
 		queue.reconciling = true
 	}
-	return selected, hasConflict
+	return b.reqs, hasConflict
 }
 
 func (queue *scanRequestQueue) clearReconciling() {
@@ -65,7 +106,9 @@ func (queue *scanRequestQueue) clearReconciling() {
 
 func (queue *scanRequestQueue) restoreReconciled(reqs []*ScanRequest) {
 	queue.mu.Lock()
-	queue.requests = append(queue.requests, reqs...)
+	for _, r := range reqs {
+		queue.insertLocked(r)
+	}
 	queue.reconciling = false
 	if len(reqs) > 0 {
 		queue.cond.Signal()
@@ -83,20 +126,14 @@ type higherAnchoredTip struct {
 func (queue *scanRequestQueue) higherAnchoredTips(height uint32) []higherAnchoredTip {
 	queue.mu.Lock()
 	defer queue.mu.Unlock()
-	type key struct {
-		h    uint32
-		hash chainhash.Hash
-	}
-	seen := make(map[key]struct{})
 	var out []higherAnchoredTip
-	for _, r := range queue.requests {
-		if r.StartHeight > height && r.LastBlockHash != nil {
-			k := key{h: r.StartHeight, hash: *r.LastBlockHash}
-			if _, ok := seen[k]; !ok {
-				seen[k] = struct{}{}
-				cp := *r.LastBlockHash
-				out = append(out, higherAnchoredTip{startHeight: r.StartHeight, lastHash: &cp})
-			}
+	for h, b := range queue.byHeight {
+		if h <= height || len(b.hashCounts) == 0 {
+			continue
+		}
+		for hash := range b.hashCounts {
+			cp := hash
+			out = append(out, higherAnchoredTip{startHeight: h, lastHash: &cp})
 		}
 	}
 	return out
@@ -105,7 +142,7 @@ func (queue *scanRequestQueue) higherAnchoredTips(height uint32) []higherAnchore
 func (queue *scanRequestQueue) enqueue(req *ScanRequest) {
 	queue.mu.Lock()
 	defer queue.mu.Unlock()
-	queue.requests = append(queue.requests, req)
+	queue.insertLocked(req)
 	queue.cond.Signal()
 }
 
@@ -120,7 +157,7 @@ func (queue *scanRequestQueue) broadcast() {
 func (queue *scanRequestQueue) waitUntilReady(quit <-chan struct{}) bool {
 	queue.mu.Lock()
 	defer queue.mu.Unlock()
-	for len(queue.requests) == 0 {
+	for queue.total == 0 {
 		select {
 		case <-quit:
 			return false
@@ -142,26 +179,31 @@ func (queue *scanRequestQueue) peek() *ScanRequest {
 
 	// the request with the lowest start height, so a pass takes every request
 	// at or above it as it reaches their heights
-	var lowest *ScanRequest
-	for _, r := range queue.requests {
-		if lowest == nil || r.StartHeight < lowest.StartHeight {
-			lowest = r
+	var lowestHeight uint32
+	var lowestBucket *heightBucket
+	for h, b := range queue.byHeight {
+		if lowestBucket == nil || h < lowestHeight {
+			lowestHeight = h
+			lowestBucket = b
 		}
 	}
-	return lowest
+	if lowestBucket == nil || len(lowestBucket.reqs) == 0 {
+		return nil
+	}
+	return lowestBucket.reqs[0]
 }
 
 func (queue *scanRequestQueue) len() int {
 	queue.mu.Lock()
 	defer queue.mu.Unlock()
-	return len(queue.requests)
+	return queue.total
 }
 
 func (queue *scanRequestQueue) isEmpty() bool {
 	queue.mu.Lock()
 	defer queue.mu.Unlock()
 
-	return len(queue.requests) == 0
+	return queue.total == 0
 }
 
 // hasRequestAbove reports whether any queued request is waiting at a height
@@ -171,8 +213,8 @@ func (queue *scanRequestQueue) isEmpty() bool {
 func (queue *scanRequestQueue) hasRequestAbove(height uint32) bool {
 	queue.mu.Lock()
 	defer queue.mu.Unlock()
-	for _, r := range queue.requests {
-		if r.StartHeight > height {
+	for h := range queue.byHeight {
+		if h > height {
 			return true
 		}
 	}
@@ -206,11 +248,17 @@ func (queue *scanRequestQueue) lowestCheckpoint() (uint32, *chainhash.Hash, bool
 }
 
 func (queue *scanRequestQueue) lowestLocked() (lowest uint32, hash *chainhash.Hash, ok bool, suppressCheckpoint bool) {
-	for _, r := range queue.requests {
-		if !ok || r.StartHeight < lowest {
-			lowest, hash, ok = r.StartHeight, r.LastBlockHash, true
-		} else if r.StartHeight == lowest && hash == nil && r.LastBlockHash != nil {
-			hash = r.LastBlockHash
+	var lowestBucket *heightBucket
+	for h, b := range queue.byHeight {
+		if !ok || h < lowest {
+			lowest, lowestBucket, ok = h, b, true
+		}
+	}
+	if lowestBucket != nil {
+		for k := range lowestBucket.hashCounts {
+			cp := k
+			hash = &cp
+			break
 		}
 	}
 	if queue.inFlight > 0 {
@@ -222,14 +270,26 @@ func (queue *scanRequestQueue) lowestLocked() (lowest uint32, hash *chainhash.Ha
 		}
 	}
 	if ok {
-		for _, r := range queue.requests {
-			if r.StartHeight > lowest && r.LastBlockHash != nil {
+		for h, b := range queue.byHeight {
+			if h > lowest && len(b.hashCounts) > 0 {
 				suppressCheckpoint = true
 				break
 			}
-			if r.StartHeight == lowest && r.LastBlockHash != nil && hash != nil && !r.LastBlockHash.IsEqual(hash) {
-				suppressCheckpoint = true
-				break
+			if h == lowest {
+				if len(b.hashCounts) > 1 {
+					suppressCheckpoint = true
+					break
+				}
+				if len(b.hashCounts) == 1 && hash != nil {
+					for k := range b.hashCounts {
+						if !k.IsEqual(hash) {
+							suppressCheckpoint = true
+						}
+					}
+					if suppressCheckpoint {
+						break
+					}
+				}
 			}
 		}
 		if !suppressCheckpoint && queue.inFlight > 0 && queue.inFlight-1 == lowest &&
@@ -263,7 +323,7 @@ func (queue *scanRequestQueue) finishPass(batch []*ScanRequest, nextHeight uint3
 				r.LastBlockHash = lastHash
 			}
 		}
-		queue.requests = append(queue.requests, r)
+		queue.insertLocked(r)
 	}
 	queue.inFlight = 0
 	queue.inFlightHash = nil
@@ -277,6 +337,66 @@ func (queue *scanRequestQueue) finishPass(batch []*ScanRequest, nextHeight uint3
 // the queue mutex so concurrent lowestHeight reads never race with reorg rollbacks.
 func (queue *scanRequestQueue) updateStart(req *ScanRequest, startHeight uint32, lastHash *chainhash.Hash) {
 	queue.mu.Lock()
+	oldHeight := req.StartHeight
+	oldHash := req.LastBlockHash
+	if b := queue.byHeight[oldHeight]; b != nil {
+		if oldHeight == startHeight {
+			var matches int
+			for _, r := range b.reqs {
+				if r == req {
+					matches++
+				}
+			}
+			if matches > 0 {
+				if oldHash != nil {
+					if n := b.hashCounts[*oldHash] - matches; n <= 0 {
+						delete(b.hashCounts, *oldHash)
+					} else {
+						b.hashCounts[*oldHash] = n
+					}
+				}
+				if lastHash != nil {
+					b.hashCounts[*lastHash] += matches
+				}
+			}
+		} else {
+			kept := b.reqs[:0]
+			var removed int
+			for _, r := range b.reqs {
+				if r == req {
+					removed++
+					continue
+				}
+				kept = append(kept, r)
+			}
+			for i := len(kept); i < len(b.reqs); i++ {
+				b.reqs[i] = nil
+			}
+			b.reqs = kept
+			if removed > 0 {
+				if oldHash != nil {
+					if n := b.hashCounts[*oldHash] - removed; n <= 0 {
+						delete(b.hashCounts, *oldHash)
+					} else {
+						b.hashCounts[*oldHash] = n
+					}
+				}
+				if len(b.reqs) == 0 {
+					delete(queue.byHeight, oldHeight)
+				}
+				queue.total -= removed
+			}
+			req.StartHeight = startHeight
+			req.LastBlockHash = lastHash
+			for i := 0; i < removed; i++ {
+				queue.insertLocked(req)
+			}
+			queue.inFlight = startHeight + 1
+			queue.inFlightHash = lastHash
+			queue.mu.Unlock()
+			return
+		}
+	}
 	req.StartHeight = startHeight
 	req.LastBlockHash = lastHash
 	queue.inFlight = startHeight + 1
@@ -289,12 +409,53 @@ func (queue *scanRequestQueue) updateStart(req *ScanRequest, startHeight uint32,
 // watches rescan the new branch together after a reorg.
 func (queue *scanRequestQueue) rollbackTo(startHeight uint32, forkHash *chainhash.Hash) {
 	queue.mu.Lock()
-	for _, r := range queue.requests {
-		if r.StartHeight > startHeight {
+	dst := queue.byHeight[startHeight]
+	if dst != nil && len(dst.hashCounts) > 0 {
+		needsRewrite := forkHash == nil || len(dst.hashCounts) > 1
+		if !needsRewrite {
+			for k := range dst.hashCounts {
+				if !k.IsEqual(forkHash) {
+					needsRewrite = true
+				}
+			}
+		}
+		if needsRewrite {
+			dst.hashCounts = make(map[chainhash.Hash]int)
+			var anchored int
+			for _, r := range dst.reqs {
+				if r.LastBlockHash != nil && (forkHash == nil || !r.LastBlockHash.IsEqual(forkHash)) {
+					r.LastBlockHash = forkHash
+				}
+				if r.LastBlockHash != nil {
+					anchored++
+				}
+			}
+			if anchored > 0 && forkHash != nil {
+				dst.hashCounts[*forkHash] = anchored
+			}
+		}
+	}
+	var higher []uint32
+	for h := range queue.byHeight {
+		if h > startHeight {
+			higher = append(higher, h)
+		}
+	}
+	sort.Slice(higher, func(i, j int) bool { return higher[i] < higher[j] })
+	for _, h := range higher {
+		b := queue.byHeight[h]
+		delete(queue.byHeight, h)
+		if dst == nil {
+			dst = newHeightBucket()
+			queue.byHeight[startHeight] = dst
+		}
+		for _, r := range b.reqs {
 			r.StartHeight = startHeight
 			r.LastBlockHash = forkHash
-		} else if r.StartHeight == startHeight && r.LastBlockHash != nil && (forkHash == nil || !r.LastBlockHash.IsEqual(forkHash)) {
-			r.LastBlockHash = forkHash
+		}
+		dst.reqs = append(dst.reqs, b.reqs...)
+		if forkHash != nil {
+			dst.hashCounts[*forkHash] += len(b.reqs)
 		}
 	}
 	queue.inFlight = startHeight + 1

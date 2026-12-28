@@ -178,7 +178,7 @@ func TestUnmatchedWatchesResumeWhereTheyStopped(t *testing.T) {
 	if n := s.requestsQueue.len(); n != 20 {
 		t.Fatalf("the 20 watches stay watched: %d queued", n)
 	}
-	for _, r := range s.requestsQueue.requests {
+	for _, r := range s.requestsQueue.allRequests() {
 		if r.StartHeight != 1002 || r.LastBlockHash == nil || !r.LastBlockHash.IsEqual(hashAt(1001)) {
 			t.Fatalf("a watch resumes at 1002 after block 1001: start %d", r.StartHeight)
 		}
@@ -198,7 +198,7 @@ func TestAnErrorKeepsEveryWatch(t *testing.T) {
 	if n := s.requestsQueue.len(); n != 20 {
 		t.Fatalf("no watch is dropped by an error: %d queued", n)
 	}
-	for _, r := range s.requestsQueue.requests {
+	for _, r := range s.requestsQueue.allRequests() {
 		if r.StartHeight != 500 {
 			t.Fatalf("a watch resumes at the block it could not read: %d", r.StartHeight)
 		}
@@ -208,7 +208,7 @@ func TestAnErrorKeepsEveryWatch(t *testing.T) {
 	if err := s.requestWorker(s.requestsQueue.peek(), make(chan Report, 1)); err != nil {
 		t.Fatalf("a missing filter is a pause, not an error: %v", err)
 	}
-	for _, r := range s.requestsQueue.requests {
+	for _, r := range s.requestsQueue.allRequests() {
 		if r.StartHeight != 998 {
 			t.Fatalf("a block near the tip whose filter is missing is not skipped: %d", r.StartHeight)
 		}
@@ -233,7 +233,7 @@ func TestAMatchIsWatchedAgainOnce(t *testing.T) {
 	}
 	// the matched watch was watched again from block 11 and has scanned on to the tip
 	n := 0
-	for _, r := range s.requestsQueue.requests {
+	for _, r := range s.requestsQueue.allRequests() {
 		if string(r.Item.Bytes()) == string(script(3)) {
 			n++
 		}
@@ -259,7 +259,7 @@ func TestAMissingFilterDeepIsScannedInFull(t *testing.T) {
 	if len(reports) != 1 || reports[0].BlockHeight != 500 {
 		t.Fatalf("the match in the block with no filter is found: %d reports", len(reports))
 	}
-	for _, r := range s.requestsQueue.requests {
+	for _, r := range s.requestsQueue.allRequests() {
 		if r.StartHeight != 998 {
 			t.Fatalf("the scan goes past the deep gap and waits at the missing filter near the tip (998): %d", r.StartHeight)
 		}
