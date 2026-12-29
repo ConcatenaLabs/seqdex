@@ -203,10 +203,10 @@ func TestCancelOfAnOfferTheRelayRetiredIsSuccess(t *testing.T) {
 	}
 }
 
-// Every other mode that cancels its offer after a whole fill without -requote exits then
+// Every other mode but cross (crossBook.done) that cancels its offer after a whole fill without -requote exits then
 // for its supervisor to quote again, rather than waiting for its websocket to fail.
 func TestEveryModeExitsAfterAWholeFill(t *testing.T) {
-	for _, f := range []string{"main.go", "submarine.go", "pureln.go", "subasset.go", "subasset_sell.go"} {
+	for _, f := range []string{"submarine.go", "pureln.go", "subasset.go", "subasset_sell.go"} {
 		b, err := ioutil.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)

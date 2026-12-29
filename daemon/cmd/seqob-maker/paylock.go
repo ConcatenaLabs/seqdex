@@ -2,9 +2,11 @@ package main
 
 // paylock.go serves the payment lock (internal/seqob/client/xdriver_paylock.go) from
 // -mode cross. A maker with -pay-lock-bin and -pay-lock-service answers a taker that asks
-// for it; every other taker, and any trade the lock cannot be made for, keeps the hash
-// lock. Each swap's record is one file under <xstate-dir>/paylock, held under a file lock
-// for as long as a process works on it, so -resume never doubles a live maker.
+// for it, any number of them at once (crossbook.go); every other taker, and any trade the
+// lock cannot be made for, keeps the hash lock. Each swap's record is one file under
+// <xstate-dir>/paylock, held under a file lock for as long as a process works on it. A maker
+// that starts takes up the swaps an earlier one left, so it can end whenever no taker needs
+// it; -resume does the same with no maker running.
 
 import (
 	"encoding/json"
@@ -16,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/aejkcs50/seqdex/daemon/internal/seqob/client"
 	"github.com/aejkcs50/seqdex/daemon/pkg/paylock"
@@ -25,6 +28,7 @@ import (
 type payLockConfig struct {
 	bin, service, tokenFile string
 	margin                  uint32
+	coins                   int // how many coins to keep the wallet in
 }
 
 func (c payLockConfig) enabled() bool { return c.bin != "" && c.service != "" }
@@ -120,48 +124,159 @@ func (r *payLockRecord) save(s *client.PayLockState) error {
 	return d.Sync()
 }
 
-// servePayLock serves one lift with the payment lock. handled is false when the trade must
-// go to the hash lock instead, with nothing sent and nothing committed.
-func servePayLock(w *paylock.Wallet, dir, sid string, reverse bool, p client.PayLockParams,
-	req *client.XcMsg, in <-chan []byte, send client.XcSend) (st *client.PayLockState, handled bool, err error) {
+// payLockServer serves payment locks to any number of takers at once against one offer.
+type payLockServer struct {
+	w    *paylock.Wallet
+	dir  string
+	book *crossBook
+	// changed is called whenever a slice was sold or came back.
+	changed func()
+}
+
+// follow is what every save of a maker's swap also does: it reports a trade once, when it
+// counts. That is when the payment is in Bitcoin's chain for a maker that sold, and when
+// the claim is final for a maker that bought.
+func (ps *payLockServer) follow(rec *payLockRecord, report func(atoms, sats uint64, txid string)) func(*client.PayLockState) error {
+	return func(s *client.PayLockState) error {
+		counts := s.Status == client.PayLockDone || (s.Role == "seller" && s.Status == client.PayLockPaid)
+		first := counts && !s.Reported
+		if first {
+			s.Reported = true
+		}
+		if err := rec.save(s); err != nil {
+			if first {
+				s.Reported = false
+			}
+			return err
+		}
+		if first {
+			txid := s.ClaimTxid
+			if txid == "" {
+				txid = s.Lock.Txid
+			}
+			report(s.Terms.Atoms, s.Terms.PriceSat, txid)
+		}
+		return nil
+	}
+}
+
+// serve runs one lift, from the taker's request to the end of the swap. committed is called
+// once the swap needs nothing more from the taker. handled is false when the trade must go
+// to the hash lock instead, with nothing sent, reserved or committed.
+func (ps *payLockServer) serve(sid string, atoms uint64, p client.PayLockParams, req *client.XcMsg,
+	in <-chan []byte, send client.XcSend, refuse func(code, msg string), committed func()) (handled bool, err error) {
+	reverse := ps.book.reverse
 	if (reverse && (req.PayLock.Seller == "" || req.PayLock.ReceiveKey == "")) || (!reverse && req.PayLock.Buyer == "") {
-		return nil, true, errors.New("the taker's request does not carry its keys")
+		refuse("bad_pubkey", "the request does not carry the taker's keys")
+		return true, errors.New("the taker's request does not carry its keys")
 	}
-	rec, err := openPayLockRecord(dir, sid)
+	if err := ps.book.take(atoms); err != nil {
+		refuse(refusal(err))
+		ps.book.rest() // the relay holds the offer for this taker until it is signed again
+		return true, err
+	}
+	ps.book.rest()
+	sold := false // under this goroutine alone, like the state
+	rec, err := openPayLockRecord(ps.dir, sid)
 	if err != nil {
-		return nil, true, err
+		ps.book.giveBack(atoms)
+		refuse("failed", "this maker cannot record the swap")
+		return true, err
 	}
-	p.Ops, p.OnUpdate = w, rec.save
+	defer rec.close()
+	p.Ops, p.Atoms, p.Sats = ps.w, atoms, ps.book.priceFor(atoms, req.BtcAmount)
+	p.OnUpdate = ps.follow(rec, func(atoms, sats uint64, txid string) {
+		sold = true
+		ps.book.sell(atoms, atoms, sats, txid)
+		p.Log("PAYMENT-LOCK SWAP SETTLED: %d atoms for %d sats, %s; offer: %s", atoms, sats, txid, ps.book)
+		ps.changed()
+	})
+	p.OnCommitted = committed
 	run := client.RunPayLockMakerSell
 	if reverse {
 		run = client.RunPayLockMakerBuy
 	}
-	st, err = run(p, req, in, send)
+	st, err := run(p, req, in, send)
+	if st != nil && !st.Finished() && st.Lock != nil && (st.Role == "seller" || st.Payment != nil) {
+		// The sale is paid. Bitcoin can still drop the payment, and the asset then comes
+		// home: this process follows it until the payment is buried.
+		committed()
+		err = client.ResumePayLock(p, st)
+	}
+	switch {
+	case st != nil && st.Status == client.PayLockLost:
+		ps.book.lose(atoms) // the bitcoin is spent and the asset did not come
+	case sold && st.Status == client.PayLockRefunded:
+		ps.book.unsell(atoms)
+	case !sold && (st == nil || st.Finished() || st.Lock == nil || (st.Role == "buyer" && st.Payment == nil)):
+		ps.book.giveBack(atoms)
+	}
+	if st != nil && !st.Finished() && st.Lock == nil && st.Terms != nil {
+		st.Status = client.PayLockCancelled // nothing was committed, so no later process takes it up
+		_ = rec.save(st)
+	}
+	ps.changed()
 	if errors.Is(err, paylock.ErrUnavailable) {
-		rec.close()
-		return nil, false, err
+		return false, err
 	}
-	if st == nil || st.Finished() || st.Lock == nil {
-		rec.close()
-		return st, true, err
-	}
-	// A sale counts once its payment is confirmed. The record stays open while this process
-	// lives, so a payment that Bitcoin drops is refunded; -resume takes over after it.
-	go func() {
-		defer rec.close()
-		if err := client.ResumePayLock(p, st); err != nil {
-			p.Log("payment lock: %v", err)
-		}
-	}()
-	return st, true, err
+	return true, err
 }
 
-// resumePayLocks finishes every unfinished payment-lock swap no live maker holds.
-func resumePayLocks(w *paylock.Wallet, dir string) {
+// adopt finishes the swaps an earlier process of this maker left open, now and whenever
+// another maker of the same state directory ends. They are not part of this offer. It also
+// keeps the wallet's funds in enough coins to serve several takers at once.
+func (ps *payLockServer) adopt(coins int) {
+	for {
+		if err := ps.keepCoins(coins); err != nil {
+			fmt.Printf("payment lock: splitting the wallet's coins: %v\n", err)
+		}
+		resumePayLocks(ps.w, ps.dir, func(rec *payLockRecord, s *client.PayLockState) func(*client.PayLockState) error {
+			if s.Terms == nil || s.Terms.Asset != ps.book.o.GetPair().GetBaseAsset() || (s.Role == "buyer") != ps.book.reverse {
+				return nil
+			}
+			return ps.follow(rec, ps.book.recordTrade)
+		}, false)
+		time.Sleep(time.Minute)
+	}
+}
+
+func (ps *payLockServer) keepCoins(n int) error {
+	lock, err := openPayLockRecord(ps.dir, "coins") // one process of the shared wallet at a time
+	if errors.Is(err, errPayLockHeld) || n < 2 {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	defer lock.close()
+	b := ps.book
+	var txid string
+	if b.reverse {
+		txid, err = ps.w.SplitBitcoin(b.sats, n)
+	} else {
+		txid, err = ps.w.SplitAsset(b.o.GetPair().GetBaseAsset(), b.base, n)
+	}
+	if txid != "" {
+		fmt.Printf("payment lock: split the wallet's funds into %d coins in %s, to serve several takers at once\n", n, txid)
+	}
+	return err
+}
+
+// resumePayLocks takes up every unfinished payment-lock swap no live process holds and that
+// `save` wants (a nil save leaves it), each in its own goroutine. wait returns when all end.
+func resumePayLocks(w *paylock.Wallet, dir string,
+	save func(*payLockRecord, *client.PayLockState) func(*client.PayLockState) error, wait bool) {
 	files, _ := filepath.Glob(filepath.Join(dir, "paylock", "*.json"))
 	var wg sync.WaitGroup
 	for _, path := range files {
 		sid := strings.TrimSuffix(filepath.Base(path), ".json")
+		var s client.PayLockState
+		if b, err := os.ReadFile(path); err != nil || json.Unmarshal(b, &s) != nil {
+			fmt.Printf("%s: unreadable payment-lock record: %v\n", sid, err)
+			continue
+		}
+		if s.Finished() {
+			continue
+		}
 		rec, err := openPayLockRecord(dir, sid)
 		if err != nil {
 			if !errors.Is(err, errPayLockHeld) {
@@ -169,15 +284,14 @@ func resumePayLocks(w *paylock.Wallet, dir string) {
 			}
 			continue
 		}
-		var s client.PayLockState
+		// Read again under the lock: its last holder may have written since.
 		b, err := os.ReadFile(path)
 		if err == nil {
+			s = client.PayLockState{}
 			err = json.Unmarshal(b, &s)
 		}
-		if err != nil || s.Finished() {
-			if err != nil {
-				fmt.Printf("%s: unreadable record: %v\n", sid, err)
-			}
+		onUpdate := save(rec, &s)
+		if err != nil || s.Finished() || onUpdate == nil {
 			rec.close()
 			continue
 		}
@@ -186,12 +300,14 @@ func resumePayLocks(w *paylock.Wallet, dir string) {
 		go func() {
 			defer wg.Done()
 			defer rec.close()
-			err := client.ResumePayLock(client.PayLockParams{Ops: w, BtcTip: w.BtcChain.BlockCount, OnUpdate: rec.save,
+			err := client.ResumePayLock(client.PayLockParams{Ops: w, BtcTip: w.BtcChain.BlockCount, OnUpdate: onUpdate,
 				Log: func(f string, a ...interface{}) { fmt.Printf("session "+sid+": "+f+"\n", a...) }}, &s)
 			fmt.Printf("session %s: %s (%v)\n", sid, s.Status, err)
 		}()
 	}
-	wg.Wait()
+	if wait {
+		wg.Wait()
+	}
 }
 
 func resumePayLocksFromFlags(c payLockConfig, dir, btcURL, btcWallet, btcChainName, seqURL, seqWallet string, fee uint64, feeRate float64) {
@@ -217,5 +333,5 @@ func resumePayLocksFromFlags(c payLockConfig, dir, btcURL, btcWallet, btcChainNa
 		fmt.Printf("payment lock: %v\n", err)
 		return
 	}
-	resumePayLocks(w, dir)
+	resumePayLocks(w, dir, func(rec *payLockRecord, _ *client.PayLockState) func(*client.PayLockState) error { return rec.save }, true)
 }

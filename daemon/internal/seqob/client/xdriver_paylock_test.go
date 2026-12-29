@@ -68,6 +68,7 @@ func (o plOps) SendLock(*paylock.Lock) error {
 	o.with(func(c *plChain) { c.locked = true })
 	return nil
 }
+func (o plOps) ReleaseLock(*paylock.Lock) {}
 func (o plOps) PaymentTo(*paylock.Terms) (p *paylock.Paid, err error) {
 	o.with(func(c *plChain) {
 		if c.paid != nil {

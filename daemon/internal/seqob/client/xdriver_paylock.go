@@ -63,6 +63,7 @@ type PayLockOps interface {
 	ImportReceiveKey(k *xchain.Key) error
 	SignLock(t *paylock.Terms) (*paylock.Lock, error)
 	SendLock(l *paylock.Lock) error
+	ReleaseLock(l *paylock.Lock)
 	PaymentTo(t *paylock.Terms) (*paylock.Paid, error)
 	Collect(p *paylock.Paid) (string, error)
 	Refund(t *paylock.Terms, l *paylock.Lock, seller *xchain.Key) (string, error)
@@ -105,6 +106,7 @@ type PayLockState struct {
 	Collected  bool             `json:"collected,omitempty"`   // seller: the payment is at an ordinary address of its wallet
 	ClaimTxid  string           `json:"claim_txid,omitempty"`  // the mined claim
 	RefundTxid string           `json:"refund_txid,omitempty"` // seller
+	Reported   bool             `json:"reported,omitempty"`    // maker: the relay was told of the trade
 }
 
 // Finished says nothing is left to do.
@@ -144,6 +146,12 @@ type PayLockParams struct {
 	Poll      time.Duration // default 10s
 	Timing    XcTiming
 	Log       func(format string, args ...interface{})
+	// AcceptWait bounds how long a maker keeps a slice for a buyer that has its terms and is
+	// deciding (default 3m). Nothing is locked meanwhile.
+	AcceptWait time.Duration
+	// OnCommitted is called once this side needs nothing more from the peer: from there the
+	// chains, the record and the completion service finish the swap.
+	OnCommitted func()
 	// OnUpdate must make the record durable before it returns; an error stops the swap
 	// before the step it precedes.
 	OnUpdate func(*PayLockState) error
@@ -162,6 +170,12 @@ func (p *PayLockParams) defaults() error {
 	}
 	if p.PayableWait == 0 {
 		p.PayableWait = 45 * time.Minute
+	}
+	if p.AcceptWait == 0 {
+		p.AcceptWait = 3 * time.Minute
+	}
+	if p.OnCommitted == nil {
+		p.OnCommitted = func() {}
 	}
 	if p.PaidConfs == 0 {
 		p.PaidConfs = 6
@@ -272,7 +286,13 @@ func recvPayLock(recv XcRecv, c *Crypter, want XcMsgType, wait time.Duration) (*
 }
 
 func sendPayLock(p *PayLockParams, send XcSend, t XcMsgType, pl *XcPayLock) error {
-	return sendXc(&XcMsg{Type: t, PayLock: pl}, p.Crypter, send)
+	m := &XcMsg{Type: t, PayLock: pl}
+	if t == XcTermsRequest {
+		// The price this taker computed from the offer it read, which may have been signed
+		// again since at what other takers left of it.
+		m.SeqAmount, m.BtcAmount = p.Atoms, p.Sats
+	}
+	return sendXc(m, p.Crypter, send)
 }
 
 // ReadTermsRequest reads a lift's first message, so a maker serves it with the payment
@@ -346,7 +366,8 @@ func RunPayLockMakerSell(p PayLockParams, req *XcMsg, in <-chan []byte, send XcS
 	if err := sendPayLock(&p, send, XcPayLockTerms, &XcPayLock{Terms: s.Terms}); err != nil {
 		return s, err
 	}
-	if _, err := recvPayLock(inbox(in), p.Crypter, XcPayLockAccept, p.Timing.TermsReqWait); err != nil {
+	if _, err := recvPayLock(inbox(in), p.Crypter, XcPayLockAccept, p.AcceptWait); err != nil {
+		sendXcFail(p.Crypter, send, "expired", "the terms were not accepted in time")
 		return s, err
 	}
 	return s, p.sell(s, send)
@@ -442,6 +463,8 @@ func (p *PayLockParams) sell(s *PayLockState, send XcSend) error {
 		return fail(err)
 	}
 	if err := p.save(s, PayLockLocking); err != nil {
+		p.Ops.ReleaseLock(s.Lock)
+		s.Lock = nil // never sent, and it must not be
 		return fail(err)
 	}
 	if err := p.Ops.SendLock(s.Lock); err != nil {
@@ -453,6 +476,7 @@ func (p *PayLockParams) sell(s *PayLockState, send XcSend) error {
 	if err := sendPayLock(p, send, XcPayLockLocked, &XcPayLock{Txid: s.Lock.Txid, Vout: s.Lock.Vout}); err != nil {
 		p.Log("telling the buyer of the lock: %v", err)
 	}
+	p.OnCommitted()
 	return p.watchSale(s, 1)
 }
 
@@ -592,6 +616,7 @@ func (p *PayLockParams) buy(s *PayLockState, send XcSend, recv XcRecv) error {
 	if err := sendPayLock(p, send, XcPayLockClaims, &XcPayLock{Claims: s.Claims.Raw}); err != nil {
 		p.Log("giving the seller the claims: %v", err)
 	}
+	p.OnCommitted()
 	return p.watchPurchase(s)
 }
 

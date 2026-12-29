@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -120,6 +121,9 @@ type Wallet struct {
 	Margin       uint32 // Bitcoin blocks from the tip to the deadline (0: SWK's default)
 	FeeTarget    uint64 // the least fee of a claim or refund, in the fee market's reference sats
 	HTTP         *http.Client
+
+	importing sync.Mutex
+	known     sync.Map // Terms.json() -> [2]string, what scripts answered
 }
 
 // PublicKeys returns a key's x-only form, which the leaves name, and its compressed
@@ -210,6 +214,10 @@ func (w *Wallet) NewTerms(asset string, atoms, sats uint64, buyer, seller, recei
 // scripts returns the lock's scriptPubKey and the payment's address, rebuilt from the
 // terms by the paylock command (never taken from the counterparty).
 func (w *Wallet) scripts(t *Terms) (lockSPK, receiveAddr string, err error) {
+	if v, ok := w.known.Load(t.json()); ok {
+		s := v.([2]string)
+		return s[0], s[1], nil
+	}
 	var out struct {
 		PaymentLock bool   `json:"payment_lock"`
 		SPK         string `json:"lock_script_pubkey"`
@@ -225,6 +233,7 @@ func (w *Wallet) scripts(t *Terms) (lockSPK, receiveAddr string, err error) {
 	if !out.PaymentLock || out.SPK == "" || out.Addr == "" {
 		return "", "", fmt.Errorf("%w: %s", ErrUnavailable, out.Reason)
 	}
+	w.known.Store(t.json(), [2]string{out.SPK, out.Addr})
 	return out.SPK, out.Addr, nil
 }
 
@@ -252,8 +261,18 @@ func (w *Wallet) ImportReceiveKey(k *xchain.Key) error {
 		} `json:"error"`
 	}
 	req := []map[string]interface{}{{"desc": desc + "#" + info.Checksum, "timestamp": "now", "label": "paylock"}}
-	if err := w.BtcChain.RPC().Call(&res, "importdescriptors", req); err != nil {
-		return fmt.Errorf("receiving key: %w", err)
+	// The wallet takes one import at a time, and refuses another meanwhile: this process
+	// waits for its own, and for another process's for a while.
+	w.importing.Lock()
+	defer w.importing.Unlock()
+	for end := time.Now().Add(time.Minute); ; time.Sleep(500 * time.Millisecond) {
+		err := w.BtcChain.RPC().Call(&res, "importdescriptors", req)
+		if err == nil {
+			break
+		}
+		if !strings.Contains(err.Error(), "rescanning") || time.Now().After(end) {
+			return fmt.Errorf("receiving key: %w", err)
+		}
 	}
 	if len(res) != 1 || !res[0].Success {
 		return fmt.Errorf("receiving key: the Bitcoin wallet did not import it: %+v", res)
@@ -261,68 +280,121 @@ func (w *Wallet) ImportReceiveKey(k *xchain.Key) error {
 	return nil
 }
 
-// SignLock builds and signs the seller's lock from coins a buyer accepts, and does not
-// send it: the caller records it first. Coins funded by a transaction a Bitcoin
-// reorganization can undo for good are set aside while others are tried.
+// lockCoinsWait is how long SignLock waits for coins: the wallet's last lock leaves its
+// change unusable until it is mined, about a minute.
+const lockCoinsWait = 4 * time.Minute
+
+// SignLock signs the seller's lock and sends nothing. It is funded only from coins a buyer
+// would accept (check-funding), and stays final: no locktime, no replaceable input. Its
+// coins stay reserved in the node's wallet, so locks made at the same time, by any process,
+// never share one; ReleaseLock frees them.
 func (w *Wallet) SignLock(t *Terms) (*Lock, error) {
 	spk, _, err := w.scripts(t)
 	if err != nil {
 		return nil, err
 	}
-	rpc := w.SeqChain.RPC()
+	to, err := w.addressOf(spk)
+	if err != nil {
+		return nil, err
+	}
+	out := []interface{}{map[string]interface{}{to: coins(t.Atoms), "asset": t.Asset}}
+	for end := time.Now().Add(lockCoinsWait); ; time.Sleep(5 * time.Second) {
+		dec, raw, err := w.fundSeq(out, t.Asset)
+		if err == nil {
+			l, err := lockIn(dec, raw, spk, t)
+			if err != nil {
+				w.ReleaseLock(&Lock{Raw: raw})
+			}
+			return l, err
+		}
+		if !errors.Is(err, errNoCoins) || time.Now().After(end) || !w.holds(t.Asset, t.Atoms) {
+			return nil, err
+		}
+	}
+}
+
+// errNoCoins says the wallet has no coins to lock now. It may have them in a block or two.
+var errNoCoins = errors.New("no coins a buyer would accept")
+
+// holds says the wallet has the atoms in some coin, usable now or not.
+func (w *Wallet) holds(asset string, atoms uint64) bool {
+	var b struct {
+		Mine map[string]map[string]json.Number `json:"mine"`
+	}
+	if err := w.SeqChain.RPC().Call(&b, "getbalances"); err != nil {
+		return true
+	}
+	var sum uint64
+	found := false
+	for _, kind := range b.Mine {
+		if v, err := btcAmount(kind[asset]); err == nil {
+			sum, found = sum+v, true
+		}
+	}
+	return !found || sum > atoms // a node that lists the asset by a label of its own cannot say
+}
+
+// addressOf is a script's address with no blinding key: a lock is in the clear.
+func (w *Wallet) addressOf(spk string) (string, error) {
 	var script struct {
 		Address string `json:"address"`
 	}
-	if err := rpc.Call(&script, "decodescript", spk); err != nil {
-		return nil, err
+	if err := w.SeqChain.RPC().Call(&script, "decodescript", spk); err != nil {
+		return "", err
 	}
 	if script.Address == "" {
-		return nil, errors.New("the node gives no address for the lock's script")
+		return "", errors.New("the node gives no address for the script")
+	}
+	return script.Address, nil
+}
+
+// fundSeq signs a transaction with these outputs, funded from coins a lock can be made of
+// and paying its fee in `asset`. The coins it spends stay reserved in the wallet.
+func (w *Wallet) fundSeq(outs []interface{}, asset string) (*seqTx, string, error) {
+	rpc := w.SeqChain.RPC()
+	unlock := func(ins []map[string]interface{}) {
+		if len(ins) > 0 {
+			_ = rpc.Call(nil, "lockunspent", true, ins)
+		}
 	}
 	var held []map[string]interface{}
-	defer func() {
-		if len(held) > 0 {
-			_ = rpc.Call(nil, "lockunspent", true, held)
-		}
-	}()
-	out := map[string]interface{}{script.Address: coins(t.Atoms), "asset": t.Asset}
+	defer func() { unlock(held) }()
 	for try := 0; try < 10; try++ {
 		var raw, blinded string
-		if err := rpc.Call(&raw, "createrawtransaction", []interface{}{}, []interface{}{out}, 0, false); err != nil {
-			return nil, err
+		if err := rpc.Call(&raw, "createrawtransaction", []interface{}{}, outs, 0, false); err != nil {
+			return nil, "", err
 		}
 		var funded struct {
 			Hex string `json:"hex"`
 		}
 		if err := rpc.Call(&funded, "fundrawtransaction", raw, map[string]interface{}{
-			"replaceable": false, "lockUnspents": false, "fee_asset": t.Asset, "change_type": "bech32",
+			"replaceable": false, "lockUnspents": true, "fee_asset": asset, "change_type": "bech32",
 		}); err != nil {
-			if len(held) > 0 {
-				return nil, fmt.Errorf("no coins a buyer would accept: %d were received too recently (%w)", len(held), err)
+			if len(held) > 0 || strings.Contains(err.Error(), "nsufficient") {
+				return nil, "", fmt.Errorf("%w: %d were received too recently (%v)", errNoCoins, len(held), err)
 			}
-			return nil, err
+			return nil, "", err
 		}
-		if err := rpc.Call(&blinded, "blindrawtransaction", funded.Hex, true); err != nil {
-			return nil, err
-		}
-		dec, err := w.decodeSeq(blinded)
+		dec, err := w.decodeSeq(funded.Hex)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		refused, err := w.refusedFunding(dec)
-		if err != nil {
-			return nil, err
-		}
-		var aside []map[string]interface{}
+		var spent, aside []map[string]interface{}
 		for _, in := range dec.Vin {
+			coin := map[string]interface{}{"txid": in.Txid, "vout": in.Vout}
 			if refused[in.Txid] {
-				aside = append(aside, map[string]interface{}{"txid": in.Txid, "vout": in.Vout})
+				aside = append(aside, coin)
+			} else {
+				spent = append(spent, coin)
 			}
+		}
+		if err != nil {
+			unlock(spent)
+			return nil, "", err
 		}
 		if len(aside) > 0 {
-			if err := rpc.Call(nil, "lockunspent", false, aside); err != nil {
-				return nil, err
-			}
+			unlock(spent)
 			held = append(held, aside...)
 			continue
 		}
@@ -330,18 +402,165 @@ func (w *Wallet) SignLock(t *Terms) (*Lock, error) {
 			Hex      string `json:"hex"`
 			Complete bool   `json:"complete"`
 		}
-		if err := rpc.Call(&signed, "signrawtransactionwithwallet", blinded); err != nil {
-			return nil, err
+		err = rpc.Call(&blinded, "blindrawtransaction", funded.Hex, true)
+		if err == nil {
+			err = rpc.Call(&signed, "signrawtransactionwithwallet", blinded)
 		}
-		if !signed.Complete {
-			return nil, errors.New("the wallet did not sign the whole lock")
+		if err == nil && !signed.Complete {
+			err = errors.New("the wallet did not sign the whole transaction")
 		}
-		if dec, err = w.decodeSeq(signed.Hex); err != nil {
-			return nil, err
+		if err == nil {
+			dec, err = w.decodeSeq(signed.Hex)
 		}
-		return lockIn(dec, signed.Hex, spk, t)
+		if err != nil {
+			unlock(spent)
+			return nil, "", err
+		}
+		return dec, signed.Hex, nil
 	}
-	return nil, errors.New("no coins a buyer would accept after ten selections")
+	return nil, "", fmt.Errorf("%w after ten selections", errNoCoins)
+}
+
+// ReleaseLock frees the coins of a lock that will not be sent.
+func (w *Wallet) ReleaseLock(l *Lock) {
+	dec, err := w.decodeSeq(l.Raw)
+	if err != nil {
+		return
+	}
+	var ins []map[string]interface{}
+	for _, in := range dec.Vin {
+		ins = append(ins, map[string]interface{}{"txid": in.Txid, "vout": in.Vout})
+	}
+	_ = w.SeqChain.RPC().Call(nil, "lockunspent", true, ins)
+}
+
+// split says how to have n coins for an offer of `total`: how large, and whether there are
+// fewer than half of them now, so a split serves many trades. A coin counts from half a
+// share up.
+func split(have []uint64, total uint64, n int) (share uint64, need bool) {
+	var sum uint64
+	for _, v := range have {
+		sum += v
+	}
+	if spare := sum / 50; total > sum-spare {
+		total = sum - spare // the fee, and a little more
+	}
+	share = total / uint64(n)
+	good := 0
+	for _, v := range have {
+		if v >= share/2 {
+			good++
+		}
+	}
+	return share, share > 0 && 2*good < n
+}
+
+// SplitAsset makes the wallet hold what an offer of `total` atoms gives in at least n
+// coins, and returns the transaction, if one was needed. A lock spends whole coins and its
+// change waits for a block, so with one coin only one taker could be served a minute.
+func (w *Wallet) SplitAsset(asset string, total uint64, n int) (string, error) {
+	have, err := unspent(w.SeqChain.RPC(), 0, asset)
+	if err != nil {
+		return "", err
+	}
+	share, need := split(have, total, n)
+	if !need {
+		return "", nil
+	}
+	var outs []interface{}
+	for i := 0; i < n; i++ {
+		spk, err := w.SeqChain.NewDestScript()
+		if err != nil {
+			return "", err
+		}
+		to, err := w.addressOf(hex.EncodeToString(spk))
+		if err != nil {
+			return "", err
+		}
+		outs = append(outs, map[string]interface{}{to: coins(share), "asset": asset})
+	}
+	dec, raw, err := w.fundSeq(outs, asset)
+	if errors.Is(err, errNoCoins) {
+		return "", nil // in a while
+	} else if err != nil {
+		return "", err
+	}
+	if err := w.SendLock(&Lock{Raw: raw}); err != nil {
+		w.ReleaseLock(&Lock{Raw: raw})
+		return "", err
+	}
+	return dec.Txid, nil
+}
+
+// minBitcoinShare is the least coin SplitBitcoin makes: below it the fees weigh too much.
+const minBitcoinShare = 50_000
+
+// SplitBitcoin is SplitAsset for the bitcoin a maker pays with.
+func (w *Wallet) SplitBitcoin(total uint64, n int) (string, error) {
+	rpc := w.BtcChain.RPC()
+	have, err := unspent(rpc, 0, "")
+	if err != nil {
+		return "", err
+	}
+	if most := int(total / minBitcoinShare); most < n {
+		n = most
+	}
+	if n < 2 {
+		return "", nil
+	}
+	share, need := split(have, total, n)
+	if !need || share < minBitcoinShare/2 {
+		return "", nil
+	}
+	var outs []interface{}
+	for i := 0; i < n; i++ {
+		var to string
+		if err := rpc.Call(&to, "getnewaddress"); err != nil {
+			return "", err
+		}
+		outs = append(outs, map[string]interface{}{to: coins(share)})
+	}
+	var raw, txid string
+	if err := rpc.Call(&raw, "createrawtransaction", []interface{}{}, outs); err != nil {
+		return "", err
+	}
+	rate, _ := w.BtcChain.GoingRate()
+	var funded, signed struct {
+		Hex string `json:"hex"`
+	}
+	if err := rpc.Call(&funded, "fundrawtransaction", raw, map[string]interface{}{
+		"replaceable": true, "minconf": 1, "fee_rate": fmt.Sprintf("%.3f", rate)}); err != nil {
+		return "", nil // no confirmed coins for it yet
+	}
+	if err := rpc.Call(&signed, "signrawtransactionwithwallet", funded.Hex); err != nil {
+		return "", err
+	}
+	err = rpc.Call(&txid, "sendrawtransaction", signed.Hex)
+	return txid, err
+}
+
+// unspent lists the wallet's coins of an asset (of bitcoin, with none), in atoms.
+func unspent(rpc *xchain.RPC, minConf int, asset string) ([]uint64, error) {
+	var list []struct {
+		Amount    json.Number `json:"amount"`
+		Asset     string      `json:"asset"`
+		Spendable bool        `json:"spendable"`
+	}
+	if err := rpc.Call(&list, "listunspent", minConf); err != nil {
+		return nil, err
+	}
+	var out []uint64
+	for _, c := range list {
+		if !c.Spendable || c.Asset != asset {
+			continue
+		}
+		v, err := btcAmount(c.Amount)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, nil
 }
 
 type seqTx struct {
@@ -518,7 +737,8 @@ func (w *Wallet) Collect(p *Paid) (string, error) {
 	if !signed.Complete {
 		return "", errors.New("the Bitcoin wallet did not sign for the payment")
 	}
-	return txid, rpc.Call(&txid, "sendrawtransaction", signed.Hex)
+	err := rpc.Call(&txid, "sendrawtransaction", signed.Hex)
+	return txid, err
 }
 
 // Refund signs and sends the seller's refund to its own wallet. It answers ErrPaid

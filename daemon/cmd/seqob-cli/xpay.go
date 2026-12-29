@@ -150,9 +150,10 @@ func cmdXPay(args []string) {
 	writeWS(conn, &seqobv1.To{Msg: &seqobv1.To_StartLift{StartLift: &seqobv1.StartLift{
 		OfferId: target.GetOfferId(), MakerPubkey: target.GetMakerPubkey(), TakeAmount: take,
 		TakerSessionPubkey: takerKey.PubKey().SerializeCompressed()}}})
-	la := readWS(conn).GetLiftAccepted()
+	answer := readWS(conn)
+	la := answer.GetLiftAccepted()
 	if la == nil {
-		fatal("the relay did not open the session")
+		fatal("the relay did not open the session: %s", answer.GetError().GetMessage())
 	}
 	raw, err := hex.DecodeString(target.GetMakerPubkey())
 	if err != nil {

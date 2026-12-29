@@ -902,6 +902,9 @@ func (s *Server) wsOfferSubmit(c *wsConn, o *seqobv1.Offer, ip string) {
 			if registered {
 				s.pruneExpiredOwnedOffers(c)
 			}
+			if owner, ok := s.makerConnForOffer(k); ok && owner == c {
+				s.freeCrossLift(k, o)
+			}
 			_ = c.send(&seqobv1.From{Msg: &seqobv1.From_OrderStatus{OrderStatus: s.restingStatus(o)}})
 			return
 		}

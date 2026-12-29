@@ -14,35 +14,6 @@ import (
 	"github.com/aejkcs50/seqdex/daemon/internal/seqob/offer"
 )
 
-// TestCrossReRestRemainder: the covenant-mirrored 'remainder == 0 OR remainder >=
-// min_fill' decision. A whole fill and a sub-min_fill dust remainder both drop to
-// a full fill (reRest=false); a healthy remainder re-rests.
-func TestCrossReRestRemainder(t *testing.T) {
-	// Whole fill / zero fill: nothing to re-rest.
-	if _, r := crossReRestRemainder(100, 100, 10); r {
-		t.Fatal("whole fill must not re-rest")
-	}
-	if _, r := crossReRestRemainder(100, 0, 10); r {
-		t.Fatal("zero fill must not re-rest")
-	}
-	// Healthy remainder (> min_fill): re-rest the remainder.
-	if rem, r := crossReRestRemainder(100, 40, 10); !r || rem != 60 {
-		t.Fatalf("want re-rest of 60, got %d %v", rem, r)
-	}
-	// Remainder exactly == min_fill: re-rest (>= floor).
-	if rem, r := crossReRestRemainder(100, 90, 10); !r || rem != 10 {
-		t.Fatalf("remainder == min_fill must re-rest 10, got %d %v", rem, r)
-	}
-	// Sub-min_fill dust remainder: drop to a full fill.
-	if rem, r := crossReRestRemainder(100, 95, 10); r || rem != 5 {
-		t.Fatalf("dust remainder must not re-rest; got %d %v", rem, r)
-	}
-	// No min_fill floor (0): any non-empty remainder re-rests.
-	if rem, r := crossReRestRemainder(100, 99, 0); !r || rem != 1 {
-		t.Fatalf("want re-rest of 1 with no floor, got %d %v", rem, r)
-	}
-}
-
 // TestBuildCrossOfferMinFill: a cross offer advertises min_fill = the dust+fee
 // floor slice for its price, in (0, base_amount], for both SELL and BUY, and the
 // signed offer still verifies.

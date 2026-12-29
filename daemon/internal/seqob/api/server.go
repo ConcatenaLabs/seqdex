@@ -461,6 +461,22 @@ func (s *Server) pruneDeadLifts() {
 	}
 }
 
+// freeCrossLift lets the next taker lift an on-chain cross offer that its maker has just
+// signed again. A cross swap waits for Bitcoin, so with one lift per offer the first taker
+// would hold all of it for that long. The maker that serves several at once signs what is
+// left as soon as a slice is taken: that is its word that the rest can be lifted now. The
+// sessions already open go on. A maker that serves one lift at a time refuses the next itself.
+func (s *Server) freeCrossLift(k offerstore.Key, o *seqobv1.Offer) {
+	if o.GetCrossChain() == nil {
+		return
+	}
+	s.liftMu.Lock()
+	defer s.liftMu.Unlock()
+	if s.liftActive[k] != liftReserving {
+		delete(s.liftActive, k)
+	}
+}
+
 // restLiftAttachGrace is how long a lift opened over REST may sit with no taker socket
 // attached before the relay aborts it. A REST lift holds the offer's single lift slot
 // (for a cross offer, up to the multi-hour cross deadline) yet binds to no connection,

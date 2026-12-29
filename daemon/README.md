@@ -463,8 +463,15 @@ one; the relay grants makers no special standing. Its settlement modes:
   Sequentia blocks after the first one anchored at the deadline
   (`-pay-lock-margin`, default 6 Bitcoin blocks). Records are under
   `-xstate-dir/paylock`, and `-resume` with the same flags finishes them. A sale
-  counts at the payment's first confirmation; `-resume` must keep running after it,
-  since it is what refunds the maker if Bitcoin drops the payment within six blocks.
+  counts at the payment's first confirmation; the maker, the next one started with the
+  same `-xstate-dir`, or `-resume` follows it for six blocks, and takes the asset home if
+  Bitcoin drops the payment.
+
+  Any number of takers trade against one offer at the same time, each on its own slice.
+  The offer is posted again at what is left as soon as a slice is reserved, which is also
+  what lets the relay open the next lift, so relay and makers must both be at this version.
+  A wallet serves as many takers at once as it has coins: `-pay-lock-coins` (default 8)
+  splits what the offer gives into that many, and `0` leaves the wallet as it is.
   `test/paylock/paylock_seqdex.py` proves it on real nodes.
 
   Every Bitcoin payment of a swap (the HTLC funding, its claim, its refund)
