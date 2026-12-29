@@ -1,11 +1,13 @@
 package restricted
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -50,6 +52,8 @@ type fakeLockEnv struct {
 	failPersistLock  bool
 	lockReturnFalse  bool
 	cosignErr        string
+	legacyNoFeePot   bool
+	cosignBodies     [][]byte
 	broadcastErr     string
 	broadcastInPool  bool
 	mempoolTxids     map[string]bool
@@ -187,9 +191,17 @@ func (e *fakeLockEnv) handlePolicy(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"pubkeys": []string{hex.EncodeToString(bx[:])},
 		})
-	case r.Method == http.MethodPost && r.URL.Path == "/v1/cosign":
+	case r.Method == http.MethodPost && (r.URL.Path == "/v1/cosign" || r.URL.Path == "/v1/check"):
+		dry := r.URL.Path == "/v1/check"
+		rawBody, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		e.mu.Lock()
+		e.cosignBodies = append(e.cosignBodies, append([]byte(nil), rawBody...))
 		cerr := e.cosignErr
+		legacy := e.legacyNoFeePot
 		e.mu.Unlock()
 		if cerr != "" {
 			w.WriteHeader(http.StatusBadRequest)
@@ -197,13 +209,138 @@ func (e *fakeLockEnv) handlePolicy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var req CosignRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
+		if legacy {
+			var legReq struct {
+				Tx          string `json:"tx"`
+				Asset       string `json:"asset"`
+				SenderAID   string `json:"sender_aid"`
+				Inputs      []int  `json:"inputs,omitempty"`
+				SenderSig   string `json:"sender_sig,omitempty"`
+				HTLCOutputs []struct {
+					Output   int    `json:"output"`
+					BuyerAID string `json:"buyer_aid"`
+					Hash     string `json:"hash"`
+					TSeq     uint32 `json:"t_seq"`
+				} `json:"htlc_outputs,omitempty"`
+				HTLCInputs   []HTLCInput       `json:"htlc_inputs,omitempty"`
+				OrderOutputs []OrderOutput     `json:"order_outputs,omitempty"`
+				OrderInputs  []OrderInput      `json:"order_inputs,omitempty"`
+				Broadcast    bool              `json:"broadcast,omitempty"`
+				UserSigs     map[string]string `json:"user_sigs,omitempty"`
+				ExpiresAt    int64             `json:"expires_at,omitempty"`
+				ExpirySig    string            `json:"expiry_sig,omitempty"`
+			}
+			dec := json.NewDecoder(bytes.NewReader(rawBody))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&legReq); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+				return
+			}
+			req.Tx = legReq.Tx
+			req.Asset = legReq.Asset
+			req.SenderAID = legReq.SenderAID
+			req.Inputs = legReq.Inputs
+			req.SenderSig = legReq.SenderSig
+			for _, o := range legReq.HTLCOutputs {
+				req.HTLCOutputs = append(req.HTLCOutputs, HTLCOutput{
+					Output: o.Output, BuyerAID: o.BuyerAID, Hash: o.Hash, TSeq: o.TSeq,
+				})
+			}
+		} else {
+			dec := json.NewDecoder(bytes.NewReader(rawBody))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+				return
+			}
 		}
 		u, err := ParseTx(req.Tx)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": fmt.Sprintf("tx: %v", err)})
+			return
+		}
+		if !legacy && len(req.HTLCOutputs) > 0 {
+			assetInternal, _ := ReverseHex(e.assetHex)
+			potInternal, _ := ReverseHex(e.potAssetHex)
+			sellerProg, _ := ProgramOf(e.enclaveSPK)
+			used := map[int]bool{}
+			for _, o := range req.HTLCOutputs {
+				if o.Output < 0 || o.Output >= len(u.Tx.Outputs) || used[o.Output] {
+					w.WriteHeader(http.StatusForbidden)
+					_ = json.NewEncoder(w).Encode(map[string]string{"code": "htlc", "error": fmt.Sprintf("HTLC output %d invalid or already used", o.Output)})
+					return
+				}
+				used[o.Output] = true
+				if o.FeePot == nil {
+					w.WriteHeader(http.StatusForbidden)
+					_ = json.NewEncoder(w).Encode(map[string]string{"code": "htlc", "error": fmt.Sprintf("HTLC output %d requires a fee_pot", o.Output)})
+					return
+				}
+				potIdx := o.FeePot.Output
+				if potIdx < 0 || potIdx >= len(u.Tx.Outputs) || used[potIdx] {
+					w.WriteHeader(http.StatusForbidden)
+					_ = json.NewEncoder(w).Encode(map[string]string{"code": "htlc", "error": fmt.Sprintf("HTLC output %d: fee pot output %d invalid or already used", o.Output, potIdx)})
+					return
+				}
+				used[potIdx] = true
+				if o.FeePot.SellerProgram != strings.ToLower(o.FeePot.SellerProgram) {
+					w.WriteHeader(http.StatusForbidden)
+					_ = json.NewEncoder(w).Encode(map[string]string{"code": "htlc", "error": "fee_pot.seller_program must be lowercase hex"})
+					return
+				}
+				spBytes, err := hex.DecodeString(o.FeePot.SellerProgram)
+				if err != nil || len(spBytes) != 32 {
+					w.WriteHeader(http.StatusForbidden)
+					_ = json.NewEncoder(w).Encode(map[string]string{"code": "htlc", "error": "fee_pot.seller_program must be 64 hex characters"})
+					return
+				}
+				var payoutProg [32]byte
+				copy(payoutProg[:], spBytes)
+				hash, err := hex32(o.Hash)
+				if err != nil {
+					w.WriteHeader(http.StatusForbidden)
+					_ = json.NewEncoder(w).Encode(map[string]string{"code": "htlc", "error": "invalid hash"})
+					return
+				}
+				htlcOut := u.Tx.Outputs[o.Output]
+				htlcVal, ok := explicitValue(htlcOut.Value)
+				if !ok || htlcVal == 0 || len(htlcOut.Asset) != 33 || htlcOut.Asset[0] != 1 || !bytes.Equal(htlcOut.Asset[1:], assetInternal[:]) {
+					w.WriteHeader(http.StatusForbidden)
+					_ = json.NewEncoder(w).Encode(map[string]string{"code": "htlc", "error": "HTLC output asset/value mismatch"})
+					return
+				}
+				htlcTree, err := (covenant.SwapHTLC{
+					Hash: hash, BuyerX: XOnly(e.buyerKey), PolicyX: XOnly(e.policyKey),
+					TSeq: o.TSeq, SellerProgram: sellerProg, Asset: assetInternal, Value: htlcVal,
+				}).Tree()
+				if err != nil || !bytes.Equal(htlcTree.ScriptPubKey, htlcOut.Script) {
+					w.WriteHeader(http.StatusForbidden)
+					_ = json.NewEncoder(w).Encode(map[string]string{"code": "htlc", "error": fmt.Sprintf("output %d is not the HTLC its terms describe", o.Output)})
+					return
+				}
+				potOut := u.Tx.Outputs[potIdx]
+				potVal, ok := explicitValue(potOut.Value)
+				if !ok || potVal == 0 || len(potOut.Asset) != 33 || potOut.Asset[0] != 1 || !bytes.Equal(potOut.Asset[1:], potInternal[:]) {
+					w.WriteHeader(http.StatusForbidden)
+					_ = json.NewEncoder(w).Encode(map[string]string{"code": "htlc", "error": "fee pot output asset/value mismatch"})
+					return
+				}
+				potTree, err := (covenant.FeePot{
+					Hash: hash, BuyerX: XOnly(e.buyerKey), TSeq: o.TSeq,
+					SellerProgram: payoutProg, FeeAsset: potInternal, Value: potVal,
+				}).Tree()
+				if err != nil || !bytes.Equal(potTree.ScriptPubKey, potOut.Script) {
+					w.WriteHeader(http.StatusForbidden)
+					_ = json.NewEncoder(w).Encode(map[string]string{"code": "htlc", "error": fmt.Sprintf("HTLC output %d: output %d is not the fee pot its terms describe", o.Output, potIdx)})
+					return
+				}
+			}
+		}
+		if dry {
+			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 			return
 		}
 		e.mu.Lock()

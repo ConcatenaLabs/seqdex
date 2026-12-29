@@ -572,8 +572,27 @@ func (p *Party) LockReservedWithHook(t SwapTerms, resv *LockReservation, beforeB
 	if err != nil {
 		return nil, err
 	}
-	resp, err := p.Policy.Cosign(CosignRequest{Tx: raw, Asset: p.Asset, SenderAID: p.AID, Inputs: ins, SenderSig: ssig,
-		HTLCOutputs: []HTLCOutput{{Output: 0, BuyerAID: t.BuyerAID, Hash: hex.EncodeToString(t.Hash[:]), TSeq: t.TSeq}}})
+	const (
+		htlcVout = 0
+		potVout  = 1
+	)
+	resp, err := p.Policy.Cosign(CosignRequest{
+		Tx:        raw,
+		Asset:     p.Asset,
+		SenderAID: p.AID,
+		Inputs:    ins,
+		SenderSig: ssig,
+		HTLCOutputs: []HTLCOutput{{
+			Output:   htlcVout,
+			BuyerAID: t.BuyerAID,
+			Hash:     hex.EncodeToString(t.Hash[:]),
+			TSeq:     t.TSeq,
+			FeePot: &FeePotOutput{
+				Output:        potVout,
+				SellerProgram: hex.EncodeToString(s.SellerPayout[:]),
+			},
+		}},
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -592,7 +611,7 @@ func (p *Party) LockReservedWithHook(t SwapTerms, resv *LockReservation, beforeB
 	if err := p.Node.SignWallet(u); err != nil {
 		return nil, err
 	}
-	l := &Locked{Terms: t, Txid: txid, HTLCVout: 0, PotVout: 1}
+	l := &Locked{Terms: t, Txid: txid, HTLCVout: htlcVout, PotVout: potVout}
 	for _, in := range u.Tx.Inputs {
 		l.Inputs = append(l.Inputs, InputOutpoint(in))
 	}
