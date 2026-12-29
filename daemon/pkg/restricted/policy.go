@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -189,12 +190,21 @@ func (p *Policy) Eligible(asset, aid, from string, atoms uint64) (*Eligibility, 
 	return &e, nil
 }
 
-// HTLCOutput names a lock's HTLC output.
+// FeePotOutput names the fee pot paired with a lock's HTLC output: its output
+// index and the seller's 32-byte v1 witness program (64 hex characters) that
+// its refund leaf pays.
+type FeePotOutput struct {
+	Output        int    `json:"output"`
+	SellerProgram string `json:"seller_program"`
+}
+
+// HTLCOutput names a lock's HTLC output and its paired fee pot.
 type HTLCOutput struct {
-	Output   int    `json:"output"`
-	BuyerAID string `json:"buyer_aid"`
-	Hash     string `json:"hash"`
-	TSeq     uint32 `json:"t_seq"`
+	Output   int           `json:"output"`
+	BuyerAID string        `json:"buyer_aid"`
+	Hash     string        `json:"hash"`
+	TSeq     uint32        `json:"t_seq"`
+	FeePot   *FeePotOutput `json:"fee_pot,omitempty"`
 }
 
 // OrderOutput names a gated order's output in its placement: the fill
@@ -251,10 +261,48 @@ type CosignResponse struct {
 	Txid   string      `json:"txid,omitempty"`
 }
 
+func stripHTLCFeePots(req CosignRequest) (CosignRequest, bool) {
+	has := false
+	for _, o := range req.HTLCOutputs {
+		if o.FeePot != nil {
+			has = true
+			break
+		}
+	}
+	if !has {
+		return req, false
+	}
+	outs := make([]HTLCOutput, len(req.HTLCOutputs))
+	copy(outs, req.HTLCOutputs)
+	for i := range outs {
+		outs[i].FeePot = nil
+	}
+	req.HTLCOutputs = outs
+	return req, true
+}
+
+func isLegacyUnknownFeePot(err error) bool {
+	var ref *Refusal
+	return errors.As(err, &ref) &&
+		ref.Status == http.StatusBadRequest &&
+		ref.Code == "" &&
+		ref.Reason == `json: unknown field "fee_pot"`
+}
+
+func (p *Policy) doCosign(path string, req CosignRequest, out interface{}) error {
+	err := p.do("POST", path, req, out)
+	if err != nil && isLegacyUnknownFeePot(err) {
+		if legacy, ok := stripHTLCFeePots(req); ok {
+			return p.do("POST", path, legacy, out)
+		}
+	}
+	return err
+}
+
 // Cosign asks for the policy signatures of a transaction.
 func (p *Policy) Cosign(req CosignRequest) (*CosignResponse, error) {
 	var r CosignResponse
-	if err := p.do("POST", "/v1/cosign", req, &r); err != nil {
+	if err := p.doCosign("/v1/cosign", req, &r); err != nil {
 		return nil, err
 	}
 	return &r, nil
@@ -262,7 +310,7 @@ func (p *Policy) Cosign(req CosignRequest) (*CosignResponse, error) {
 
 // Check judges a transaction as Cosign would, signing and recording nothing.
 func (p *Policy) Check(req CosignRequest) error {
-	return p.do("POST", "/v1/check", req, nil)
+	return p.doCosign("/v1/check", req, nil)
 }
 
 func hex32(s string) ([32]byte, error) {
