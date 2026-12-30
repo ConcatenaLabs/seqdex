@@ -326,7 +326,13 @@ class Ledger:
                           "days": days}
         since = self.db.execute("SELECT v FROM meta WHERE k='since'").fetchone()
         return {"updated": now, "since": int(since[0]) if since else now, "network": self.conf.get("network", "testnet"),
-                "explorer": self.conf.get("explorer"), "views": views, "swaps": rows[:200], "problems": sorted(set(self.wrong))[:10]}
+                "explorer": self.conf.get("explorer"), "views": views, "swaps": rows[:200], "problems": self.problems()}
+
+    def problems(self):
+        """What could not be read, for a page anyone may open: which part, never the error, which
+        can name files and hosts. The errors go to the log."""
+        kinds = {w.split(":")[0] if w.startswith(("prices:", "bots:")) else "swap" for w in self.wrong}
+        return [{"prices": "the market prices", "bots": "the simulated customers' log", "swap": "some swaps"}[k] for k in sorted(kinds)]
 
     def run_once(self):
         self.wrong = []
@@ -360,8 +366,8 @@ def main():
         conf = json.load(f)
     ledger = Ledger(conf)
     while True:
-        out = ledger.run_once()
-        for w in out["problems"]:
+        ledger.run_once()
+        for w in sorted(set(ledger.wrong)):
             print(w, file=sys.stderr, flush=True)
         if a.once:
             return

@@ -37,7 +37,8 @@ Simulated volume says what swaps cost. It says nothing about how many customers 
 
 - The makers' records hold their keys. Run the ledger as the makers' user, on their machine, and
   publish only the directory in `out`. No key and no address goes into `data.json`.
-- The page shows what the desk earns. Put it behind a password unless that is meant to be public.
+- Anyone who can open the page sees what the desk earns. Errors are named there only in general
+  terms: the details, which can hold paths and hosts, go to the ledger's log.
 - Give `takers.py` wallets of its own, never the maker's. `day_btc` limits what its customers spend.
 
 ## Tests

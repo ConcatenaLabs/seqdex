@@ -126,7 +126,10 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(out["views"]["all"]["spans"]["all"]["unpriced"], 1)
         with open(os.path.join(w.dir, "paylock", "bad.json"), "w") as f:
             f.write("{")
-        self.assertTrue(any(p.startswith("bad:") for p in w.run()[0]["problems"]))
+        out, _ = w.run()
+        self.assertTrue(any(p.startswith("bad:") for p in w.l.wrong))
+        self.assertIn("some swaps", out["problems"])
+        self.assertNotIn(w.dir, json.dumps(out), "the page names no file of the server")
 
     def test_no_key_reaches_the_page_or_the_database(self):
         w = World()
