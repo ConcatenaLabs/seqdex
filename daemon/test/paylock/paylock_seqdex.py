@@ -149,10 +149,10 @@ class PayLockSeqdex(PayLockFinality):
             a += ["-pay-lock-bin", PAYLOCK, "-pay-lock-service", "http://127.0.0.1:%d" % self.svc_port]
         return a
 
-    def start_maker(self, name, side, pay_lock=True):
+    def start_maker(self, name, side, pay_lock=True, *extra):
         self.maker = self.spawn(name, "seqob-maker", "-relay", self.relay_url, "-base", self.gold, "-quote", "BTC", "-side", side,
                                 "-base-amount", WHOLE, "-quote-amount", SATS, "-maker-priv", KEY, "-expiry", "2h",
-                                *self.maker_args(pay_lock))
+                                *self.maker_args(pay_lock), *extra)
         self.wait_said(self.maker, "OFFER_STATUS_OPEN")
         with open(self.maker.log, encoding="utf8") as f:
             self.offer = f.read().split(" offer ")[1].split()[0]

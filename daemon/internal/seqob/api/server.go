@@ -97,6 +97,8 @@ type Server struct {
 	pumpMu sync.Mutex
 	pumped map[string]map[session.Role]int // session id -> role -> live pumps
 
+	notices noticeBoard // the notices makers show each other; see notices.go
+
 	nowFn func() time.Time // optional clock override for tests; defaults to time.Now
 }
 
@@ -158,6 +160,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/trades/report", s.handleTradeReport)
 	mux.HandleFunc("/v1/trades", s.handleAllTrades)
 	mux.HandleFunc("/v1/tickers", s.handleTickers)
+	mux.HandleFunc("/v1/paylock/notices", s.handleNotices)
 	return mux
 }
 
