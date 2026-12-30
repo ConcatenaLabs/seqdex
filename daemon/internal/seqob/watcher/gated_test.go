@@ -379,3 +379,19 @@ func TestSubmitProbeRefusesGatedOrderPastMedianTimeExpiry(t *testing.T) {
 		t.Fatalf("past expiry by MTP: err = %v, want expiry error", err)
 	}
 }
+
+func TestWatcherPublishesMedianTimeWithEmptyBook(t *testing.T) {
+	chain := &mutableMTPChain{fakeChain: newFakeChain()}
+	w := New(chain, newFakeBook(), nil)
+	var got int64
+	w.SetMedianTimeHandler(func(mtp int64) { got = mtp })
+	for _, mtp := range []int64{1750000000, 1750000600, 1750000300} {
+		chain.mtp = mtp
+		if _, err := w.ReconcileOnce(); err != nil {
+			t.Fatal(err)
+		}
+		if got != mtp {
+			t.Fatalf("published median time %d, want %d", got, mtp)
+		}
+	}
+}

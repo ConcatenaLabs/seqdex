@@ -97,7 +97,9 @@ type Server struct {
 	pumpMu sync.Mutex
 	pumped map[string]map[session.Role]int // session id -> role -> live pumps
 
-	nowFn func() time.Time // optional clock override for tests; defaults to time.Now
+	clockMu          sync.Mutex
+	nextClockWarning time.Time
+	nowFn            func() time.Time // optional clock override for tests; defaults to time.Now
 }
 
 func (s *Server) now() time.Time {
@@ -105,6 +107,22 @@ func (s *Server) now() time.Time {
 		return s.nowFn()
 	}
 	return time.Now()
+}
+
+// SetMedianTimePast updates the gated order cutoff even when the book is empty.
+func (s *Server) SetMedianTimePast(mtp int64) {
+	s.validator.SetMedianTimePast(mtp)
+	now := s.now()
+	if mtp <= now.Unix() {
+		return
+	}
+	s.clockMu.Lock()
+	defer s.clockMu.Unlock()
+	if now.Before(s.nextClockWarning) {
+		return
+	}
+	s.nextClockWarning = now.Add(5 * time.Minute)
+	s.log.Printf("WARNING: relay wall clock is %d seconds behind chain tip MTP (wall=%d, MTP=%d)", mtp-now.Unix(), now.Unix(), mtp)
 }
 
 // New builds a Server.
@@ -719,7 +737,7 @@ func (s *Server) liftableOffers(offers []*seqobv1.Offer) []*seqobv1.Offer {
 
 // offerLiftable is the per-offer rule behind liftableOffers.
 func (s *Server) offerLiftable(o *seqobv1.Offer, now int64) bool {
-	if gt := o.GetGatedOrder(); gt != nil && offer.GatedDelistAt(gt) <= now {
+	if gt := o.GetGatedOrder(); gt != nil && s.validator.GatedDelisted(gt, now) {
 		return false
 	}
 	if s.makerConns == nil || !needsLiveMaker(o) {

@@ -23,6 +23,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	seqobv1 "github.com/aejkcs50/seqdex/daemon/api-spec/protobuf/gen/seqob/v1"
@@ -122,6 +123,8 @@ func DefaultConfig() Config {
 
 // Validator validates offers and enforces rate limits.
 type Validator struct {
+	medianTimePast int64 // first for 64-bit atomic alignment
+
 	cfg     Config
 	probe   LivenessProbe
 	book    RestingOffers
@@ -132,6 +135,19 @@ type Validator struct {
 	// emptied. A key is pruned only when it is hit again, so keys that are never
 	// seen twice (fresh pubkeys are free to mint) would otherwise accumulate forever.
 	lastSweep time.Time
+}
+
+// SetMedianTimePast replaces the tip time, which can move backwards on a reorg.
+func (v *Validator) SetMedianTimePast(mtp int64) {
+	atomic.StoreInt64(&v.medianTimePast, mtp)
+}
+
+// GatedDelisted applies the same cutoff to admission and public listings.
+func (v *Validator) GatedDelisted(gt *seqobv1.GatedOrderTerms, now int64) bool {
+	if mtp := atomic.LoadInt64(&v.medianTimePast); mtp > now {
+		now = mtp
+	}
+	return offer.GatedDelistAt(gt) <= now
 }
 
 // SetBook wires the live order book so ValidateOffer can recognize a byte-identical
@@ -977,6 +993,9 @@ func (v *Validator) checkExpiry(o *seqobv1.Offer) error {
 	t := time.Unix(int64(exp), 0)
 	if !t.After(now) {
 		return fmt.Errorf("offer already expired")
+	}
+	if gt := o.GetGatedOrder(); gt != nil && v.GatedDelisted(gt, now.Unix()) {
+		return fmt.Errorf("gated order delist time %d has passed", offer.GatedDelistAt(gt))
 	}
 	if v.cfg.MinExpiry > 0 && t.Before(now.Add(v.cfg.MinExpiry)) {
 		return fmt.Errorf("expiry too soon (min %s)", v.cfg.MinExpiry)
