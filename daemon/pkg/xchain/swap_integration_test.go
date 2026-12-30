@@ -82,7 +82,7 @@ func TestCrossChainSwap(t *testing.T) {
 	t.Logf("2. SEQ leg LOCKED: txid=%s vout=%d (in seq block %s)",
 		seqLeg.Funded.TxID, seqLeg.Funded.Vout, seqBlock)
 
-	// Step 3: anchor-shortened ordering check (the Sequentia value-add).
+	// Step 3: verify anchor ordering before revealing the preimage.
 	ev, err := swap.VerifySeqLegSafe(seqBlock, hp)
 	mustNoErr(t, "verify SEQ leg anchor ordering", err)
 	if !ev.OK {
@@ -90,7 +90,9 @@ func TestCrossChainSwap(t *testing.T) {
 	}
 	t.Logf("3. ANCHOR ORDERING OK: seq-block anchorheight=%d >= BTC-leg height=%d, anchorstatus=%q (node anchorheight=%d)",
 		ev.SeqBlockAnchor, ev.BTCLegHeight, ev.AnchorStatus, ev.NodeAnchorHeight)
-	t.Log("   => SEQ leg needs only ~1 confirmation: a BTC-leg reorg would revert this SEQ block with it (no extra buffer).")
+	// A reorg can remove the BTC leg while the asset transaction returns
+	// to the mempool and is mined again (ConcatenaLabs/seqdex#156).
+	t.Log("   => Anchor ordering verified. Proceeding without extra Bitcoin confirmations carries reorg risk. Even additional confirmations do not guarantee finality.")
 
 	// Step 4: Alice redeems the SEQ leg revealing the preimage.
 	seqRedeem, err := swap.ClaimSEQLeg(seqLeg, aliceClaimSEQ, 100000)

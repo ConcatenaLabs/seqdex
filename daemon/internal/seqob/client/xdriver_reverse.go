@@ -954,11 +954,16 @@ func RunMakerReverse(p MakerReverseParams, in <-chan []byte, send XcSend) (*Make
 	}
 
 	// 5. Measure our OWN BTC leg's confirmation height (broadcast-only earlier)
-	// for the anchor gate: the taker's asset block must anchor at/above it so
-	// a parent reorg reverts both legs together before we reveal anything.
+	// for the anchor gate.
 	// Derived ATOMICALLY (confirmations read either side of the tip read): a parent
 	// block landing between the two RPCs used to inflate this by one, and the gate
 	// then demanded an anchor the taker was never told to reach.
+	//
+	// Before we reveal the secret, the taker's asset block must anchor at or
+	// above that height. If Bitcoin replaces the anchor, the Sequentia block
+	// leaves the chain. Its transactions remain valid, return to the mempool,
+	// and can be mined again without the BTC leg (ConcatenaLabs/seqdex#156).
+	// More Bitcoin confirmations reduce reorg risk without eliminating it.
 	var btcLegHeight int64
 	hDeadline := time.Now().Add(p.Timing.BtcConfWait)
 	for {

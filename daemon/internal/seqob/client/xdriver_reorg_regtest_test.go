@@ -506,6 +506,8 @@ func reorgSellerRun(t *testing.T, e *reorgEnv, dir string) {
 		e.reorgBtc(t, btcLegHeight, payerWallet, btcLegTxid)
 	case "seller":
 		if lh.AnchorHeight <= btcLegHeight {
+			// This fork cannot replace the lock's anchor while preserving the BTC
+			// leg's confirming block.
 			t.Logf("lock anchors at the BTC leg's own height; a reorg of it takes the leg too: no seller attack on this run")
 			return
 		}

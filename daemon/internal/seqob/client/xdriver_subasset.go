@@ -521,8 +521,9 @@ func RunMakerSubAsset(p MakerSubAssetParams, in <-chan []byte, send XcSend) (*Ma
 	}
 
 	// 4. Claim-window guard: never pay the asset unless T_btc is far enough out to
-	//    still claim the BTC after we learn P. On the anchor chain (Bitcoin) confs
-	//    are final, so a comfortable block margin is the whole safety condition.
+	//    still claim the BTC after we learn P. The block margin protects the
+	//    claim window only. A Bitcoin reorg can still remove the BTC HTLC,
+	//    and more confirmations reduce that risk without eliminating it.
 	tip, err := ops.BtcTip()
 	if err != nil {
 		sendXcFail(p.Crypter, send, "btc_tip", err.Error())

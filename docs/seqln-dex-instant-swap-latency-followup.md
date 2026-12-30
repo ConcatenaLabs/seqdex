@@ -11,12 +11,17 @@ longer aspirational. This followup records how we are actually solving the laten
 
 ## Recap of the problem (one paragraph)
 
-Submarine swaps put the BTC leg on Lightning (instant) but keep the asset leg ON-CHAIN, and Lightning does not
-reorg, so the co-reorg atomicity that lets a pure on-chain swap settle at ~1 conf is gone. The seam therefore
-needs a standalone Bitcoin-anchor-depth buffer (~20-30 min) before the party taking the irreversible LN action
-is safe. By anchoring supremacy, "instant + on-chain + strong-final" is impossible: on-chain finality *is*
-anchor depth. The mitigations move that wait off the user's critical path onto the LP, but the on-chain leg,
-and its intrinsic latency, are still there.
+Submarine swaps put the BTC leg on Lightning and keep the asset leg on Sequentia. A settled
+Lightning payment does not reverse with the Bitcoin chain the way an on-chain leg can, though
+a reorg can still displace a channel's funding transaction. When Bitcoin replaces an
+anchor, the corresponding Sequentia block leaves the chain, but its transactions remain
+valid (ConcatenaLabs/seqdex#156, ConcatenaLabs/seqdex#136).
+If Bitcoin replaces the asset block's anchor after Lightning settlement, the asset HTLC
+returns to the mempool with no guarantee of being re-mined, leaving the Lightning leg
+settled while the asset leg is unconfirmed.
+Waiting for Bitcoin confirmations of the anchor before settling (~20–30 min at depth 2–3)
+reduces reorg risk without eliminating it. The mitigations shift that wait to the LP, but
+each trade still requires an on-chain asset transaction.
 
 ## The solution, stated plainly: nothing goes on-chain per trade
 
@@ -27,8 +32,8 @@ That is the pure-LN path, and it is now proven:
 asset-LN leg and a BTC-LN leg, stitched by one shared preimage at a translating node. There is NO on-chain leg
 and therefore NO anchor-depth gate. Proven live through the seqob order-book relay + encrypted courier: ~2.1s,
 both directions (buy the asset with BTC / sell the asset for BTC), atomic refund on failure, and a REAL Bitcoin
-**testnet4** BTC-LN leg (M5), not a stand-in. This is genuinely instant AND final AND zero-reorg-risk, because
-nothing happened on any chain — the whole "impossible triangle" dissolves once the on-chain leg is removed.
+**testnet4** BTC-LN leg (M5), not a stand-in. The trade settles off-chain with no per-trade
+confirmation wait. Channel funding remains subject to reorgs.
 (Detail: `seqln-step2-pure-ln-swaps-design.md`, `seqln` repo `doc/seqln-design/`.)
 
 So the endgame's *value-transfer* half — "the user holds the asset in an asset-LN channel, the sale never
@@ -67,10 +72,13 @@ So the missing link — a non-custodial asset-LN channel a thin wallet can actua
 
 | construction | on-chain per trade | felt latency | strong-final | reorg risk | needs on device |
 | --- | --- | --- | --- | --- | --- |
-| plain-invoice submarine (old) | asset leg | ~30 min BEFORE acting | at anchor depth | seam risk until buried | nothing |
+| plain-invoice submarine (old) | asset leg | ~30 min BEFORE acting | at anchor depth | lower at greater depth, never zero | nothing |
 | hold-invoice reverse buy | asset leg | instant receipt, LP absorbs wait | at anchor depth | priced, capped | nothing |
 | `max_0conf` small sell | asset leg | instant, capped | at anchor depth | priced, capped | nothing |
-| **pure-LN + hosted channel** | **none** | **instant** | **immediately (off-chain)** | **none** | **only the keys (hosted-channel signer)** |
+| **pure-LN + hosted channel** | **none** | **instant** | **immediately (off-chain)** | **channel funding (shared by all four)** | **only the keys (hosted-channel signer)** |
+
+All four constructions rely on Lightning channels whose funding transactions can be
+displaced by a reorg. The first three rows also carry the risk of a reorg affecting the asset HTLC.
 
 The submarine + hold-invoice constructions do not disappear — they become the **fallback**: for a user who has
 no channel yet (first trade / pay-to-open pending), or a trade above the channel's capacity, or a counterparty
