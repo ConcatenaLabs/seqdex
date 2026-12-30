@@ -1,0 +1,127 @@
+<!doctype html><html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Maker desk</title>
+<style>
+:root{--bg:#0b0b0d;--panel:#141417;--panel2:#191920;--line:#26262c;--text:#f2f0ea;--muted:#9b988e;--faint:#85827a;
+--accent:#f5b301;--good:#3ecf7a;--bad:#ff6b6b;--warn:#ffb84d;--mono:ui-monospace,'Cascadia Mono',Consolas,Menlo,monospace}
+*{box-sizing:border-box}
+html,body{background:var(--bg);color:var(--text);margin:0}
+body{font-family:'Segoe UI',system-ui,-apple-system,sans-serif;font-size:15px;line-height:1.45}
+.wrap{max-width:1080px;margin:0 auto;padding:20px 18px 48px}
+header{display:flex;align-items:flex-end;gap:14px;padding:6px 0 16px;flex-wrap:wrap}
+h1{font-size:1.25rem;margin:0;font-weight:650}
+.sub{color:var(--muted);font-size:.82rem}
+.picks{margin-left:auto;display:flex;gap:14px;flex-wrap:wrap}
+.pick{display:flex;border:1px solid var(--line);border-radius:5px;overflow:hidden}
+.pick button{background:none;border:0;color:var(--muted);font:inherit;font-size:.82rem;padding:6px 12px;cursor:pointer}
+.pick button+button{border-left:1px solid var(--line)}
+.pick button[aria-pressed=true]{background:var(--panel2);color:var(--accent);font-weight:650}
+button:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.note{padding:11px 14px;border:1px solid var(--line);border-left:3px solid var(--warn);background:var(--panel);margin-bottom:14px;font-size:.88rem}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:6px;margin-bottom:14px;overflow:hidden}
+.card h2{font-size:.95rem;font-weight:650;margin:0;padding:13px 16px 4px}
+.card h2+.sub{padding:0 16px 10px}
+.top{display:grid;grid-template-columns:minmax(230px,1fr) 2fr}
+.net{padding:18px 18px 16px;border-right:1px solid var(--line)}
+.net .big{font-family:var(--mono);font-size:2rem;font-weight:700;letter-spacing:-.02em;white-space:nowrap}
+.sum{padding:8px 0}
+.row{display:flex;gap:10px;align-items:baseline;padding:7px 18px;font-size:.93rem}
+.row .v{margin-left:auto;font-family:var(--mono);font-weight:600;white-space:nowrap}
+.row small{color:var(--faint);display:block;font-size:.78rem}
+.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));border-top:1px solid var(--line)}
+.fact{padding:12px 18px;border-right:1px solid var(--line)}
+.fact b{font-family:var(--mono);font-size:1.1rem;display:block}
+@media(max-width:700px){.top{grid-template-columns:1fr}.net{border-right:0;border-bottom:1px solid var(--line)}.picks{margin-left:0}}
+svg{display:block;width:100%;height:170px}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:.86rem}
+th{font-weight:600;color:var(--faint);text-align:right;padding:8px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:8px 12px;border-bottom:1px solid rgba(255,255,255,.05);text-align:right;white-space:nowrap;font-family:var(--mono)}
+th:nth-child(-n+3),td:nth-child(-n+3){text-align:left}
+#assets th:nth-child(n+2),#assets td:nth-child(n+2){text-align:right}
+tr:last-child td{border-bottom:0}
+td.w{font-family:inherit}
+.up{color:var(--good)}.down{color:var(--bad)}.dim{color:var(--faint)}.warn{color:var(--warn)}
+a{color:inherit}
+.empty{padding:14px 18px;color:var(--muted)}
+</style></head><body><div class="wrap">
+<header><div><h1>Maker desk</h1><div class="sub" id="when">Reading…</div></div>
+<div class="picks"><div class="pick" id="who" role="group" aria-label="Whose swaps"></div><div class="pick" id="span" role="group" aria-label="Period"></div></div></header>
+<div id="notes"></div>
+<div class="card"><div class="top"><div class="net"><div class="sub">Net result</div><div class="big" id="net"></div><div class="sub" id="netsub"></div></div>
+<div class="sum" id="sum"></div></div><div class="facts" id="facts"></div></div>
+<div class="card"><h2>Net result by day</h2><div class="sub">Last 30 days, UTC. Bars are satoshis earned or lost on the swaps agreed that day.</div><div id="chart"></div></div>
+<div class="card"><h2>By asset</h2><div class="sub">Since the ledger started.</div><div class="scroll"><table id="assets"></table></div></div>
+<div class="card"><h2>Latest swaps</h2><div class="sub">Spread is measured against the market price at the moment the swap was agreed.</div><div class="scroll"><table id="swaps"></table></div></div>
+</div>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const el = (t, c, s) => { const e = document.createElement(t); if (c) e.className = c; if (s != null) e.textContent = s; return e; };
+const num = (n, d = 0) => Number(n).toLocaleString('en-US', { maximumFractionDigits: d, minimumFractionDigits: 0 }).replace(/,/g, ' ');
+const sats = (n) => n == null ? '–' : (Math.round(n) > 0 ? '+' : Math.round(n) < 0 ? '−' : '') + num(Math.abs(Math.round(n)));
+const tone = (n) => n == null || Math.round(n) === 0 ? 'dim' : n > 0 ? 'up' : 'down';
+const btc = (s) => (s / 1e8).toLocaleString('en-US', { maximumFractionDigits: s >= 1e7 ? 4 : 6 });
+const pct = (bps) => bps == null ? '–' : num(bps / 100, 3) + '%';
+const hours = (s) => s == null ? '–' : s < 5400 ? num(s / 60) + ' min' : num(s / 3600, 1) + ' h';
+const WHO = { all: 'All', user: 'People', bot: 'Simulated' }, SPAN = { today: 'Today', '7d': '7 days', '30d': '30 days', all: 'All' };
+const OUT = { sold: ['Sold', ''], bought: ['Bought', ''], settling: ['Paid, settling', 'dim'], open: ['Open', 'dim'], unpaid: ['Not paid', 'warn'], cancelled: ['Taken back', 'warn'], lost: ['Paid too late', 'down'] };
+let data = null, who = 'all', span = '7d';
+
+function picks(id, names, now, set){
+  const box = $(id); box.textContent = '';
+  for (const [k, n] of Object.entries(names)){ const b = el('button', null, n); b.type = 'button'; b.setAttribute('aria-pressed', String(k === now)); b.onclick = () => { set(k); draw(); }; box.appendChild(b); }
+}
+function row(box, name, why, v, cls){ const r = el('div', 'row'), k = el('div', null, name); if (why) k.appendChild(el('small', null, why)); r.append(k, el('div', 'v ' + (cls || ''), v)); box.appendChild(r); }
+function table(id, heads, rows, none){
+  const t = $(id); t.textContent = '';
+  if (!rows.length){ const c = t.insertRow().insertCell(); c.className = 'w empty'; c.textContent = none; return; }
+  const h = t.createTHead().insertRow(); for (const x of heads) h.appendChild(el('th', null, x));
+  const b = t.createTBody(); for (const r of rows){ const tr = b.insertRow(); for (const [s, c, href] of r){ const td = tr.insertCell(); td.className = c || ''; if (href){ const a = el('a', null, s); a.href = href; a.target = '_blank'; a.rel = 'noopener'; td.appendChild(a); } else td.textContent = s; } }
+}
+function chart(days){
+  const NS = 'http://www.w3.org/2000/svg', W = 1040, H = 170, box = $('chart'); box.textContent = '';
+  if (!days.some((d) => d.swaps || d.unpaid)){ box.appendChild(el('div', 'empty', 'No swaps in the last 30 days.')); return; }
+  const s = document.createElementNS(NS, 'svg'); s.setAttribute('viewBox', `0 0 ${W} ${H}`); s.setAttribute('preserveAspectRatio', 'none'); s.setAttribute('role', 'img'); s.setAttribute('aria-label', 'Net result for each of the last 30 days');
+  const top = Math.max(0, ...days.map((d) => d.net)), low = Math.min(0, ...days.map((d) => d.net)), y = (v) => 14 + (top - v) / (top - low || 1) * (H - 34), w = W / days.length;
+  const add = (n, a, title) => { const e = document.createElementNS(NS, n); for (const k in a) e.setAttribute(k, a[k]); if (title){ const t = document.createElementNS(NS, 'title'); t.textContent = title; e.appendChild(t); } s.appendChild(e); };
+  days.forEach((d, i) => { if (!d.swaps && !d.unpaid) return; const a = y(Math.max(0, d.net)), b = y(Math.min(0, d.net));
+    add('rect', { x: i * w + 4, width: w - 8, y: a, height: Math.max(2, b - a), fill: d.net < 0 ? 'var(--bad)' : 'var(--good)' }, `${new Date(d.t * 1000).toISOString().slice(0, 10)}: ${sats(d.net)} sats, ${d.swaps} paid, ${d.unpaid} not paid`); });
+  add('line', { x1: 0, x2: W, y1: y(0), y2: y(0), stroke: 'var(--line)' }); box.appendChild(s);
+  const l = el('div', 'row sub'); l.append(el('span', null, new Date(days[0].t * 1000).toISOString().slice(0, 10)), el('span', 'v', 'today')); box.appendChild(l);
+}
+function draw(){
+  picks('who', WHO, who, (k) => { who = k; }); picks('span', SPAN, span, (k) => { span = k; });
+  if (!data) return;
+  const v = data.views[who], k = v.spans[span], age = Date.now() / 1000 - data.updated;
+  $('when').textContent = `${data.network} · updated ${new Date(data.updated * 1000).toLocaleString()} · ledger started ${new Date(data.since * 1000).toLocaleDateString()}`;
+  const notes = $('notes'); notes.textContent = '';
+  if (age > 600) notes.appendChild(el('div', 'note', `The ledger has not written anything for ${hours(age)}. The figures below are from then.`));
+  for (const p of data.problems) notes.appendChild(el('div', 'note', 'Could not be read: ' + p));
+  if (k.unpriced) notes.appendChild(el('div', 'note', `${k.unpriced} swap${k.unpriced > 1 ? 's have' : ' has'} no market price for the moment it was agreed, so its spread is not counted.`));
+  if (k.fees_unknown) notes.appendChild(el('div', 'note', `${k.fees_unknown} swap${k.fees_unknown > 1 ? 's have' : ' has'} a fee still to be read: the real cost may be slightly higher.`));
+  $('net').textContent = sats(k.net); $('net').className = 'big ' + tone(k.net);
+  $('netsub').textContent = `sats, on ${btc(k.volume)} BTC traded in ${num(k.swaps)} swap${k.swaps === 1 ? '' : 's'}`;
+  const sum = $('sum'); sum.textContent = '';
+  row(sum, 'Spread earned', 'Our price against the market price', sats(k.spread), tone(k.spread));
+  row(sum, 'Network fees on paid swaps', 'Both chains', sats(-(k.fees - k.fees_unpaid)), tone(-(k.fees - k.fees_unpaid)));
+  row(sum, 'Network fees on swaps not paid', 'Locking the asset and taking it back', sats(-k.fees_unpaid), tone(-k.fees_unpaid));
+  if (k.lost) row(sum, 'Paid too late', 'Bitcoin spent, asset not received', num(k.lost), 'down');
+  const facts = $('facts'); facts.textContent = '';
+  const fact = (b, s) => { const f = el('div', 'fact'); f.append(el('b', null, b), el('span', 'sub', s)); facts.appendChild(f); };
+  fact(pct(k.spread_bps), 'average spread earned'); fact(pct(k.even_bps), 'spread needed to cover the fees');
+  fact(k.unpaid_share == null ? '–' : num(k.unpaid_share * 100, 1) + '%', `of locks not paid (${num(k.unpaid)})`);
+  fact(num(k.held_unpaid_btc_hours, 4), 'BTC × hours held by swaps not paid'); fact(num(k.open), `open now, ${btc(k.open_worth)} BTC of asset locked`);
+  chart(v.days);
+  table('assets', ['Asset', 'Swaps', 'Volume, BTC', 'Spread', 'Fees', 'Net', 'Not paid', 'Average spread', 'To cover fees'], Object.entries(v.assets).map(([t, a]) => [[t, 'w'], [num(a.swaps)], [btc(a.volume)], [sats(a.spread), tone(a.spread)], [sats(-a.fees), tone(-a.fees)], [sats(a.net), tone(a.net)], [num(a.unpaid)], [pct(a.spread_bps)], [pct(a.even_bps)]]), 'No swaps yet.');
+  table('swaps', ['Agreed', 'Swap', 'Outcome', 'Price, sats', 'Spread', 'Fees', 'Net', 'Asset locked for', 'Market since', 'Customer'], data.swaps.filter((s) => who === 'all' || s.who === who).slice(0, 100).map((s) => [
+    [new Date(s.t * 1000).toLocaleString(), 'w'], [`${s.side === 'sell' ? 'Sell' : 'Buy'} ${num(s.amount, 6)} ${s.ticker}`, 'w', data.explorer ? data.explorer + s.lock : null], [...OUT[s.outcome].slice(0, 1), 'w ' + OUT[s.outcome][1]], [num(s.price_sat)],
+    [sats(s.spread), tone(s.spread)], [(s.fee_known ? '' : '≥ ') + num(Math.round(s.fee)), s.fee ? '' : 'dim'], [sats(s.net), tone(s.net)], [hours(s.held), s.outcome === 'unpaid' ? 'warn' : 'dim'], [s.move_bps == null ? '–' : (s.move_bps > 0 ? '+' : s.move_bps < 0 ? '−' : '') + pct(Math.abs(s.move_bps)), 'dim'], [s.who === 'bot' ? 'simulated' : 'person', 'w dim']]), 'No swaps yet.');
+}
+async function read(){
+  try { const r = await fetch('data.json', { cache: 'no-store' }); if (!r.ok) throw new Error('HTTP ' + r.status); data = await r.json(); draw(); }
+  catch (e){ if (!data) $('when').textContent = 'The ledger’s figures cannot be read just now (' + e.message + ').'; }
+}
+draw(); read(); setInterval(read, 30000);
+</script></body></html>

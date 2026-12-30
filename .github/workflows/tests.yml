@@ -57,3 +57,5 @@ jobs:
         env:
           OCEAN_NATIVE_ASSET: abababababababababababababababababababababababababababababababab
         run: OCEAN_DATADIR=$(mktemp -d) go test ./...
+      - name: maker desk tests
+        run: python3 daemon/tools/makerdesk/test_desk.py
