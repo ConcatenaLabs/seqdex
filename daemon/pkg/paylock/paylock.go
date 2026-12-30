@@ -379,7 +379,7 @@ func (w *Wallet) fundSeq(outs []interface{}, asset string) (*seqTx, string, erro
 		if err != nil {
 			return nil, "", err
 		}
-		refused, err := w.refusedFunding(dec)
+		refused, err := w.refusedFunding(dec, asset)
 		var spent, aside []map[string]interface{}
 		for _, in := range dec.Vin {
 			coin := map[string]interface{}{"txid": in.Txid, "vout": in.Vout}
@@ -589,7 +589,8 @@ func (w *Wallet) decodeSeq(raw string) (*seqTx, error) {
 	return &t, nil
 }
 
-func (w *Wallet) refusedFunding(tx *seqTx) (map[string]bool, error) {
+// refusedFunding names the transactions a buyer of `asset` would not take a lock funded from.
+func (w *Wallet) refusedFunding(tx *seqTx, asset string) (map[string]bool, error) {
 	seen, ids := map[string]bool{}, []string{}
 	for _, in := range tx.Vin {
 		if !seen[in.Txid] {
@@ -600,7 +601,7 @@ func (w *Wallet) refusedFunding(tx *seqTx) (map[string]bool, error) {
 	var out struct {
 		Refused map[string]string `json:"refused"`
 	}
-	if err := w.run(&out, "check-funding", "--txid", strings.Join(ids, ",")); err != nil {
+	if err := w.run(&out, "check-funding", "--txid", strings.Join(ids, ","), "--asset", asset); err != nil {
 		return nil, err
 	}
 	refused := map[string]bool{}
