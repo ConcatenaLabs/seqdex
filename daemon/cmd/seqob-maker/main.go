@@ -207,6 +207,11 @@ func main() {
 	payLockService := flag.String("pay-lock-service", "", "cross: URL of the completion service that finishes a paid swap (paylock serve)")
 	payLockTokenFile := flag.String("pay-lock-service-token-file", "", "cross: file with the completion service's token")
 	payLockCoins := flag.Int("pay-lock-coins", 8, "cross: keep the funds an offer gives in at least this many coins of the wallet, so as many takers can be served at once (0: leave the coins as they are)")
+	payLockNotice := flag.Bool("pay-lock-notice", true, "cross: before locking, have the buyer set aside, signed, the bitcoin it will pay with, and refuse bitcoin set aside for another lock that is open or was never paid")
+	payLockTrace := flag.Int("pay-lock-trace", 25, "cross: how many transactions back to follow bitcoin that moved while a lock was open")
+	payLockWindow := flag.Int("pay-lock-window", 24, "cross: how many Bitcoin blocks back to follow it at most")
+	payLockCooldown := flag.Duration("pay-lock-cooldown", 24*time.Hour, "cross: how long after its deadline a lock nobody paid keeps the buyer's bitcoin refused")
+	payLockSurge := flag.Int("pay-lock-surge", 5, "cross: with this many unpaid locks in a day, refuse also bitcoin that cannot be followed (0: never)")
 	payLockMargin := flag.Uint("pay-lock-margin", 0, "cross: Bitcoin blocks a payment-lock buyer has to confirm its payment (0: paylock's default, 6)")
 	xstateDir := flag.String("xstate-dir", "xmaker-sessions", "cross: directory for per-lift session state (keys/legs; the recovery material)")
 	resume := flag.Bool("resume", false, "instead of serving, finish every non-terminal session in -xstate-dir (post-restart on-chain claim/refund: cross, submarine, submarine-reverse, subasset, subasset-sell, gated) and exit; pass -maker-priv for sub-asset BUY claims. With -mode restricted, finish saved restricted swaps and DvP trades (with -quote-asset, resume DvP trades without -btc-rpc): claim BTC/assets, refund expired locks, or respend unmined DvP paying coins after their wait; exits non-zero while something is still owed")
@@ -442,7 +447,9 @@ func main() {
 			btcFeeRate: *btcFeeRate,
 			requote:    *requote,
 			payLock: payLockConfig{bin: *payLockBin, service: *payLockService, tokenFile: *payLockTokenFile,
-				margin: uint32(*payLockMargin), coins: *payLockCoins},
+				margin: uint32(*payLockMargin), coins: *payLockCoins,
+				notice: noticeConfig{off: !*payLockNotice, surgeAt: *payLockSurge,
+					rules: paylock.NoticeRules{Trace: *payLockTrace, Window: *payLockWindow, Cooldown: *payLockCooldown}}},
 		})
 		return
 	}
@@ -1735,6 +1742,14 @@ func serveCross(ws *crossWS, wsURL string, o *seqobv1.Offer, cfg crossMakerConfi
 	var payLocks *payLockServer
 	if payLock != nil {
 		payLocks = &payLockServer{w: payLock, dir: cfg.stateDir, book: book, changed: changed}
+		if !cfg.payLock.notice.off && !book.reverse {
+			desk, err := newNoticeDesk(cfg.payLock.notice, payLock, cfg.stateDir, wsURL, cfg.makerKey)
+			if err != nil {
+				fatal("payment-lock notices: %v", err)
+			}
+			payLocks.notices = desk
+			go desk.refresh()
+		}
 		go payLocks.adopt(cfg.payLock.coins)
 	}
 

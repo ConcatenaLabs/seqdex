@@ -130,7 +130,7 @@ func cmdXPay(args []string) {
 	if take > whole {
 		fatal("-amount %d exceeds the offer's %d", take, whole)
 	}
-	p.Asset, p.Atoms = target.GetPair().GetBaseAsset(), take
+	p.Asset, p.Atoms, p.MakerKey = target.GetPair().GetBaseAsset(), take, target.GetMakerPubkey()
 	if buy {
 		p.Sats = client.ProportionalBtc(target.GetWantAmount(), take, whole)
 	} else {

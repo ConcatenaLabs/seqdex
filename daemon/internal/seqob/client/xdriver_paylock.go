@@ -9,7 +9,7 @@ package client
 //	maker -> pay_lock_terms{terms}        a maker without it answers its hash-lock terms
 //
 //	the taker buys                        the taker sells
-//	taker -> pay_lock_accept
+//	taker -> pay_lock_accept{coins}      the bitcoin it sets aside for this lock, if asked
 //	maker -> pay_lock_locked{lock}        taker -> pay_lock_locked{lock}
 //	taker  : checks the lock, pays        maker  : checks the lock, pays
 //	taker -> pay_lock_claims{claims}      maker -> pay_lock_claims{claims}
@@ -51,6 +51,8 @@ type XcPayLock struct {
 	Txid       string         `json:"txid,omitempty"`        // pay_lock_locked
 	Vout       uint32         `json:"vout,omitempty"`        // pay_lock_locked
 	Claims     []string       `json:"claims,omitempty"`      // pay_lock_claims: anyone may complete them
+	Notice     bool           `json:"notice,omitempty"`      // pay_lock_terms: the maker asks what bitcoin will pay
+	Coins      []paylock.Coin `json:"coins,omitempty"`       // pay_lock_accept: that bitcoin, set aside and signed for
 }
 
 // ErrPayLockUnsupported says the maker answered with its hash-lock terms, or refused the
@@ -70,7 +72,9 @@ type PayLockOps interface {
 	LockSpent(l *paylock.Lock) (string, error)
 	CheckLock(t *paylock.Terms, l *paylock.Lock) ([]string, error)
 	SignClaims(t *paylock.Terms, l *paylock.Lock, buyer *xchain.Key) (*paylock.Claims, error)
-	SignPayment(t *paylock.Terms) (*paylock.Payment, error)
+	SetAside(t *paylock.Terms, maker string) ([]paylock.Coin, error)
+	ReleaseCoins(coins []paylock.Coin)
+	SignPayment(t *paylock.Terms, aside []paylock.Coin) (*paylock.Payment, error)
 	ReleasePayment(p *paylock.Payment)
 	HandOver(t *paylock.Terms, l *paylock.Lock, c *paylock.Claims, p *paylock.Payment) (string, error)
 	SendPayment(p *paylock.Payment) error
@@ -99,6 +103,7 @@ type PayLockState struct {
 	ReceiveKey string           `json:"receive_key,omitempty"` // the seller's Bitcoin key
 	Terms      *paylock.Terms   `json:"terms,omitempty"`
 	Lock       *paylock.Lock    `json:"lock,omitempty"`
+	Coins      []paylock.Coin   `json:"coins,omitempty"` // buyer: the bitcoin set aside for the payment
 	Claims     *paylock.Claims  `json:"claims,omitempty"`
 	Payment    *paylock.Payment `json:"payment,omitempty"`
 	Job        string           `json:"job,omitempty"`
@@ -146,6 +151,11 @@ type PayLockParams struct {
 	Poll      time.Duration // default 10s
 	Timing    XcTiming
 	Log       func(format string, args ...interface{})
+	// MakerKey is the key the offer is signed with, hex: a buying taker's notice names it.
+	MakerKey string
+	// CheckBuyer decides, before a maker that sells locks, whether it does for a buyer who sets
+	// these coins aside. Nil asks the buyer for none.
+	CheckBuyer func(t *paylock.Terms, coins []paylock.Coin) (*paylock.Refusal, error)
 	// AcceptWait bounds how long a maker keeps a slice for a buyer that has its terms and is
 	// deciding (default 3m). Nothing is locked meanwhile.
 	AcceptWait time.Duration
@@ -363,12 +373,24 @@ func RunPayLockMakerSell(p PayLockParams, req *XcMsg, in <-chan []byte, send XcS
 	if err := p.save(s, PayLockAgreed); err != nil {
 		return s, err
 	}
-	if err := sendPayLock(&p, send, XcPayLockTerms, &XcPayLock{Terms: s.Terms}); err != nil {
+	if err := sendPayLock(&p, send, XcPayLockTerms, &XcPayLock{Terms: s.Terms, Notice: p.CheckBuyer != nil}); err != nil {
 		return s, err
 	}
-	if _, err := recvPayLock(inbox(in), p.Crypter, XcPayLockAccept, p.AcceptWait); err != nil {
+	pl, err := recvPayLock(inbox(in), p.Crypter, XcPayLockAccept, p.AcceptWait)
+	if err != nil {
 		sendXcFail(p.Crypter, send, "expired", "the terms were not accepted in time")
 		return s, err
+	}
+	if p.CheckBuyer != nil {
+		no, err := p.CheckBuyer(s.Terms, pl.Coins)
+		if err != nil {
+			sendXcFail(p.Crypter, send, "failed", "this maker cannot check the bitcoin now")
+			return s, err
+		}
+		if no != nil {
+			sendXcFail(p.Crypter, send, no.Code, no.Why)
+			return s, no
+		}
 	}
 	return s, p.sell(s, send)
 }
@@ -418,10 +440,21 @@ func RunPayLockTakerBuy(p PayLockParams, send XcSend, recv XcRecv) (*PayLockStat
 		return nil, err
 	}
 	s.Terms = pl.Terms
-	if err := sendPayLock(&p, send, XcPayLockAccept, &XcPayLock{}); err != nil {
+	if pl.Notice {
+		if s.Coins, err = p.Ops.SetAside(s.Terms, p.MakerKey); err != nil {
+			sendXcFail(p.Crypter, send, "cancelled", "the buyer has no bitcoin to pay with")
+			return nil, err
+		}
+	}
+	if err := sendPayLock(&p, send, XcPayLockAccept, &XcPayLock{Coins: s.Coins}); err != nil {
+		p.Ops.ReleaseCoins(s.Coins)
 		return nil, err
 	}
-	return s, p.buy(s, send, recv)
+	err = p.buy(s, send, recv)
+	if s.Payment == nil {
+		p.Ops.ReleaseCoins(s.Coins)
+	}
+	return s, err
 }
 
 // RunPayLockMakerBuy serves a selling taker: the maker pays once the taker's lock passes
@@ -594,7 +627,7 @@ func (p *PayLockParams) buy(s *PayLockState, send XcSend, recv XcRecv) error {
 	if s.Claims, err = p.Ops.SignClaims(s.Terms, s.Lock, key); err != nil {
 		return err
 	}
-	if s.Payment, err = p.Ops.SignPayment(s.Terms); err != nil {
+	if s.Payment, err = p.Ops.SignPayment(s.Terms, s.Coins); err != nil {
 		return err
 	}
 	// Signing took time, and the payment cannot be taken back once it is sent: look again.

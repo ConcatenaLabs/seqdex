@@ -34,6 +34,8 @@ type plChain struct {
 	why       []string // why the lock is not payable
 	handOvers int
 	released  int
+	freed     int
+	paidWith  []paylock.Coin
 	refunds   int
 	noService bool
 	collects  int
@@ -119,7 +121,12 @@ func (o plOps) CheckLock(*paylock.Terms, *paylock.Lock) (why []string, err error
 func (o plOps) SignClaims(*paylock.Terms, *paylock.Lock, *xchain.Key) (*paylock.Claims, error) {
 	return &paylock.Claims{Raw: []string{"c1", "c2"}, Txids: []string{"t1", "t2"}}, nil
 }
-func (o plOps) SignPayment(*paylock.Terms) (*paylock.Payment, error) {
+func (o plOps) SetAside(_ *paylock.Terms, maker string) ([]paylock.Coin, error) {
+	return []paylock.Coin{{Txid: "u", Sig: "by " + maker}}, nil
+}
+func (o plOps) ReleaseCoins(c []paylock.Coin) { o.with(func(w *plChain) { w.freed += len(c) }) }
+func (o plOps) SignPayment(_ *paylock.Terms, aside []paylock.Coin) (*paylock.Payment, error) {
+	o.with(func(c *plChain) { c.paidWith = aside })
 	return &paylock.Payment{Txid: "pay", Raw: "01", Cancel: "02"}, nil
 }
 func (o plOps) ReleasePayment(*paylock.Payment) { o.with(func(c *plChain) { c.released++ }) }
@@ -434,5 +441,42 @@ func TestPayLockUnavailableFallsBack(t *testing.T) {
 	m, err := recvXcType(inbox(Replay(first, in)), mc, XcTermsRequest, time.Second)
 	if err != nil || m.PayLock == nil {
 		t.Fatalf("the request was lost: %v", err)
+	}
+}
+
+// A maker that asks what bitcoin will pay locks only when it is satisfied, and the buyer then
+// pays with that bitcoin. Refused, the buyer is told why and its bitcoin is free again.
+func TestPayLockMakerAsksBeforeItLocks(t *testing.T) {
+	var asked []paylock.Coin
+	answer := func(no *paylock.Refusal, err error) func(maker, taker *PayLockParams) {
+		return func(maker, taker *PayLockParams) {
+			taker.MakerKey = "02ab"
+			maker.CheckBuyer = func(_ *paylock.Terms, coins []paylock.Coin) (*paylock.Refusal, error) {
+				asked = coins
+				return no, err
+			}
+		}
+	}
+	c := &plChain{tip: 100}
+	maker, taker := plTrade(t, c, true, answer(nil, nil))
+	if maker.err != nil || taker.err != nil || len(asked) != 1 || asked[0].Sig != "by 02ab" {
+		t.Fatalf("maker %v, taker %v, asked %v", maker.err, taker.err, asked)
+	}
+	if len(c.paidWith) != 1 || c.paidWith[0] != asked[0] || c.freed != 0 {
+		t.Fatalf("paid with %v, freed %d", c.paidWith, c.freed)
+	}
+	for want, edit := range map[string]func(maker, taker *PayLockParams){
+		"utxo_busy": answer(&paylock.Refusal{Code: "utxo_busy", Why: "set aside for another"}, nil),
+		"failed":    answer(nil, errors.New("no node")),
+	} {
+		c := &plChain{tip: 100}
+		maker, taker := plTrade(t, c, true, edit)
+		if maker.err == nil || taker.err == nil || !strings.Contains(taker.err.Error(), want) || c.locked || c.freed != 1 {
+			t.Fatalf("%s: maker %v, taker %v, locked %v, freed %d", want, maker.err, taker.err, c.locked, c.freed)
+		}
+	}
+	// A maker that sells for bitcoin asks; one that buys has nobody to ask.
+	if maker, taker := plTrade(t, &plChain{tip: 100}, false, answer(nil, errors.New("no"))); maker.err != nil || taker.err != nil {
+		t.Fatalf("maker %v, taker %v", maker.err, taker.err)
 	}
 }

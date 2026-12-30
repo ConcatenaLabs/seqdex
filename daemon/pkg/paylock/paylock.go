@@ -851,7 +851,7 @@ func (w *Wallet) fee(t *Terms) uint64 {
 // SignPayment builds and signs the buyer's payment, checked against the terms, and the
 // cancel that takes it back. Neither is sent. The payment's coins stay reserved in the
 // wallet; ReleasePayment frees them.
-func (w *Wallet) SignPayment(t *Terms) (*Payment, error) {
+func (w *Wallet) SignPayment(t *Terms, aside []Coin) (*Payment, error) {
 	_, addr, err := w.scripts(t)
 	if err != nil {
 		return nil, err
@@ -859,8 +859,12 @@ func (w *Wallet) SignPayment(t *Terms) (*Payment, error) {
 	rpc := w.BtcChain.RPC()
 	rate, _ := w.BtcChain.GoingRate()
 	var raw string
+	ins := []interface{}{}
+	for _, c := range aside {
+		ins = append(ins, map[string]interface{}{"txid": c.Txid, "vout": c.Vout})
+	}
 	// nLockTime at the floor: no reorganization can mine the payment where it opens nothing.
-	if err := rpc.Call(&raw, "createrawtransaction", []interface{}{},
+	if err := rpc.Call(&raw, "createrawtransaction", ins,
 		[]interface{}{map[string]interface{}{addr: coins(t.PriceSat)}}, t.Floor, true); err != nil {
 		return nil, err
 	}
@@ -869,8 +873,13 @@ func (w *Wallet) SignPayment(t *Terms) (*Payment, error) {
 		Fee json.Number `json:"fee"`
 	}
 	if err := rpc.Call(&funded, "fundrawtransaction", raw, map[string]interface{}{
-		"replaceable": true, "lockUnspents": true, "fee_rate": fmt.Sprintf("%.3f", rate),
+		"replaceable": true, "lockUnspents": true, "fee_rate": fmt.Sprintf("%.3f", rate), "add_inputs": len(aside) == 0,
 	}); err != nil {
+		if len(aside) > 0 {
+			// Spent meanwhile, or short of a fee that rose: the seller has locked, so any coin pays.
+			w.ReleaseCoins(aside)
+			return w.SignPayment(t, nil)
+		}
 		return nil, err
 	}
 	p := &Payment{Raw: funded.Hex}

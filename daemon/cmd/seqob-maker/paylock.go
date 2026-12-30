@@ -29,6 +29,7 @@ type payLockConfig struct {
 	bin, service, tokenFile string
 	margin                  uint32
 	coins                   int // how many coins to keep the wallet in
+	notice                  noticeConfig
 }
 
 func (c payLockConfig) enabled() bool { return c.bin != "" && c.service != "" }
@@ -131,12 +132,14 @@ type payLockServer struct {
 	book *crossBook
 	// changed is called whenever a slice was sold or came back.
 	changed func()
+	// notices is what this maker asks of a buyer before it locks; nil asks nothing.
+	notices *noticeDesk
 }
 
 // follow is what every save of a maker's swap also does: it reports a trade once, when it
 // counts. That is when the payment is in Bitcoin's chain for a maker that sold, and when
 // the claim is final for a maker that bought.
-func (ps *payLockServer) follow(rec *payLockRecord, report func(atoms, sats uint64, txid string)) func(*client.PayLockState) error {
+func (ps *payLockServer) follow(sid string, rec *payLockRecord, report func(atoms, sats uint64, txid string)) func(*client.PayLockState) error {
 	return func(s *client.PayLockState) error {
 		counts := s.Status == client.PayLockDone || (s.Role == "seller" && s.Status == client.PayLockPaid)
 		first := counts && !s.Reported
@@ -148,6 +151,9 @@ func (ps *payLockServer) follow(rec *payLockRecord, report func(atoms, sats uint
 				s.Reported = false
 			}
 			return err
+		}
+		if ps.notices != nil && s.Lock != nil {
+			ps.notices.follow(sid, s)
 		}
 		if first {
 			txid := s.ClaimTxid
@@ -185,7 +191,12 @@ func (ps *payLockServer) serve(sid string, atoms uint64, p client.PayLockParams,
 	}
 	defer rec.close()
 	p.Ops, p.Atoms, p.Sats = ps.w, atoms, ps.book.priceFor(atoms, req.BtcAmount)
-	p.OnUpdate = ps.follow(rec, func(atoms, sats uint64, txid string) {
+	if !reverse && ps.notices != nil {
+		p.CheckBuyer = func(t *paylock.Terms, coins []paylock.Coin) (*paylock.Refusal, error) {
+			return ps.notices.check(sid, t, coins)
+		}
+	}
+	p.OnUpdate = ps.follow(sid, rec, func(atoms, sats uint64, txid string) {
 		sold = true
 		ps.book.sell(atoms, atoms, sats, txid)
 		p.Log("PAYMENT-LOCK SWAP SETTLED: %d atoms for %d sats, %s; offer: %s", atoms, sats, txid, ps.book)
@@ -211,6 +222,9 @@ func (ps *payLockServer) serve(sid string, atoms uint64, p client.PayLockParams,
 	case !sold && (st == nil || st.Finished() || st.Lock == nil || (st.Role == "buyer" && st.Payment == nil)):
 		ps.book.giveBack(atoms)
 	}
+	if ps.notices != nil && (st == nil || st.Lock == nil) {
+		ps.notices.follow(sid, nil) // no lock was made: the buyer's bitcoin is free
+	}
 	if st != nil && !st.Finished() && st.Lock == nil && st.Terms != nil {
 		st.Status = client.PayLockCancelled // nothing was committed, so no later process takes it up
 		_ = rec.save(st)
@@ -230,11 +244,11 @@ func (ps *payLockServer) adopt(coins int) {
 		if err := ps.keepCoins(coins); err != nil {
 			fmt.Printf("payment lock: splitting the wallet's coins: %v\n", err)
 		}
-		resumePayLocks(ps.w, ps.dir, func(rec *payLockRecord, s *client.PayLockState) func(*client.PayLockState) error {
+		resumePayLocks(ps.w, ps.dir, func(sid string, rec *payLockRecord, s *client.PayLockState) func(*client.PayLockState) error {
 			if s.Terms == nil || s.Terms.Asset != ps.book.o.GetPair().GetBaseAsset() || (s.Role == "buyer") != ps.book.reverse {
 				return nil
 			}
-			return ps.follow(rec, ps.book.recordTrade)
+			return ps.follow(sid, rec, ps.book.recordTrade)
 		}, false)
 		time.Sleep(time.Minute)
 	}
@@ -264,7 +278,7 @@ func (ps *payLockServer) keepCoins(n int) error {
 // resumePayLocks takes up every unfinished payment-lock swap no live process holds and that
 // `save` wants (a nil save leaves it), each in its own goroutine. wait returns when all end.
 func resumePayLocks(w *paylock.Wallet, dir string,
-	save func(*payLockRecord, *client.PayLockState) func(*client.PayLockState) error, wait bool) {
+	save func(string, *payLockRecord, *client.PayLockState) func(*client.PayLockState) error, wait bool) {
 	files, _ := filepath.Glob(filepath.Join(dir, "paylock", "*.json"))
 	var wg sync.WaitGroup
 	for _, path := range files {
@@ -290,7 +304,7 @@ func resumePayLocks(w *paylock.Wallet, dir string,
 			s = client.PayLockState{}
 			err = json.Unmarshal(b, &s)
 		}
-		onUpdate := save(rec, &s)
+		onUpdate := save(sid, rec, &s)
 		if err != nil || s.Finished() || onUpdate == nil {
 			rec.close()
 			continue
@@ -333,5 +347,7 @@ func resumePayLocksFromFlags(c payLockConfig, dir, btcURL, btcWallet, btcChainNa
 		fmt.Printf("payment lock: %v\n", err)
 		return
 	}
-	resumePayLocks(w, dir, func(rec *payLockRecord, _ *client.PayLockState) func(*client.PayLockState) error { return rec.save }, true)
+	resumePayLocks(w, dir, func(_ string, rec *payLockRecord, _ *client.PayLockState) func(*client.PayLockState) error {
+		return rec.save
+	}, true)
 }
