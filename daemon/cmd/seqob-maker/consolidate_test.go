@@ -15,7 +15,9 @@ import (
 	"github.com/aejkcs50/seqdex/daemon/internal/core/ports"
 	"github.com/aejkcs50/seqdex/daemon/pkg/seqnet"
 	"github.com/vulpemventures/go-elements/address"
+	"github.com/vulpemventures/go-elements/elementsutil"
 	"github.com/vulpemventures/go-elements/network"
+	"github.com/vulpemventures/go-elements/transaction"
 )
 
 const (
@@ -119,6 +121,9 @@ type fakeConsolidateWallet struct {
 	signErr      error
 	broadcastErr error
 
+	onSign      func() // called, unlocked, as SignPset starts
+	onBroadcast func() // called, unlocked, as BroadcastTransaction starts
+
 	ownBlindKey []byte // returned by OwnBlindingKey when non-empty
 	confAddrs   bool   // derive confidential addresses when true
 
@@ -129,6 +134,7 @@ type fakeConsolidateWallet struct {
 	blindCalls    int
 	signCalls     int
 	broadcasts    []broadcastRecord
+	sent          []string // every raw tx given to BroadcastTransaction, accepted or not
 	pendingInputs []ports.TxInput
 	pendingOuts   []ports.TxOutput
 	pendingBlind  bool
@@ -316,6 +322,9 @@ func (t *fakeTx) BlindPset(_ context.Context, pset string, _ []ports.UnblindedIn
 }
 
 func (t *fakeTx) SignPset(_ context.Context, _ string, extractRawTx bool, inputsToSign []ports.UtxoKey) (string, error) {
+	if t.w.onSign != nil {
+		t.w.onSign()
+	}
 	t.w.mu.Lock()
 	defer t.w.mu.Unlock()
 	t.w.signCalls++
@@ -329,12 +338,44 @@ func (t *fakeTx) SignPset(_ context.Context, _ string, extractRawTx bool, inputs
 		return "", errors.New("inputsToSign must not be empty")
 	}
 	t.w.pendingSign = append([]ports.UtxoKey{}, inputsToSign...)
-	return fmt.Sprintf("rawtx-%d", len(t.w.broadcasts)+1), nil
+	return fakeRawTx(t.w.pendingInputs, t.w.pendingOuts)
 }
 
-func (t *fakeTx) BroadcastTransaction(_ context.Context, _ string) (string, error) {
+// fakeRawTx is a parseable transaction with these inputs and outputs, and no signatures.
+func fakeRawTx(ins []ports.TxInput, outs []ports.TxOutput) (string, error) {
+	tx := transaction.NewTx(2)
+	for _, in := range ins {
+		hash, err := elementsutil.TxIDToBytes(in.GetTxid())
+		if err != nil {
+			return "", err
+		}
+		tx.AddInput(transaction.NewTxInput(hash, in.GetIndex()))
+	}
+	for _, out := range outs {
+		asset, err := elementsutil.AssetHashToBytes(out.GetAsset())
+		if err != nil {
+			return "", err
+		}
+		value, err := elementsutil.ValueToBytes(out.GetAmount())
+		if err != nil {
+			return "", err
+		}
+		script, err := hex.DecodeString(out.GetScript())
+		if err != nil {
+			return "", err
+		}
+		tx.AddOutput(transaction.NewTxOutput(asset, value, script))
+	}
+	return tx.ToHex()
+}
+
+func (t *fakeTx) BroadcastTransaction(_ context.Context, rawTxHex string) (string, error) {
+	if t.w.onBroadcast != nil {
+		t.w.onBroadcast()
+	}
 	t.w.mu.Lock()
 	defer t.w.mu.Unlock()
+	t.w.sent = append(t.w.sent, rawTxHex)
 	if t.w.broadcastErr != nil {
 		return "", t.w.broadcastErr
 	}
