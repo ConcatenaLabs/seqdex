@@ -1,6 +1,7 @@
 package lmr
 
 import (
+	"bytes"
 	"errors"
 	"math/big"
 	"sort"
@@ -118,8 +119,28 @@ func (s scores) distribute(budget uint64) map[string]uint64 {
 	return out
 }
 
+// truncateClaims keeps the largest claims up to limit, preferring lower maker
+// keys on equal amounts, and returns them in raw maker byte order.
+// It reorders the input slice.
+func truncateClaims(claims []Claim, limit int) []Claim {
+	byMaker := func(a, b Claim) bool { return bytes.Compare(a.MakerPubKey, b.MakerPubKey) < 0 }
+	if len(claims) > limit {
+		sort.Slice(claims, func(i, j int) bool {
+			a, b := claims[i], claims[j]
+			if a.AmountAtoms != b.AmountAtoms {
+				return a.AmountAtoms > b.AmountAtoms
+			}
+			return byMaker(a, b)
+		})
+		claims = claims[:limit]
+	}
+	sort.Slice(claims, func(i, j int) bool { return byMaker(claims[i], claims[j]) })
+	return claims
+}
+
 // ScoreEpoch floors the depth budget and assigns the split remainder to
-// fills. Empty buckets and amounts above individual caps stay unallocated.
+// fills. Empty buckets and amounts above individual caps stay unallocated,
+// as do the smallest claims beyond MaxClaims.
 // Claims start at the closing block of the epoch.
 func (c Config) ScoreEpoch(index uint64, samples []DepthSample, fills []FillFee) (EpochResult, error) {
 	budget, err := c.EpochBudgetAtoms(index)
@@ -174,10 +195,6 @@ func (c Config) ScoreEpoch(index uint64, samples []DepthSample, fills []FillFee)
 	if len(makers) == 0 {
 		return result, nil
 	}
-	if len(makers) > MaxClaims {
-		return EpochResult{}, errTooManyClaims
-	}
-	sort.Strings(makers)
 	_, end := c.bounds(index)
 	if !end.IsUint64() {
 		return EpochResult{}, errors.New("claim block height overflow")
@@ -187,8 +204,9 @@ func (c Config) ScoreEpoch(index uint64, samples []DepthSample, fills []FillFee)
 		return EpochResult{}, errors.New("claim block height overflow")
 	}
 	digest := c.Digest()
+	claims := make([]Claim, 0, len(makers))
 	for _, k := range makers {
-		result.Claims = append(result.Claims, Claim{
+		claims = append(claims, Claim{
 			Asset:                c.Asset,
 			VestCMR:              c.VestCMR,
 			ConfigDigest:         digest,
@@ -199,7 +217,10 @@ func (c Config) ScoreEpoch(index uint64, samples []DepthSample, fills []FillFee)
 			MakerPubKey:          []byte(k),
 			AmountAtoms:          awards[k],
 		})
-		result.UnallocatedAtoms -= awards[k]
+	}
+	result.Claims = truncateClaims(claims, MaxClaims)
+	for _, claim := range result.Claims {
+		result.UnallocatedAtoms -= claim.AmountAtoms
 	}
 	return result, nil
 }

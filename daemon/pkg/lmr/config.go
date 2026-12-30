@@ -65,11 +65,10 @@ func mustHash(s string) (h Hash) {
 	return h
 }
 
-// DefaultConfig uses the example vest asset. Set Asset to the reward
-// asset of the target network before scoring.
+// DefaultConfig leaves Asset unset. Callers must set it to the reward asset
+// of the target network, otherwise Validate and ScoreEpoch fail.
 func DefaultConfig() Config {
 	return Config{
-		Asset:                mustHash("6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"),
 		VestCMR:              mustHash(DefaultVestCMR),
 		TotalAllocationAtoms: DefaultTotalAllocationAtoms,
 		CliffBlocks:          DefaultCliffBlocks,
@@ -92,6 +91,9 @@ func DefaultConfig() Config {
 
 // Validate allows a zero cliff, a disabled bucket and a zero rebate cap.
 // Pair names are opaque, case-sensitive identifiers supplied by the caller.
+// The sum of the cliff, both stages and one epoch bounds the end height of
+// the latest claim. An epoch of heightLimit blocks or more is left out of the
+// sum because it closes too late to produce claims, which ScoreEpoch rejects.
 func (c Config) Validate() error {
 	switch {
 	case c.Asset == (Hash{}) || c.VestCMR == (Hash{}):
@@ -104,6 +106,9 @@ func (c Config) Validate() error {
 		return errors.New("stage, lock and epoch durations must be positive")
 	case c.CliffBlocks >= heightLimit || c.Stage1Blocks >= heightLimit-c.CliffBlocks:
 		return errors.New("invalid stage 1 end height")
+	case c.Stage2Blocks >= heightLimit-c.CliffBlocks-c.Stage1Blocks,
+		c.EpochBlocks < heightLimit && c.EpochBlocks >= heightLimit-c.CliffBlocks-c.Stage1Blocks-c.Stage2Blocks:
+		return errors.New("invalid latest claim end height")
 	case c.DepthWeightBps > BasisPoints || c.FillWeightBps != BasisPoints-c.DepthWeightBps:
 		return errors.New("bucket weights must total 10000 bps")
 	case c.FeeRebateCapBps > BasisPoints:

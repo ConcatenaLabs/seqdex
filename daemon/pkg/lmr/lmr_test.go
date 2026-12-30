@@ -3,6 +3,7 @@ package lmr
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"math/big"
 	"math/rand"
@@ -14,8 +15,15 @@ import (
 
 const max = ^uint64(0)
 
-func singleEpoch(amount, depth uint64) Config {
+// testConfig uses the example reward asset of the vest descriptor vectors.
+func testConfig() Config {
 	c := DefaultConfig()
+	c.Asset = mustHash("6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b")
+	return c
+}
+
+func singleEpoch(amount, depth uint64) Config {
+	c := testConfig()
 	c.TotalAllocationAtoms, c.DepthWeightBps, c.FillWeightBps = amount, depth, BasisPoints-depth
 	c.CliffBlocks, c.Stage1Blocks, c.EpochBlocks = 0, 1, 1
 	return c
@@ -61,7 +69,7 @@ func check(t *testing.T, r EpochResult, left uint64, want ...uint64) {
 }
 
 func TestSchedule(t *testing.T) {
-	c := DefaultConfig()
+	c := testConfig()
 	for _, amount := range []uint64{50_000_000 * 100_000_000, DefaultTotalAllocationAtoms, 150_000_000 * 100_000_000, max} {
 		c.TotalAllocationAtoms = amount
 		var sum uint64
@@ -173,7 +181,7 @@ func TestEmptyAndOverflow(t *testing.T) {
 }
 
 func testClaim(key []byte) Claim {
-	c := DefaultConfig()
+	c := testConfig()
 	return Claim{Asset: c.Asset, VestCMR: c.VestCMR, MakerPubKey: key, AmountAtoms: 6, EpochIndex: 1, ClaimStartBlock: 2, Stage2UnlockEndBlock: 6, StakingLockEndBlock: 4}
 }
 
@@ -244,6 +252,9 @@ func TestMerkle(t *testing.T) {
 }
 
 func TestInvalidInputs(t *testing.T) {
+	if (&ClaimTree{}).Root() != (Hash{}) {
+		t.Fatal("zero-value root")
+	}
 	tree, err := BuildClaimTree(nil)
 	if err != nil || tree.Root() != mustHash(emptyRoot) {
 		t.Fatal(err)
@@ -282,13 +293,13 @@ func TestInvalidInputs(t *testing.T) {
 }
 
 func TestConfig(t *testing.T) {
-	a, b := DefaultConfig(), DefaultConfig()
+	a, b := testConfig(), testConfig()
 	a.PairWeights["X/Y"] = 3
 	b.PairWeights = map[string]uint64{"X/Y": 3, defaultPair: 1}
 	if a.Digest() != b.Digest() {
 		t.Fatal("pair ordering")
 	}
-	base := DefaultConfig().Digest()
+	base := testConfig().Digest()
 	for i, change := range []func(*Config){
 		func(c *Config) { c.TotalAllocationAtoms = 0 },
 		func(c *Config) { c.CliffBlocks = max },
@@ -311,13 +322,118 @@ func TestConfig(t *testing.T) {
 		func(c *Config) { c.PairWeights[""] = 1 },
 		func(c *Config) { c.PairWeights[defaultPair] = 0 },
 	} {
-		c := DefaultConfig()
+		c := testConfig()
 		change(&c)
 		if c.Digest() == base || c.Validate() == nil {
 			t.Fatal("unchecked field", i)
 		}
 		if _, err := c.ScoreEpoch(0, nil, nil); err == nil {
 			t.Fatal("invalid config", i)
+		}
+	}
+}
+
+func TestDefaultAssetUnset(t *testing.T) {
+	c := DefaultConfig()
+	if c.Asset != (Hash{}) || c.Validate() == nil {
+		t.Fatal("accepted unset asset")
+	}
+	if _, err := c.ScoreEpoch(1, []DepthSample{sample("a", 1)}, nil); err == nil {
+		t.Fatal("scored unset asset")
+	}
+	c.Asset = testConfig().Asset
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLatestClaimEnd(t *testing.T) {
+	c := testConfig()
+	c.CliffBlocks, c.Stage1Blocks, c.StakingLockBlocks, c.EpochBlocks = 5, 10, 2, 4
+	c.Stage2Blocks = heightLimit - 20
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	score(t, c, 3, []DepthSample{sample("a", 1)}, nil)
+	for i, change := range []func(*Config){
+		func(c *Config) { c.CliffBlocks++ },
+		func(c *Config) { c.Stage1Blocks++ },
+		func(c *Config) { c.Stage2Blocks++ },
+		func(c *Config) { c.EpochBlocks++ },
+		func(c *Config) { c.EpochBlocks = heightLimit - 1 },
+		func(c *Config) { c.Stage2Blocks = max },
+		func(c *Config) { c.Stage2Blocks, c.EpochBlocks = max, max },
+	} {
+		bad := c
+		change(&bad)
+		if bad.Validate() == nil {
+			t.Fatal("accepted late claim end", i)
+		}
+	}
+}
+
+func TestTruncateClaims(t *testing.T) {
+	claim := func(k string, n uint64) Claim {
+		c := testClaim(makerKey(k))
+		c.AmountAtoms = n
+		return c
+	}
+	for _, v := range []struct {
+		limit int
+		want  string
+	}{{5, "abcde"}, {4, "bcde"}, {3, "bce"}, {2, "be"}, {1, "e"}} {
+		claims := []Claim{claim("d", 2), claim("e", 3), claim("a", 1), claim("c", 2), claim("b", 2)}
+		got := truncateClaims(claims, v.limit)
+		var keys string
+		for _, c := range got {
+			keys += string(c.MakerPubKey[:1])
+		}
+		if keys != v.want {
+			t.Fatalf("limit %d want %s got %s", v.limit, v.want, keys)
+		}
+		if _, err := BuildClaimTree(got); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestClaimCapacity(t *testing.T) {
+	const n = MaxClaims + 2
+	key := func(i int) []byte {
+		k := make([]byte, 32)
+		binary.BigEndian.PutUint64(k, uint64(i))
+		return k
+	}
+	// The budget equals the total score, so each award equals its score.
+	// Maker 0 earns 1 atom, the last maker 3 and all others 2.
+	c := singleEpoch(2*n, BasisPoints)
+	d := make([]DepthSample, n)
+	for i := range d {
+		d[i] = DepthSample{key(i), defaultPair, 2, 1, 0}
+	}
+	d[0].FundedDepthAtoms, d[n-1].FundedDepthAtoms = 1, 3
+	rng := rand.New(rand.NewSource(7))
+	var want EpochResult
+	for round := 0; round < 2; round++ {
+		rng.Shuffle(n, func(i, j int) { d[i], d[j] = d[j], d[i] })
+		r := score(t, c, 0, d, nil)
+		// Dropped: maker 0 as the smallest, then the highest key among ties.
+		if len(r.Claims) != MaxClaims || r.UnallocatedAtoms != 3 {
+			t.Fatal(len(r.Claims), r.UnallocatedAtoms)
+		}
+		for i, a := range r.Claims {
+			maker, amount := i+1, uint64(2)
+			if i == MaxClaims-1 {
+				maker, amount = n-1, 3
+			}
+			if !bytes.Equal(a.MakerPubKey, key(maker)) || a.AmountAtoms != amount {
+				t.Fatal(i, a)
+			}
+		}
+		if round == 0 {
+			want = r
+		} else if !reflect.DeepEqual(r, want) {
+			t.Fatal("result depends on input order")
 		}
 	}
 }
@@ -359,7 +475,7 @@ func TestVaultValidation(t *testing.T) {
 	if _, err := c.ScoreEpoch(0, []DepthSample{sample("a", 1)}, nil); err == nil {
 		t.Fatal("invalid vest end")
 	}
-	c = DefaultConfig()
+	c = testConfig()
 	digest := c.Digest()
 	c.VestCMR[0]++
 	c.Asset[0]++
@@ -371,7 +487,7 @@ func TestVaultValidation(t *testing.T) {
 	if c.Validate() == nil {
 		t.Fatal("missing asset")
 	}
-	c = DefaultConfig()
+	c = testConfig()
 	c.VestCMR = Hash{}
 	if c.Validate() == nil {
 		t.Fatal("missing vest CMR")
@@ -379,7 +495,7 @@ func TestVaultValidation(t *testing.T) {
 }
 
 func TestDescriptorVectors(t *testing.T) {
-	c := DefaultConfig()
+	c := testConfig()
 	vaultCMR := mustHash("872f53f21f1fb7f8411be891283918aaa5ef3def52af489870519126ad95de2d")
 	for _, v := range []struct{ state, script string }{
 		{"b286bb4c9117ed6d55e9a3040527d54da3149568d89bfecf44513da15c6c4f33", "5120874b48ee6ae55eb78b745157586598ebc9c0ed357af80f7bdedd68e49f4d81b7"},

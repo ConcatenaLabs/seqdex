@@ -192,7 +192,13 @@ func newClaimTree(level []Hash) *ClaimTree {
 	return t
 }
 
-func (t *ClaimTree) Root() Hash { return t.levels[ClaimTreeDepth][0] }
+// Root returns the zero hash for a zero-value tree.
+func (t *ClaimTree) Root() Hash {
+	if len(t.levels[ClaimTreeDepth]) == 0 {
+		return Hash{}
+	}
+	return t.levels[ClaimTreeDepth][0]
+}
 
 func (t *ClaimTree) position(key []byte) (int, error) {
 	if !validKey(key) {
