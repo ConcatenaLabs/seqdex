@@ -54,11 +54,18 @@ const readRetryServiceConfig = `{
   }]
 }`
 
+// maxWalletRecvMsgSize raises the gRPC client receive ceiling above the 4 MiB
+// default so large ListUtxos/ListAddresses responses on busy maker accounts do
+// not fail with ResourceExhausted. The Ocean gRPC server uses gRPC-Go's default
+// MaxSendMsgSize (math.MaxInt32).
+const maxWalletRecvMsgSize = 64 << 20
+
 func walletDialOptions() []grpc.DialOption {
 	return []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDisableServiceConfig(),
 		grpc.WithDefaultServiceConfig(readRetryServiceConfig),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxWalletRecvMsgSize)),
 	}
 }
 
