@@ -90,7 +90,33 @@ func TestPickTakeBestPriceAllowedRailOwnMakerAvoided(t *testing.T) {
 	}
 }
 
-const verifyReject = "covenant abc:0 fails trustless verify: reconstructed spk != on-chain spk"
+// The exact refusals covfill and the order template check print, on a txid that
+// holds a "404" by chance.
+var (
+	tCovTxid       = strings.Repeat("ab", 30) + "404c"
+	verifyReject   = "covenant " + tCovTxid + ":0 fails trustless verify: reconstructed spk != on-chain spk"
+	spentReject    = "covenant " + tCovTxid + ":1 is not an unspent utxo (spent, reorged away, or never funded)"
+	templateReject = `template "` + strings.Repeat("0", 64) + `" is not seqdex/order version 3 (aa), version 2 (bb) or version 1 (cc), the ones this build fills`
+)
+
+// ambiguous are failures that say nothing certain about the offer: never retried.
+var ambiguous = []string{
+	"transaction not found",
+	`Post "http://127.0.0.1:8332/": 404 Not Found`,
+	"host not found",
+	"input not found",
+	"missing or already spent",
+	"covenant " + tCovTxid + ":0 missing or already spent",
+	"wallet not found",
+	"key not found",
+	"sh: covfill: command not found",
+	"open /x/seqob.conf: no such file or directory",
+	"sendrawtransaction: timeout",
+	"mempool error",
+	"error: offer o1 by ab12 not found on http://relay",
+	"covfill timed out after 1m0s",
+	"covfill exited without SWAP SETTLED (tail: )",
+}
 
 // legScript is a leg runner that answers each offer from a table (settling the
 // offers not in it) and records the order of its calls.
@@ -114,28 +140,47 @@ func ask(fam Family, quote uint64) *NormOrder {
 	return norm(mkOffer(fam, SideAsk, tBase, tQuote, 10000, quote), tBase, tQuote)
 }
 
+// cliTail is the error runCLI builds when seqob-cli covfill exits on `fatal`.
+func cliTail(fatal string) string {
+	return "covfill: exit status 1 (tail: covenant offer o1: fills at rate 2/1 (min_lot 1), resting at " + tCovTxid + ":0, taken at input 0 | error: " + fatal + ")"
+}
+
 func TestIsPreBroadcastCovenantReject(t *testing.T) {
 	for msg, want := range map[string]bool{
-		verifyReject: true,
-		"covfill: exit status 1 (tail: covenant offer o1: fills at rate 2/1 | error: covenant fill: " + verifyReject + ")": true,
-		`simplicity covenant terms: template "ab" is not seqdex/order version 3 (x)`:                                       true,
-		"covenant abc:0 missing or already spent":                                                                          true,
-		"error: offer o1 by ab12 not found on http://relay":                                                                true,
+		verifyReject:   true,
+		spentReject:    true,
+		templateReject: true,
+		cliTail("covenant fill: " + verifyReject):               true,
+		cliTail("covenant fill: " + spentReject):                true,
+		cliTail("simplicity covenant terms: " + templateReject): true,
 
-		"":                             false,
-		"sendrawtransaction: timeout":  false,
-		"mempool error":                false,
-		"covfill timed out after 1m0s": false,
-		"wallet has only 5 atoms":      false,
-		"sendrawtransaction: rpc error -25: input not found":                                   false,
+		"":                        false,
+		"wallet has only 5 atoms": false,
+		"covenant abc:0 fails trustless verify: x":                                             false, // not a txid
+		"fails trustless verify":                                                               false,
+		"covenant " + tCovTxid + ":0 is not an unspent utxo (spent or ghost)":                  false, // the settler's wording
+		`template "ab" is not seqdex/round-order cd, the one this build reads`:                 false,
 		"refusing to broadcast: node would reject the FILL spend (missing or already spent)":   false,
 		"signrawtransactionwithwallet: rpc error -32601: Method not found":                     false,
 		"gettxout abc:0: gettxout: rpc error -32601: Method not found":                         false,
 		`start seqob-cli covfill: exec: "seqob-cli": executable file not found in $PATH`:       false,
+		"covfill: exit status 1 (tail: " + verifyReject + " | error: something else)":          false, // not the last line
+		verifyReject + ": 404 Not Found":                                                       false,
 		"covfill: exit status 1 (tail: " + verifyReject + " | error: sendrawtransaction: EOF)": false,
 	} {
 		if got := isPreBroadcastCovenantReject(msg); got != want {
 			t.Errorf("isPreBroadcastCovenantReject(%q) = %v, want %v", msg, got, want)
+		}
+	}
+	for _, msg := range ambiguous {
+		if isPreBroadcastCovenantReject(msg) {
+			t.Errorf("%q is ambiguous, not a refusal of the offer", msg)
+		}
+	}
+	// A veto wins over a real refusal in the same text.
+	for _, veto := range notCovenantRejects {
+		if isPreBroadcastCovenantReject(verifyReject + " " + veto) {
+			t.Errorf("%q must veto", veto)
 		}
 	}
 }
@@ -156,16 +201,17 @@ func TestPickTakeExcludingSkipsOneOffer(t *testing.T) {
 func TestTakeFallsThroughUnverifiableCovenant(t *testing.T) {
 	for _, reject := range []string{
 		verifyReject,
-		`simplicity covenant terms: template "ab" is not seqdex/order version 3`,
-		"covenant abc:0 missing or already spent",
-		"offer o1 by ab12 not found on http://relay.test",
+		spentReject,
+		cliTail("covenant fill: " + verifyReject),
+		cliTail("covenant fill: " + spentReject),
+		cliTail("simplicity covenant terms: " + templateReject),
 	} {
 		for _, fam := range []Family{FamCovenant, FamSameChain} {
 			stale, good, worse := ask(FamCovenant, 19000), ask(fam, 20000), ask(FamSameChain, 21000)
 			legs := &legScript{results: map[string]LegResult{stale.ID(): {Err: reject, Resume: "stale"}}}
 			var logs []string
 			logf := func(f string, a ...interface{}) { logs = append(logs, fmt.Sprintf(f, a...)) }
-			res := takeWith([]*NormOrder{worse, good, stale}, "buy", 1000, nil, execAll, nil, preflightOK, legs.run, logf)
+			res := takeWith([]*NormOrder{worse, good, stale}, "buy", 1000, nil, execAll, nil, time.Minute, preflightOK, legs.run, logf)
 			if !res.Settled || res.Err != "" || res.Resume != "" || res.Offer != good.ID() || res.Family != fam.String() || res.QuoteAtoms != 2000 {
 				t.Fatalf("%q: want the next offer %s settled, got %+v", reject, good.ID(), res)
 			}
@@ -185,11 +231,11 @@ func TestTakeCovenantFallbackBound(t *testing.T) {
 		settled      bool
 		err          string
 	}{
-		{1, 1, false, "no offer left after 1 "},
-		{3, 3, false, "no offer left after 3 "},
+		{1, 1, false, "after skipping 1 "},
+		{3, 3, false, "after skipping 3 "},
 		{maxCovenantFallbacks, maxCovenantFallbacks + 1, true, ""}, // the last attempt allowed settles
-		{maxCovenantFallbacks + 1, maxCovenantFallbacks + 1, false, "stopped after"},
-		{maxCovenantFallbacks + 4, maxCovenantFallbacks + 1, false, "stopped after"},
+		{maxCovenantFallbacks + 1, maxCovenantFallbacks + 1, false, "fallback limit reached"},
+		{maxCovenantFallbacks + 4, maxCovenantFallbacks + 1, false, "fallback limit reached"},
 	} {
 		legs := &legScript{results: map[string]LegResult{}}
 		var orders []*NormOrder
@@ -201,7 +247,7 @@ func TestTakeCovenantFallbackBound(t *testing.T) {
 		if tc.stale >= maxCovenantFallbacks {
 			orders = append(orders, ask(FamSameChain, 30000)) // a valid offer past the stale ones
 		}
-		res := takeWith(orders, "buy", 1000, nil, execAll, nil, preflightOK, legs.run, nil)
+		res := takeWith(orders, "buy", 1000, nil, execAll, nil, time.Minute, preflightOK, legs.run, nil)
 		if len(legs.calls) != tc.calls || res.Settled != tc.settled {
 			t.Fatalf("%d stale: %d calls, want %d: %+v", tc.stale, len(legs.calls), tc.calls, res)
 		}
@@ -221,10 +267,6 @@ func TestTakeFailsClosed(t *testing.T) {
 		fam  Family
 		leg  LegResult
 	}{
-		{"broadcast timeout", FamCovenant, LegResult{Err: "sendrawtransaction: timeout"}},
-		{"mempool", FamCovenant, LegResult{Err: "mempool error"}},
-		{"leg timeout", FamCovenant, LegResult{Err: "covfill timed out after 1m0s"}},
-		{"unknown", FamCovenant, LegResult{Err: "covfill exited without SWAP SETTLED (tail: )"}},
 		{"state file", FamCovenant, LegResult{Err: verifyReject, StateFile: "/tmp/x.json"}},
 		{"settled", FamCovenant, LegResult{Settled: true, Err: verifyReject}},
 		{"pureln", FamPureLN, LegResult{Err: verifyReject}},
@@ -233,9 +275,20 @@ func TestTakeFailsClosed(t *testing.T) {
 	} {
 		first, next := ask(tc.fam, 19000), ask(FamCovenant, 20000)
 		legs := &legScript{results: map[string]LegResult{first.ID(): tc.leg}}
-		res := takeWith([]*NormOrder{first, next}, "buy", 1000, nil, execAll, nil, preflightOK, legs.run, noLog)
+		res := takeWith([]*NormOrder{first, next}, "buy", 1000, nil, execAll, nil, time.Minute, preflightOK, legs.run, noLog)
 		if len(legs.calls) != 1 || res.Offer != first.ID() || res.Err != tc.leg.Err || res.StateFile != tc.leg.StateFile || res.Settled != tc.leg.Settled {
 			t.Errorf("%s: want one leg and its result as is, got %d calls, %+v", tc.name, len(legs.calls), res)
+		}
+	}
+
+	for _, msg := range ambiguous {
+		for _, err := range []string{msg, cliTail(msg)} {
+			first, next := ask(FamCovenant, 19000), ask(FamCovenant, 20000)
+			legs := &legScript{results: map[string]LegResult{first.ID(): {Err: err}}}
+			res := takeWith([]*NormOrder{first, next}, "buy", 1000, nil, execAll, nil, time.Minute, preflightOK, legs.run, noLog)
+			if len(legs.calls) != 1 || res.Settled || res.Offer != first.ID() || res.Err != err {
+				t.Errorf("%q: want one leg and its error, got %d calls, %+v", err, len(legs.calls), res)
+			}
 		}
 	}
 
@@ -243,8 +296,48 @@ func TestTakeFailsClosed(t *testing.T) {
 	cross := norm(mkOffer(FamCross, SideAsk, tBase, "BTC", 10000, 19000), tBase, "BTC")
 	next := norm(mkOffer(FamCovenant, SideAsk, tBase, "BTC", 10000, 20000), tBase, "BTC")
 	legs := &legScript{results: map[string]LegResult{cross.ID(): {Err: verifyReject}}}
-	if res := takeWith([]*NormOrder{cross, next}, "buy", 1000, nil, execAll, nil, preflightOK, legs.run, noLog); len(legs.calls) != 1 || res.Err != verifyReject {
+	if res := takeWith([]*NormOrder{cross, next}, "buy", 1000, nil, execAll, nil, time.Minute, preflightOK, legs.run, noLog); len(legs.calls) != 1 || res.Err != verifyReject {
 		t.Errorf("cross: want one leg, got %d calls, %+v", len(legs.calls), res)
+	}
+}
+
+func TestTakeFallbackSkipsExpiring(t *testing.T) {
+	stale, expiring, good := ask(FamCovenant, 19000), ask(FamCovenant, 20000), ask(FamSameChain, 21000)
+	expiring.Offer.ExpiresAtUnix = uint64(time.Now().Add(30 * time.Second).Unix())
+	run := func(minTTL time.Duration, orders ...*NormOrder) (TakeResult, []string) {
+		legs := &legScript{results: map[string]LegResult{stale.ID(): {Err: verifyReject}}}
+		return takeWith(orders, "buy", 1000, nil, execAll, nil, minTTL, preflightOK, legs.run, noLog), legs.calls
+	}
+	if res, calls := run(time.Minute, stale, expiring, good); !res.Settled || res.Offer != good.ID() || len(calls) != 2 || calls[1] != good.ID() {
+		t.Fatalf("the expiring fallback never reaches RunLeg: calls %v, %+v", calls, res)
+	}
+	if res, calls := run(time.Second, stale, expiring, good); !res.Settled || res.Offer != expiring.ID() || len(calls) != 2 {
+		t.Fatalf("a fallback that outlives minTTL is taken: calls %v, %+v", calls, res)
+	}
+	// Only the refused offer counts as unverifiable.
+	if res, calls := run(time.Minute, stale, expiring); res.Settled || len(calls) != 1 || res.Offer != stale.ID() || !strings.Contains(res.Err, "after skipping 1 unverifiable") {
+		t.Fatalf("no fallback left: calls %v, %+v", calls, res)
+	}
+}
+
+func TestTakeErrorCountsSkippedOffers(t *testing.T) {
+	stale, next := ask(FamCovenant, 19000), ask(FamCovenant, 20000)
+	legs := &legScript{results: map[string]LegResult{stale.ID(): {Err: verifyReject}, next.ID(): {Err: "sendrawtransaction: timeout"}}}
+	res := takeWith([]*NormOrder{stale, next, ask(FamCovenant, 21000)}, "buy", 1000, nil, execAll, nil, time.Minute, preflightOK, legs.run, noLog)
+	if len(legs.calls) != 2 || res.Offer != next.ID() || res.Err != "sendrawtransaction: timeout (after skipping 1 unverifiable covenant offer(s))" {
+		t.Fatalf("calls %v, %+v", legs.calls, res)
+	}
+}
+
+func TestTakeEndsOnOffersWithoutID(t *testing.T) {
+	a, b := ask(FamCovenant, 19000), ask(FamCovenant, 20000)
+	for _, n := range []*NormOrder{a, b} {
+		n.Offer.MakerPubkey, n.Offer.OfferId = "", ""
+	}
+	legs := &legScript{results: map[string]LegResult{a.ID(): {Err: verifyReject}}}
+	res := takeWith([]*NormOrder{a, b}, "buy", 1000, nil, execAll, nil, time.Minute, preflightOK, legs.run, noLog)
+	if len(legs.calls) != 1 || res.Settled || !strings.Contains(res.Err, "after skipping 1 ") {
+		t.Fatalf("calls %v, %+v", legs.calls, res)
 	}
 }
 
@@ -258,7 +351,7 @@ func TestTakePreflightFailureIsFinal(t *testing.T) {
 	}
 	for _, orders := range [][]*NormOrder{{blocked, good}, {stale, blocked, good}} {
 		legs := &legScript{results: map[string]LegResult{stale.ID(): {Err: verifyReject}}}
-		res := takeWith(orders, "buy", 1000, nil, execAll, nil, preflight, legs.run, noLog)
+		res := takeWith(orders, "buy", 1000, nil, execAll, nil, time.Minute, preflight, legs.run, noLog)
 		if len(legs.calls) != len(orders)-2 || res.Offer != blocked.ID() || !strings.HasPrefix(res.Err, "preflight: ") || res.QuoteAtoms != 0 {
 			t.Fatalf("a failed preflight ends the run: %d calls, %+v", len(legs.calls), res)
 		}

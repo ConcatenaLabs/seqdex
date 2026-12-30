@@ -15,13 +15,14 @@
 // relays record. Nothing is crossed and nothing is journaled: a failed take has
 // moved nothing of the taker's, except a leg that reports a state file, which it
 // prints for a resume. A covenant offer that covfill refuses before broadcast (a
-// stale script, an unknown template, an offer gone from the relay) is skipped for
-// the next ranked offer, a bounded number of times; any other failure ends the run.
+// stale script, a coin already spent, an unknown template) is skipped for the next
+// ranked offer, a bounded number of times; any other failure ends the run.
 package main
 
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -30,23 +31,32 @@ import (
 // skips: at most maxCovenantFallbacks+1 legs are attempted.
 const maxCovenantFallbacks = 8
 
-// covenantRejects mark a covenant offer refused before anything was assembled:
-// nothing was signed or sent.
-var covenantRejects = []string{
-	"fails trustless verify",
-	"is not seqdex/order version",
-	"missing or already spent",
-	"not found",
+// covenantRejects are the refusals covfill makes before it assembles anything, so
+// nothing was signed or sent. Each matches one whole message (lowercased), either
+// bare or as the last line of a seqob-cli tail (lines joined by " | "): the text of
+// an earlier line, which can carry a maker's own strings, never matches.
+var covenantRejects = []*regexp.Regexp{
+	// covfill.FillCovenant: the on-chain script is not the one the terms derive.
+	regexp.MustCompile(`(?:^|error: covenant fill: )covenant [0-9a-f]{64}:[0-9]+ fails trustless verify: [^|]*$`),
+	// covfill.verifyCovenantUTXO: the covenant coin is gone.
+	regexp.MustCompile(`(?:^|error: covenant fill: )covenant [0-9a-f]{64}:[0-9]+ is not an unspent utxo \(spent, reorged away, or never funded\)[^|]*$`),
+	// covenant.SimTemplateOf: an order version this build does not fill.
+	regexp.MustCompile(`(?:^|error: )(?:simplicity covenant terms: )?template "[^"|]*" is not seqdex/order version [0-9]+ \([^|]*$`),
 }
 
-// notCovenantRejects veto a match. "not found" is also how a node, a shell or a
-// broadcast reports trouble that says nothing about the offer, or that leaves
-// the outcome of a sent transaction unknown; none of those may be retried.
+// notCovenantRejects veto a match, and are checked first: trouble with the node,
+// the wallet or the machine says nothing about the offer, and a failure at or
+// after the broadcast leaves the outcome of a sent transaction unknown.
 var notCovenantRejects = []string{
 	"broadcast", "sendrawtransaction", "testmempoolaccept", "signrawtransaction", "mempool",
-	"rpc error", "method not found", "executable file not found",
-	"timeout", "timed out", "deadline exceeded", "connection re",
+	"getrawtransaction", "gettransaction", "confirm",
+	"rpc error", "timeout", "timed out", "deadline exceeded", "connection re",
+	"command not found", "executable file not found", "wallet not found", "key not found", "no such file",
 }
+
+// http404 is a veto too, but not inside a longer hex string: txids and scripts
+// contain "404" by chance.
+var http404 = regexp.MustCompile(`(?:^|[^0-9a-f])404(?:[^0-9a-f]|$)`)
 
 // isPreBroadcastCovenantReject reports whether a covenant leg's error is a
 // client-side refusal of the offer itself, made before any transaction existed.
@@ -58,12 +68,22 @@ func isPreBroadcastCovenantReject(errMsg string) bool {
 			return false
 		}
 	}
-	for _, m := range covenantRejects {
-		if strings.Contains(low, m) {
+	if http404.MatchString(low) {
+		return false
+	}
+	for _, re := range covenantRejects {
+		if re.MatchString(low) {
 			return true
 		}
 	}
 	return false
+}
+
+// expiresWithin reports whether an offer expires sooner than minTTL from now, the
+// rule BuildUnion drops offers by.
+func expiresWithin(n *NormOrder, minTTL time.Duration) bool {
+	exp := n.Offer.GetExpiresAtUnix()
+	return exp > 0 && time.Unix(int64(exp), 0).Before(time.Now().Add(minTTL))
 }
 
 // TakeResult is the one line a -take run prints.
@@ -208,7 +228,7 @@ func RunTake(ex *Executor, relays []string, base, quote, side string, want uint6
 	}
 	raw, statuses := FetchPairOffers(relays, base, quote, logf)
 	union := ApplyStatuses(BuildUnion(raw, base, quote, time.Now(), minTTL, logf), statuses)
-	res = takeWith(union, side, want, families, ex.Caps.Executable, avoid, ex.Preflight, ex.RunLeg, logf)
+	res = takeWith(union, side, want, families, ex.Caps.Executable, avoid, minTTL, ex.Preflight, ex.RunLeg, logf)
 	res.Ms = time.Since(t0).Milliseconds()
 	return res
 }
@@ -216,24 +236,41 @@ func RunTake(ex *Executor, relays []string, base, quote, side string, want uint6
 // takeWith picks, preflights and runs one take from `union`, with its preflight
 // and its leg runner given, for its tests. Only a covenant offer refused before
 // broadcast is passed over for the next ranked offer; every other outcome,
-// a failed preflight included, is final.
-func takeWith(union []*NormOrder, side string, want uint64, families map[string]bool, canExec Executability, avoid map[string]bool,
+// a failed preflight included, is final. The union was filtered by minTTL when it
+// was fetched; a fallback comes later, so its expiry is checked again.
+func takeWith(union []*NormOrder, side string, want uint64, families map[string]bool, canExec Executability, avoid map[string]bool, minTTL time.Duration,
 	preflight func(*NormOrder, uint64) string, runLeg func(*NormOrder, uint64) LegResult, logf func(string, ...interface{})) TakeResult {
+	if logf == nil {
+		logf = func(string, ...interface{}) {}
+	}
+	// Every pass that does not return adds the ID it picked, whatever that ID is,
+	// and a named ID is never picked again: the loop ends within len(union)+1 passes.
 	skipOffers := map[string]bool{}
+	refused := 0 // covenant offers covfill refused; skipOffers also holds expired ones
+	fail := func(res TakeResult, err string) TakeResult {
+		res.Err = err
+		if refused > 0 && err != "" {
+			res.Err += fmt.Sprintf(" (after skipping %d unverifiable covenant offer(s))", refused)
+		}
+		return res
+	}
 	var last TakeResult // the latest refused covenant attempt
 	for {
 		n, take, why := pickTakeExcluding(union, side, want, families, canExec, avoid, skipOffers)
 		if n == nil {
-			if len(skipOffers) == 0 {
+			if refused == 0 {
 				return TakeResult{Side: side, Err: why}
 			}
-			last.Err = fmt.Sprintf("no offer left after %d unverifiable covenant offer(s), last error: %s", len(skipOffers), last.Err)
-			return last
+			return fail(last, "no offer left, last error: "+last.Err)
+		}
+		if refused > 0 && expiresWithin(n, minTTL) {
+			logf("take: skipping %s offer %s from %s, it now expires within %s", n.Family, n.ID(), n.Relay, minTTL)
+			skipOffers[n.ID()] = true
+			continue
 		}
 		res := TakeResult{Side: side, Family: n.Family.String(), Offer: n.ID(), Relay: n.Relay, BaseAtoms: take}
 		if why := preflight(n, take); why != "" {
-			res.Err = "preflight: " + why
-			return res
+			return fail(res, "preflight: "+why)
 		}
 		if side == "buy" {
 			res.QuoteAtoms = n.CostFor(take)
@@ -243,16 +280,14 @@ func takeWith(union []*NormOrder, side string, want uint64, families map[string]
 		r := runLeg(n, take)
 		res.Settled, res.Err, res.StateFile, res.Resume = r.Settled, r.Err, r.StateFile, r.Resume
 		if n.Family != FamCovenant || r.Settled || r.StateFile != "" || !isPreBroadcastCovenantReject(r.Err) {
-			return res
+			return fail(res, r.Err)
 		}
-		if len(skipOffers) >= maxCovenantFallbacks {
-			res.Err = fmt.Sprintf("stopped after %d unverifiable covenant offers, last error: %s", len(skipOffers)+1, r.Err)
-			return res
+		if refused >= maxCovenantFallbacks {
+			return fail(res, "fallback limit reached, last error: "+r.Err)
 		}
-		if logf != nil {
-			logf("take: skipping covenant offer %s from %s, refused before broadcast: %s", n.ID(), n.Relay, r.Err)
-		}
+		logf("take: skipping covenant offer %s from %s, refused before broadcast: %s", n.ID(), n.Relay, r.Err)
 		skipOffers[n.ID()] = true
+		refused++
 		last = res
 	}
 }
