@@ -632,10 +632,13 @@ func serve(
 	var liveSessions, lastAccept atomic.Int64
 
 	var consolidator *coinConsolidator
-	if mergeCfg.Threshold > 0 && svc != nil {
-		mergeCtx, mergeCancel := context.WithCancel(context.Background())
-		defer mergeCancel()
-		setExitHook(mergeCancel)
+	mergeCtx, mergeCancel := context.WithCancel(context.Background())
+	defer mergeCancel()
+	if svc != nil {
+		setExitHook(func() {
+			guard.stopCancels()
+			mergeCancel()
+		})
 		consolidator = newCoinConsolidator(
 			mergeCfg,
 			svc,
@@ -646,7 +649,7 @@ func serve(
 			},
 			coinSpent,
 		)
-		go consolidator.Run(mergeCtx)
+		go consolidator.Run(mergeCtx) // returns at once when merging is off
 	}
 
 	setBusyFn(func() int {
@@ -662,7 +665,16 @@ func serve(
 		if consolidator != nil && consolidator.inFlight() > 0 {
 			return false
 		}
-		return liveSessions.Load() == 0 || time.Since(time.Unix(lastAccept.Load(), 0)) > 10*time.Minute
+		if liveSessions.Load() > 0 && time.Since(time.Unix(lastAccept.Load(), 0)) <= 10*time.Minute {
+			return false
+		}
+		// Last, because it commits: every caller exits at once when this answers true. An exit
+		// forgets the halves still to be cancelled, so their cancellation goes first, and so
+		// does a settlement until it is acked.
+		return guard.commitExit()
+	}
+	if consolidator != nil {
+		go consolidator.runCancels(mergeCtx, func() { requoteExitIfPending(idle) })
 	}
 	armRequoteExit(o, idle)
 	armFeedGuard(o, idle)
@@ -800,23 +812,40 @@ func serve(
 			sid := sm.GetSessionId()
 			sm2 := sessionMaker[sid]
 			if accepted[sid] && sm2 != nil {
-				// The taker couriered SwapComplete: the same-chain lift settled on-chain. Ack the relay
-				// so it records the trade + decrements this resting order — the relay never parses the
-				// opaque courier, so without this ack the order lingers as a ghost and the trades feed
-				// stays empty (B-1). Best-effort txid from the completed tx; fill_base is the lift's take.
+				// The taker couriered SwapComplete: the same-chain lift settled on-chain. Its coins
+				// are spent now: held until the wallet has long seen the spend. Before the ack, which
+				// may block on a reconnect, so that no cancellation starts meanwhile.
 				txid, _ := sm2.HandleComplete(sm.GetCiphertext(), crypters[sid])
-				// anchor_confs = the offer's own min_anchor_depth: the maker declares its finality
-				// bar met at settlement, so a min_anchor_depth>0 offer reaches FILLED (default 0 keeps
-				// the 0-conf-tolerant behavior). Previously the relay hard-coded 0, so >0 never finalized.
-				if we := writeWS(conn, &seqobv1.To{Msg: &seqobv1.To_SettleAck{SettleAck: &seqobv1.SettleAck{
-					SessionId: sid, SettleTxid: txid, FillBase: takes[sid], AnchorConfs: sm2.Offer.GetMinAnchorDepth(),
-				}}}); we != nil {
-					fmt.Printf("session %s: settle-ack write failed: %v; reconnecting\n", sid, we)
-					conn = redial(conn)
+				outcome, ok := guard.settleSwap(sessionCoins[sid], coinSpent, func() {
+					// Ack the relay so it records the trade + decrements this resting order — the relay
+					// never parses the opaque courier, so without this ack the order lingers as a ghost
+					// and the trades feed stays empty (B-1). Best-effort txid from the completed tx;
+					// fill_base is the lift's take.
+					// anchor_confs = the offer's own min_anchor_depth: the maker declares its finality
+					// bar met at settlement, so a min_anchor_depth>0 offer reaches FILLED (default 0 keeps
+					// the 0-conf-tolerant behavior). Previously the relay hard-coded 0, so >0 never finalized.
+					if we := writeWS(conn, &seqobv1.To{Msg: &seqobv1.To_SettleAck{SettleAck: &seqobv1.SettleAck{
+						SessionId: sid, SettleTxid: txid, FillBase: takes[sid], AnchorConfs: sm2.Offer.GetMinAnchorDepth(),
+					}}}); we != nil {
+						fmt.Printf("session %s: settle-ack write failed: %v; reconnecting\n", sid, we)
+						conn = redial(conn)
+					}
+					fmt.Printf("session %s: SWAP SETTLED (acked relay; txid=%s)\n", sid, txid)
+				})
+				if !ok {
+					continue // the process is exiting this instant
 				}
-				fmt.Printf("session %s: SWAP SETTLED (acked relay; txid=%s)\n", sid, txid)
-				// Its coins are spent now: held until the wallet has long seen the spend.
-				guard.hold(sessionCoins[sid], settledHold)
+				switch outcome {
+				case swapCancelled:
+					// Our cancellation spent its coins first: there is no trade to report.
+					fmt.Printf("session %s: SwapComplete for a swap already cancelled; not acked (txid=%s)\n", sid, txid)
+				case swapUncertain:
+					if guard.recoverable(sessionCoins[sid]) {
+						fmt.Printf("session %s: SwapComplete outcome temporarily uncertain; keeping session to reconsider (txid=%s)\n", sid, txid)
+						continue
+					}
+					fmt.Printf("session %s: SwapComplete for a swap our cancellation may have voided; not acked (txid=%s)\n", sid, txid)
+				}
 				delete(sessionCoins, sid)
 				delete(accepted, sid) // B3: prune per-session state now the swap is done (serve() runs forever)
 				delete(crypters, sid)

@@ -32,6 +32,16 @@ type spentGuard struct {
 	coins map[string]heldCoin
 	now   func() time.Time
 	last  []ports.Utxo // what the latest co-sign selected, for the serve loop to take
+
+	// Cancellation of abandoned halves (cancel_half.go).
+	halves       []*coSignedHalf  // co-signed and not known to be settled or cancelled
+	cancelled    map[string]bool  // coins our cancellations spent: a swap spending one is void for good
+	uncertain    map[string]bool  // coins spent where our cancellation may have won without positive proof
+	cancels      int              // cancellations running
+	settling     int              // settlements recorded or being so, and not yet acked
+	casting      *cancelBroadcast // the cancellation admitted to broadcast, until its outcome is in
+	exiting      bool             // the process is about to exit: no cancellation or settlement may start
+	onSettleWait func()           // for tests: a settlement is about to wait for casting
 }
 
 // takeLast hands over (once) what the latest co-sign selected.
@@ -46,25 +56,49 @@ func (g *spentGuard) takeLast() []ports.Utxo {
 type heldCoin struct {
 	utxo  ports.Utxo
 	until time.Time
+	by    *coSignedHalf // the half whose cancellation holds it, if one does
 }
 
+// live reports whether the coin is held at now. One that a cancellation of unknown outcome
+// may have spent is held until a later try finds out, however long that takes.
+func (h heldCoin) live(now time.Time) bool {
+	return h.until.After(now) || h.sent()
+}
+
+// sent reports whether a cancellation of unknown outcome may have spent the coin.
+func (h heldCoin) sent() bool { return h.by != nil && h.by.attempted != nil }
+
 func newSpentGuard() *spentGuard {
-	return &spentGuard{coins: map[string]heldCoin{}, now: time.Now}
+	return &spentGuard{coins: map[string]heldCoin{}, cancelled: map[string]bool{}, uncertain: map[string]bool{}, now: time.Now}
 }
 
 func coinKey(u ports.Utxo) string { return fmt.Sprintf("%s:%d", u.GetTxid(), u.GetIndex()) }
 
-// hold keeps these coins held for at least d from now.
+// hold keeps these coins held for at least d from now. A settledHold says they are
+// spent, so every co-signed half that spends one of them is dead and forgotten.
 func (g *spentGuard) hold(us []ports.Utxo, d time.Duration) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	until := g.now().Add(d)
+	g.holdFrom(g.now(), us, d)
+}
+
+// holdFrom is hold from the clock reading now. The caller holds g.mu.
+func (g *spentGuard) holdFrom(now time.Time, us []ports.Utxo, d time.Duration) {
+	until := now.Add(d)
 	for _, u := range us {
 		k := coinKey(u)
-		if h, ok := g.coins[k]; ok && h.until.After(until) {
+		h, ok := g.coins[k]
+		if ok && h.until.After(until) {
 			continue
 		}
-		g.coins[k] = heldCoin{u, until}
+		c := heldCoin{utxo: u, until: until}
+		if h.sent() {
+			c.by = h.by // until the outcome is known; a cancellation not sent loses the coin
+		}
+		g.coins[k] = c
+	}
+	if d == settledHold {
+		g.dropHalvesSpending(us)
 	}
 }
 
@@ -76,7 +110,7 @@ func (g *spentGuard) anyHeld(us []ports.Utxo) bool {
 	for _, u := range us {
 		k := coinKey(u)
 		if h, ok := g.coins[k]; ok {
-			if h.until.After(now) {
+			if h.live(now) {
 				return true
 			}
 			delete(g.coins, k)
@@ -95,13 +129,13 @@ func (g *spentGuard) holdNew(us []ports.Utxo, d time.Duration) []string {
 	var added []string
 	for _, u := range us {
 		k := coinKey(u)
-		if h, ok := g.coins[k]; ok && h.until.After(now) {
+		if h, ok := g.coins[k]; ok && h.live(now) {
 			if !h.until.After(until) {
-				g.coins[k] = heldCoin{u, until}
+				g.coins[k] = heldCoin{utxo: u, until: until, by: h.by}
 			}
 			continue
 		}
-		g.coins[k] = heldCoin{u, until}
+		g.coins[k] = heldCoin{utxo: u, until: until}
 		added = append(added, k)
 	}
 	return added
@@ -115,7 +149,9 @@ func (g *spentGuard) releaseKeys(keys []string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for _, k := range keys {
-		delete(g.coins, k)
+		if g.coins[k].by == nil { // else a cancellation's since
+			delete(g.coins, k)
+		}
 	}
 }
 
@@ -126,7 +162,7 @@ func (g *spentGuard) held() []ports.Utxo {
 	now := g.now()
 	out := make([]ports.Utxo, 0, len(g.coins))
 	for k, h := range g.coins {
-		if !h.until.After(now) {
+		if !h.live(now) {
 			delete(g.coins, k)
 			continue
 		}
@@ -174,10 +210,7 @@ func guardedCompleteSwap(
 			}
 		}
 		if len(gone) == 0 {
-			g.hold(utxos, inFlightHold)
-			g.mu.Lock()
-			g.last = utxos
-			g.mu.Unlock()
+			g.holdHalf(utxos)
 			return signed, utxos, nil
 		}
 		// The co-signed swap is dropped unsent; its spent coins stay held so the next

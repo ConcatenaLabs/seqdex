@@ -115,7 +115,8 @@ func newCoinConsolidator(
 }
 
 func (c *coinConsolidator) inFlight() int {
-	return int(c.active.Load())
+	// A cancellation counts from its admission on, under the guard's own lock.
+	return int(c.active.Load()) + c.guard.activeCancels()
 }
 
 func (c *coinConsolidator) busy() bool {
@@ -328,14 +329,6 @@ func (c *coinConsolidator) consolidateAsset(
 		return nil, usedByAsset, err
 	}
 
-	nativeAsset := normalizeAsset(c.wallet.NativeAsset())
-	minOut := func(a string) uint64 {
-		if a == nativeAsset {
-			return c.cfg.DustFloor
-		}
-		return 1
-	}
-
 	// Build transaction plan (inputs, outputs, fee, blinding posture) before
 	// locking any coins in the wallet.
 	var (
@@ -350,47 +343,17 @@ func (c *coinConsolidator) consolidateAsset(
 		allInputCoins = append([]ports.Utxo{}, batch...)
 		blind = c.cfg.Confidential || spendsConfidentialUtxos(allInputCoins)
 
-		// Pre-check fee coverage with a placeholder output before deriving an HD
-		// change address so failed dust/low-value passes never advance the index.
-		txInputs := utxosToTxInputs(allInputCoins)
-		floor := minOut(asset)
-		probeFee, err := c.estimateAssetFee(ctx, txInputs, []ports.TxOutput{
-			placeholderMergeOutput(asset, batchTotal, blind),
-		}, feeRate)
+		outputs, feeAmount, err = c.planOwnFee(ctx, allInputCoins, asset, batchTotal, feeRate, blind)
 		if err != nil {
 			return nil, usedByAsset, err
-		}
-		if batchTotal <= probeFee || batchTotal-probeFee < floor {
-			return nil, usedByAsset, fmt.Errorf("%w: total_in=%d fee=%d min_out=%d",
-				errDustOrLowValue, batchTotal, probeFee, floor)
-		}
-
-		destScript, destBlindKey, err := c.deriveOwnOutput(ctx, blind)
-		if err != nil {
-			return nil, usedByAsset, err
-		}
-		probeOuts := []ports.TxOutput{
-			mergeTxOutput{asset: asset, amount: batchTotal, script: destScript, blindKey: destBlindKey},
-		}
-		feeAmount, err = c.estimateAssetFee(ctx, txInputs, probeOuts, feeRate)
-		if err != nil {
-			return nil, usedByAsset, err
-		}
-		if batchTotal <= feeAmount || batchTotal-feeAmount < floor {
-			return nil, usedByAsset, fmt.Errorf("%w: total_in=%d fee=%d min_out=%d",
-				errDustOrLowValue, batchTotal, feeAmount, floor)
 		}
 		outputAmount = batchTotal - feeAmount
-		outputs = []ports.TxOutput{
-			mergeTxOutput{asset: asset, amount: outputAmount, script: destScript, blindKey: destBlindKey},
-			mergeTxOutput{asset: feeAsset, amount: feeAmount},
-		}
 	} else {
-		if batchTotal < minOut(asset) {
+		if batchTotal < c.minOut(asset) {
 			return nil, usedByAsset, fmt.Errorf("%w: total_in=%d min_out=%d",
-				errDustOrLowValue, batchTotal, minOut(asset))
+				errDustOrLowValue, batchTotal, c.minOut(asset))
 		}
-		feeCoin, feeSpent, feeErr := c.pickFeeCoin(ctx, asset, batch, batchTotal, feeAsset, feeRate, minOut, byAsset[feeAsset])
+		feeCoin, feeSpent, feeErr := c.pickFeeCoin(ctx, asset, batch, batchTotal, feeAsset, feeRate, c.minOut, byAsset[feeAsset])
 		for _, sc := range feeSpent {
 			markUsed(feeAsset, sc)
 		}
@@ -406,7 +369,7 @@ func (c *coinConsolidator) consolidateAsset(
 		outputs = feeCoin.outputs
 	}
 
-	if err := verifyMergeBalance(allInputCoins, outputs, nativeAsset, c.cfg.DustFloor); err != nil {
+	if err := verifyMergeBalance(allInputCoins, outputs, normalizeAsset(c.wallet.NativeAsset()), c.cfg.DustFloor); err != nil {
 		return nil, usedByAsset, err
 	}
 
@@ -442,24 +405,9 @@ func (c *coinConsolidator) consolidateAsset(
 		}
 	}()
 
-	txInputs := utxosToTxInputs(allInputCoins)
-	pset, err := c.wallet.Transaction().CreatePset(ctx, txInputs, outputs)
+	rawTxHex, err := c.signSelfSpend(ctx, allInputCoins, outputs, blind)
 	if err != nil {
-		return nil, usedByAsset, fmt.Errorf("create pset: %w", err)
-	}
-	if blind {
-		pset, err = c.wallet.Transaction().BlindPset(ctx, pset, nil)
-		if err != nil {
-			return nil, usedByAsset, fmt.Errorf("blind pset: %w", err)
-		}
-	}
-	inputsToSign := make([]ports.UtxoKey, 0, len(allInputCoins))
-	for _, u := range allInputCoins {
-		inputsToSign = append(inputsToSign, u)
-	}
-	rawTxHex, err := c.wallet.Transaction().SignPset(ctx, pset, true, inputsToSign)
-	if err != nil {
-		return nil, usedByAsset, fmt.Errorf("sign pset: %w", err)
+		return nil, usedByAsset, err
 	}
 
 	broadcastAttempted = true
@@ -486,6 +434,78 @@ func (c *coinConsolidator) consolidateAsset(
 		FeeAmount:    feeAmount,
 		TxID:         txid,
 	}, usedByAsset, nil
+}
+
+// minOut is the smallest output of asset a worth creating.
+func (c *coinConsolidator) minOut(a string) uint64 {
+	if a == normalizeAsset(c.wallet.NativeAsset()) {
+		return c.cfg.DustFloor
+	}
+	return 1
+}
+
+// planOwnFee plans spending coins of one asset (total atoms in all) to one output of
+// the account's own, with the fee paid in that same asset.
+func (c *coinConsolidator) planOwnFee(
+	ctx context.Context, coins []ports.Utxo, asset string, total, feeRate uint64, blind bool,
+) ([]ports.TxOutput, uint64, error) {
+	// Pre-check fee coverage with a placeholder output before deriving an HD
+	// change address so failed dust/low-value passes never advance the index.
+	txInputs := utxosToTxInputs(coins)
+	floor := c.minOut(asset)
+	fee, err := c.estimateAssetFee(ctx, txInputs, []ports.TxOutput{
+		placeholderMergeOutput(asset, total, blind),
+	}, feeRate)
+	if err != nil {
+		return nil, 0, err
+	}
+	if total <= fee || total-fee < floor {
+		return nil, 0, fmt.Errorf("%w: total_in=%d fee=%d min_out=%d", errDustOrLowValue, total, fee, floor)
+	}
+
+	destScript, destBlindKey, err := c.deriveOwnOutput(ctx, blind)
+	if err != nil {
+		return nil, 0, err
+	}
+	fee, err = c.estimateAssetFee(ctx, txInputs, []ports.TxOutput{
+		mergeTxOutput{asset: asset, amount: total, script: destScript, blindKey: destBlindKey},
+	}, feeRate)
+	if err != nil {
+		return nil, 0, err
+	}
+	if total <= fee || total-fee < floor {
+		return nil, 0, fmt.Errorf("%w: total_in=%d fee=%d min_out=%d", errDustOrLowValue, total, fee, floor)
+	}
+	return []ports.TxOutput{
+		mergeTxOutput{asset: asset, amount: total - fee, script: destScript, blindKey: destBlindKey},
+		mergeTxOutput{asset: asset, amount: fee},
+	}, fee, nil
+}
+
+// signSelfSpend builds and signs, without broadcasting it, the transaction spending
+// coins (already locked in the wallet) to outputs.
+func (c *coinConsolidator) signSelfSpend(
+	ctx context.Context, coins []ports.Utxo, outputs []ports.TxOutput, blind bool,
+) (string, error) {
+	pset, err := c.wallet.Transaction().CreatePset(ctx, utxosToTxInputs(coins), outputs)
+	if err != nil {
+		return "", fmt.Errorf("create pset: %w", err)
+	}
+	if blind {
+		pset, err = c.wallet.Transaction().BlindPset(ctx, pset, nil)
+		if err != nil {
+			return "", fmt.Errorf("blind pset: %w", err)
+		}
+	}
+	inputsToSign := make([]ports.UtxoKey, 0, len(coins))
+	for _, u := range coins {
+		inputsToSign = append(inputsToSign, u)
+	}
+	rawTxHex, err := c.wallet.Transaction().SignPset(ctx, pset, true, inputsToSign)
+	if err != nil {
+		return "", fmt.Errorf("sign pset: %w", err)
+	}
+	return rawTxHex, nil
 }
 
 type pickedFeePlan struct {
@@ -822,6 +842,12 @@ func verifyMergeBalance(inputs []ports.Utxo, outputs []ports.TxOutput, nativeAss
 	if len(inputs) < 2 {
 		return fmt.Errorf("merge requires at least 2 inputs, got %d", len(inputs))
 	}
+	return verifySelfSpendBalance(inputs, outputs, nativeAsset, dustFloor)
+}
+
+// verifySelfSpendBalance checks that outputs return exactly what inputs hold, asset by
+// asset, with one fee output and no native dust. A cancellation may have a single input.
+func verifySelfSpendBalance(inputs []ports.Utxo, outputs []ports.TxOutput, nativeAsset string, dustFloor uint64) error {
 	seenIn := make(map[string]bool, len(inputs))
 	inTotals := make(map[string]uint64)
 	for _, u := range inputs {
