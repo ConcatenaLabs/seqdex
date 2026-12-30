@@ -243,6 +243,7 @@ func main() {
 		chain := watcher.NewRPCChain(nodeHost, nodePort, *nodeUser, *nodePass)
 		w := watcher.New(chain, watcher.NewStoreBook(store), logger)
 		w.SetFinalAnchorDepth(*finalDepth)
+		w.SetMedianTimeHandler(srv.SetMedianTimePast)
 		if arcaOps != nil {
 			w.SetRounds(arcaOps)
 			logger.Printf("covenant fills by the rounds of the Arca operators %s are recorded as theirs", *arcaOperators)

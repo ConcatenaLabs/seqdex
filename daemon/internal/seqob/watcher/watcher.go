@@ -128,6 +128,7 @@ type Watcher struct {
 	rounds     RoundSource
 	now        func() time.Time
 
+	onMedianTime  func(int64)
 	lastTipHash   string
 	lastTipHeight int64
 
@@ -245,6 +246,9 @@ func (w *Watcher) SetFinalAnchorDepth(d int64) {
 // SetRounds names the Arca operators whose rounds the watcher recognises.
 func (w *Watcher) SetRounds(r RoundSource) { w.rounds = r }
 
+// SetMedianTimeHandler registers a tip clock update before the watcher starts.
+func (w *Watcher) SetMedianTimeHandler(fn func(int64)) { w.onMedianTime = fn }
+
 // Stats summarises one reconciliation pass.
 type Stats struct {
 	Scanned     int
@@ -269,6 +273,12 @@ func (w *Watcher) ReconcileOnce() (Stats, error) {
 	tipHash, tipHeight, err := w.chain.Tip()
 	if err != nil {
 		return st, fmt.Errorf("read tip: %w", err)
+	}
+	if m, ok := w.chain.(interface{ TipMedianTime() (int64, error) }); ok && w.onMedianTime != nil {
+		// Keep the last known tip time through transient RPC failures.
+		if mtp, err := m.TipMedianTime(); err == nil && mtp > 0 {
+			w.onMedianTime(mtp)
+		}
 	}
 	// Reorg / rollback detection. Every pass reconciles against the live UTXO set
 	// regardless (so a vanished funding UTXO is caught as GHOST anyway); tracking

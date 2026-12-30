@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/hex"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -202,5 +203,82 @@ func TestLiftRefusesGatedOrder(t *testing.T) {
 	}
 	if opened != 0 {
 		t.Fatalf("router opened %d session(s), want 0", opened)
+	}
+}
+
+func TestGatedPostDelistClock(t *testing.T) {
+	now := time.Unix(1750000000, 0)
+	clock := func() time.Time { return now }
+	key, err := btcec.NewPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiry := uint32(now.Unix() + 600)
+	delist := offer.GatedDelistAt(&seqobv1.GatedOrderTerms{Expiry: expiry})
+	o := signedGatedOffer(t, key, "clock-gated", now, expiry, uint64(delist))
+	raw, err := jsonMarshal.Marshal(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		wall, mtp int64
+		want      int
+	}{
+		{"at median cutoff", delist - 300, delist, http.StatusBadRequest},
+		{"past median cutoff", delist - 300, delist + 1, http.StatusBadRequest},
+		{"before both cutoffs", delist - 300, delist - 1, http.StatusOK},
+		{"wall ahead", delist, delist - 300, http.StatusBadRequest},
+		{"unknown median before cutoff", delist - 300, 0, http.StatusOK},
+		{"unknown median at cutoff", delist, 0, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now = time.Unix(tc.wall, 0)
+			cfg := validator.DefaultConfig()
+			cfg.Now = clock
+			srv := New(offerstore.New(clock), validator.New(cfg, nil), session.NewRouter(session.Options{}), nil)
+			srv.nowFn = clock
+			srv.SetMedianTimePast(tc.mtp)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/offers", bytes.NewReader(raw)))
+			if rec.Code != tc.want {
+				t.Fatalf("post got %d, want %d: %s", rec.Code, tc.want, rec.Body.String())
+			}
+			if tc.want == http.StatusOK {
+				if len(srv.markets()) != 1 {
+					t.Fatal("missing live gated order")
+				}
+				srv.SetMedianTimePast(delist)
+			}
+			if len(srv.markets()) != 0 {
+				t.Fatal("delisted gated order visible")
+			}
+		})
+	}
+}
+
+func TestClockBehindMedianTimeWarning(t *testing.T) {
+	now := time.Unix(1750000000, 0)
+	clock := func() time.Time { return now }
+	var buf bytes.Buffer
+	srv := New(offerstore.New(clock), validator.New(validator.DefaultConfig(), nil), session.NewRouter(session.Options{}), log.New(&buf, "", 0))
+	srv.nowFn = clock
+	srv.SetMedianTimePast(0)
+	srv.SetMedianTimePast(now.Unix() - 1)
+	srv.SetMedianTimePast(now.Unix())
+	if buf.Len() != 0 {
+		t.Fatalf("unexpected warning: %s", buf.String())
+	}
+	for i := 0; i < 300; i++ {
+		srv.SetMedianTimePast(now.Unix() + 90)
+		now = now.Add(time.Second)
+	}
+	if strings.Count(buf.String(), "behind chain tip MTP") != 1 {
+		t.Fatalf("want one warning over five minutes: %s", buf.String())
+	}
+	srv.SetMedianTimePast(now.Unix() + 90)
+	if strings.Count(buf.String(), "behind chain tip MTP") != 2 {
+		t.Fatalf("missing repeat warning: %s", buf.String())
 	}
 }
