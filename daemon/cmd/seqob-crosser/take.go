@@ -14,7 +14,9 @@
 // trade it makes is a lift, fill or swap the makers' own code settles and the
 // relays record. Nothing is crossed and nothing is journaled: a failed take has
 // moved nothing of the taker's, except a leg that reports a state file, which it
-// prints for a resume.
+// prints for a resume. A covenant offer that covfill refuses before broadcast (a
+// stale script, an unknown template, an offer gone from the relay) is skipped for
+// the next ranked offer, a bounded number of times; any other failure ends the run.
 package main
 
 import (
@@ -23,6 +25,46 @@ import (
 	"strings"
 	"time"
 )
+
+// maxCovenantFallbacks bounds how many unverifiable covenant offers one -take run
+// skips: at most maxCovenantFallbacks+1 legs are attempted.
+const maxCovenantFallbacks = 8
+
+// covenantRejects mark a covenant offer refused before anything was assembled:
+// nothing was signed or sent.
+var covenantRejects = []string{
+	"fails trustless verify",
+	"is not seqdex/order version",
+	"missing or already spent",
+	"not found",
+}
+
+// notCovenantRejects veto a match. "not found" is also how a node, a shell or a
+// broadcast reports trouble that says nothing about the offer, or that leaves
+// the outcome of a sent transaction unknown; none of those may be retried.
+var notCovenantRejects = []string{
+	"broadcast", "sendrawtransaction", "testmempoolaccept", "signrawtransaction", "mempool",
+	"rpc error", "method not found", "executable file not found",
+	"timeout", "timed out", "deadline exceeded", "connection re",
+}
+
+// isPreBroadcastCovenantReject reports whether a covenant leg's error is a
+// client-side refusal of the offer itself, made before any transaction existed.
+// Anything ambiguous is false.
+func isPreBroadcastCovenantReject(errMsg string) bool {
+	low := strings.ToLower(errMsg)
+	for _, m := range notCovenantRejects {
+		if strings.Contains(low, m) {
+			return false
+		}
+	}
+	for _, m := range covenantRejects {
+		if strings.Contains(low, m) {
+			return true
+		}
+	}
+	return false
+}
 
 // TakeResult is the one line a -take run prints.
 type TakeResult struct {
@@ -117,6 +159,12 @@ func SizeOne(n *NormOrder, want uint64) (uint64, string) {
 // `want`, price-time priority as the crossing engine ranks them. `avoid` names
 // makers it never takes from (its own).
 func PickTake(orders []*NormOrder, side string, want uint64, families map[string]bool, canExec Executability, avoid map[string]bool) (*NormOrder, uint64, string) {
+	return pickTakeExcluding(orders, side, want, families, canExec, avoid, nil)
+}
+
+// pickTakeExcluding is PickTake that also passes over the single offers named in
+// skipOffers, keyed by NormOrder.ID() (what TakeResult.Offer reports).
+func pickTakeExcluding(orders []*NormOrder, side string, want uint64, families map[string]bool, canExec Executability, avoid, skipOffers map[string]bool) (*NormOrder, uint64, string) {
 	wantSide := SideAsk
 	if side == "sell" {
 		wantSide = SideBid
@@ -124,7 +172,7 @@ func PickTake(orders []*NormOrder, side string, want uint64, families map[string
 	var cands []*NormOrder
 	var why []string
 	for _, n := range orders {
-		if n.Side != wantSide || (len(families) > 0 && !families[n.Family.String()]) || avoid[n.Offer.GetMakerPubkey()] {
+		if n.Side != wantSide || (len(families) > 0 && !families[n.Family.String()]) || avoid[n.Offer.GetMakerPubkey()] || skipOffers[n.ID()] {
 			continue
 		}
 		if ok, r := canExec(n); !ok {
@@ -148,7 +196,8 @@ func PickTake(orders []*NormOrder, side string, want uint64, families map[string
 		wantSide, want, len(cands), strings.Join(why, "; "))
 }
 
-// RunTake is the -take run: one trade, its result.
+// RunTake is the -take run: one trade, its result. Ms covers the whole run,
+// covenant offers skipped on the way included.
 func RunTake(ex *Executor, relays []string, base, quote, side string, want uint64, families map[string]bool, avoid map[string]bool,
 	minTTL time.Duration, logf func(string, ...interface{})) TakeResult {
 	t0 := time.Now()
@@ -159,27 +208,53 @@ func RunTake(ex *Executor, relays []string, base, quote, side string, want uint6
 	}
 	raw, statuses := FetchPairOffers(relays, base, quote, logf)
 	union := ApplyStatuses(BuildUnion(raw, base, quote, time.Now(), minTTL, logf), statuses)
-	n, take, why := PickTake(union, side, want, families, ex.Caps.Executable, avoid)
-	if n == nil {
-		res.Err = why
-		res.Ms = time.Since(t0).Milliseconds()
-		return res
-	}
-	res.Family, res.Offer, res.Relay, res.BaseAtoms = n.Family.String(), n.ID(), n.Relay, take
-	if why := ex.Preflight(n, take); why != "" {
-		res.Err = "preflight: " + why
-		res.Ms = time.Since(t0).Milliseconds()
-		return res
-	}
-	if side == "buy" {
-		res.QuoteAtoms = n.CostFor(take)
-	} else {
-		res.QuoteAtoms = n.RevenueFor(take)
-	}
-	r := ex.RunLeg(n, take)
-	res.Settled, res.Err, res.StateFile, res.Resume = r.Settled, r.Err, r.StateFile, r.Resume
+	res = takeWith(union, side, want, families, ex.Caps.Executable, avoid, ex.Preflight, ex.RunLeg, logf)
 	res.Ms = time.Since(t0).Milliseconds()
 	return res
+}
+
+// takeWith picks, preflights and runs one take from `union`, with its preflight
+// and its leg runner given, for its tests. Only a covenant offer refused before
+// broadcast is passed over for the next ranked offer; every other outcome,
+// a failed preflight included, is final.
+func takeWith(union []*NormOrder, side string, want uint64, families map[string]bool, canExec Executability, avoid map[string]bool,
+	preflight func(*NormOrder, uint64) string, runLeg func(*NormOrder, uint64) LegResult, logf func(string, ...interface{})) TakeResult {
+	skipOffers := map[string]bool{}
+	var last TakeResult // the latest refused covenant attempt
+	for {
+		n, take, why := pickTakeExcluding(union, side, want, families, canExec, avoid, skipOffers)
+		if n == nil {
+			if len(skipOffers) == 0 {
+				return TakeResult{Side: side, Err: why}
+			}
+			last.Err = fmt.Sprintf("no offer left after %d unverifiable covenant offer(s), last error: %s", len(skipOffers), last.Err)
+			return last
+		}
+		res := TakeResult{Side: side, Family: n.Family.String(), Offer: n.ID(), Relay: n.Relay, BaseAtoms: take}
+		if why := preflight(n, take); why != "" {
+			res.Err = "preflight: " + why
+			return res
+		}
+		if side == "buy" {
+			res.QuoteAtoms = n.CostFor(take)
+		} else {
+			res.QuoteAtoms = n.RevenueFor(take)
+		}
+		r := runLeg(n, take)
+		res.Settled, res.Err, res.StateFile, res.Resume = r.Settled, r.Err, r.StateFile, r.Resume
+		if n.Family != FamCovenant || r.Settled || r.StateFile != "" || !isPreBroadcastCovenantReject(r.Err) {
+			return res
+		}
+		if len(skipOffers) >= maxCovenantFallbacks {
+			res.Err = fmt.Sprintf("stopped after %d unverifiable covenant offers, last error: %s", len(skipOffers)+1, r.Err)
+			return res
+		}
+		if logf != nil {
+			logf("take: skipping covenant offer %s from %s, refused before broadcast: %s", n.ID(), n.Relay, r.Err)
+		}
+		skipOffers[n.ID()] = true
+		last = res
+	}
 }
 
 // printTake writes the result as one JSON line.
