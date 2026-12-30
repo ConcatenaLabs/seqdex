@@ -3,19 +3,18 @@ package db_test
 import (
 	"context"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 
-	"github.com/stretchr/testify/mock"
-	"github.com/stretchr/testify/require"
-	"github.com/aejkcs50/seqdex/wallet/pkg/seqnet"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/application"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/ports"
 	dbbadger "github.com/aejkcs50/seqdex/wallet/internal/infrastructure/storage/db/badger"
 	"github.com/aejkcs50/seqdex/wallet/internal/infrastructure/storage/db/inmemory"
 	postgresdb "github.com/aejkcs50/seqdex/wallet/internal/infrastructure/storage/db/postgres"
+	"github.com/aejkcs50/seqdex/wallet/pkg/seqnet"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 )
 
 var (
@@ -55,27 +54,44 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 
+	defer pg.Close()
 	pgRepoManager = pg
+	pg.Reset()
+	registerUtxoHandler(pg, "postgres")
 
-	os.Exit(m.Run())
+	m.Run()
+}
+
+func setupRepoManagers(t *testing.T) (memory, badger ports.RepoManager) {
+	t.Helper()
+	// TestMain runs once even when -count repeats the repository tests.
+	t.Cleanup(pgRepoManager.Reset)
+
+	memory = inmemory.NewRepoManager()
+	t.Cleanup(memory.Close)
+	badger, err := dbbadger.NewRepoManager("", nil)
+	require.NoError(t, err)
+	t.Cleanup(badger.Close)
+	return memory, badger
 }
 
 func TestWalletRepository(t *testing.T) {
-	repositories, err := newWalletRepositories(
-		func(repoType string) ports.WalletEventHandler {
+	repositories := newWalletRepositories(
+		t, func(repoType string) ports.WalletEventHandler {
 			return func(event domain.WalletEvent) {
 				addresses := application.AddressesInfo(event.AccountAddresses).Addresses()
-				t.Logf(
+				fmt.Printf(
 					"received event from %s repo: {EventType: %s, AccountName: %s, AccountAddresses: %v}\n",
 					repoType, event.EventType, event.AccountName, addresses,
 				)
 			}
 		},
 	)
-	require.NoError(t, err)
 
 	for name, repo := range repositories {
 		t.Run(name, func(t *testing.T) {
+			previous := domain.MnemonicStore
+			t.Cleanup(func() { domain.MnemonicStore = previous })
 			domain.MnemonicStore = newInMemoryMnemonicStore()
 			testWalletRepository(t, repo)
 		})
@@ -94,9 +110,10 @@ func testManageWallet(t *testing.T, repo domain.WalletRepository) {
 		require.Error(t, err)
 		require.Nil(t, wallet)
 
-		w, _ := domain.NewWallet(
+		w, err := domain.NewWallet(
 			mnemonic, password, rootPath, regtest, birthdayBlock, nil,
 		)
+		require.NoError(t, err)
 		err = repo.CreateWallet(ctx, w)
 		require.NoError(t, err)
 
@@ -191,18 +208,15 @@ func testManageWalletAccount(t *testing.T, repo domain.WalletRepository) {
 }
 
 func newWalletRepositories(
+	t *testing.T,
 	handlerFactory func(repoType string) ports.WalletEventHandler,
-) (map[string]domain.WalletRepository, error) {
-	inmemoryRepoManager := inmemory.NewRepoManager()
-	badgerRepoManager, err := dbbadger.NewRepoManager("", nil)
-	if err != nil {
-		return nil, err
-	}
+) map[string]domain.WalletRepository {
+	inmemoryRepoManager, badgerRepoManager := setupRepoManagers(t)
 	handlers := []ports.WalletEventHandler{
 		handlerFactory("badger"), handlerFactory("inmemory"),
 	}
 
-	repoManagers := []ports.RepoManager{badgerRepoManager, inmemoryRepoManager, pgRepoManager}
+	repoManagers := []ports.RepoManager{badgerRepoManager, inmemoryRepoManager}
 
 	for i, handler := range handlers {
 		repoManager := repoManagers[i]
@@ -216,5 +230,5 @@ func newWalletRepositories(
 		"inmemory": inmemoryRepoManager.WalletRepository(),
 		"badger":   badgerRepoManager.WalletRepository(),
 		"postgres": pgRepoManager.WalletRepository(),
-	}, nil
+	}
 }

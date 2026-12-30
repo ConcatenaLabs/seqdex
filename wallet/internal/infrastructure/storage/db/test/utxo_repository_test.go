@@ -2,14 +2,13 @@ package db_test
 
 import (
 	"encoding/hex"
+	"fmt"
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/ports"
-	dbbadger "github.com/aejkcs50/seqdex/wallet/internal/infrastructure/storage/db/badger"
-	"github.com/aejkcs50/seqdex/wallet/internal/infrastructure/storage/db/inmemory"
+	"github.com/stretchr/testify/require"
 )
 
 var (
@@ -22,15 +21,7 @@ var (
 )
 
 func TestUtxoRepository(t *testing.T) {
-	repositories, err := newUtxoRepositories(
-		func(repoType string) ports.UtxoEventHandler {
-			return func(event domain.UtxoEvent) {
-				t.Logf("received event from %s repo: %+v\n", repoType, event)
-			}
-		},
-	)
-	require.NoError(t, err)
-
+	repositories := newUtxoRepositories(t)
 	for name, repo := range repositories {
 		t.Run(name, func(t *testing.T) {
 			testUtxoRepository(t, repo)
@@ -314,30 +305,25 @@ func testConfirmSpentUtxos(t *testing.T, repo domain.UtxoRepository) {
 	})
 }
 
-func newUtxoRepositories(handlerFactory func(repoType string) ports.UtxoEventHandler) (map[string]domain.UtxoRepository, error) {
-	inmemoryRepoManager := inmemory.NewRepoManager()
-	badgerRepoManager, err := dbbadger.NewRepoManager("", nil)
-	if err != nil {
-		return nil, err
-	}
-	handlers := []ports.UtxoEventHandler{
-		handlerFactory("badger"), handlerFactory("inmemory"), handlerFactory("postgres"),
-	}
-
-	repoManagers := []ports.RepoManager{badgerRepoManager, inmemoryRepoManager, pgRepoManager}
-
-	for i, handler := range handlers {
-		repoManager := repoManagers[i]
-		repoManager.RegisterHandlerForUtxoEvent(domain.UtxoAdded, handler)
-		repoManager.RegisterHandlerForUtxoEvent(domain.UtxoConfirmed, handler)
-		repoManager.RegisterHandlerForUtxoEvent(domain.UtxoLocked, handler)
-		repoManager.RegisterHandlerForUtxoEvent(domain.UtxoUnlocked, handler)
-		repoManager.RegisterHandlerForUtxoEvent(domain.UtxoSpent, handler)
-		repoManager.RegisterHandlerForUtxoEvent(domain.UtxoConfirmedSpend, handler)
-	}
+func newUtxoRepositories(t *testing.T) map[string]domain.UtxoRepository {
+	inmemoryRepoManager, badgerRepoManager := setupRepoManagers(t)
+	registerUtxoHandler(inmemoryRepoManager, "inmemory")
+	registerUtxoHandler(badgerRepoManager, "badger")
 	return map[string]domain.UtxoRepository{
 		"inmemory": inmemoryRepoManager.UtxoRepository(),
 		"badger":   badgerRepoManager.UtxoRepository(),
 		"postgres": pgRepoManager.UtxoRepository(),
-	}, nil
+	}
+}
+
+func registerUtxoHandler(repoManager ports.RepoManager, repoType string) {
+	handler := func(event domain.UtxoEvent) {
+		fmt.Printf("received event from %s repo: %+v\n", repoType, event)
+	}
+	repoManager.RegisterHandlerForUtxoEvent(domain.UtxoAdded, handler)
+	repoManager.RegisterHandlerForUtxoEvent(domain.UtxoConfirmed, handler)
+	repoManager.RegisterHandlerForUtxoEvent(domain.UtxoLocked, handler)
+	repoManager.RegisterHandlerForUtxoEvent(domain.UtxoUnlocked, handler)
+	repoManager.RegisterHandlerForUtxoEvent(domain.UtxoSpent, handler)
+	repoManager.RegisterHandlerForUtxoEvent(domain.UtxoConfirmedSpend, handler)
 }

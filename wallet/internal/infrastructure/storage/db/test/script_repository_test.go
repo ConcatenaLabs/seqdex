@@ -5,22 +5,19 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/stretchr/testify/require"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/ports"
-	dbbadger "github.com/aejkcs50/seqdex/wallet/internal/infrastructure/storage/db/badger"
-	"github.com/aejkcs50/seqdex/wallet/internal/infrastructure/storage/db/inmemory"
+	"github.com/stretchr/testify/require"
 )
 
 func TestExternalScriptRepository(t *testing.T) {
-	repositories, err := newExternalScriptRepositories(
-		func(repoType string) ports.ScriptEventHandler {
+	repositories := newExternalScriptRepositories(
+		t, func(repoType string) ports.ScriptEventHandler {
 			return func(event domain.ExternalScriptEvent) {
 				fmt.Printf("received event from %s repo: %+v\n", repoType, event)
 			}
 		},
 	)
-	require.NoError(t, err)
 
 	for name, repo := range repositories {
 		t.Run(name, func(t *testing.T) {
@@ -69,19 +66,16 @@ func testExternalScriptRepository(t *testing.T, repo domain.ExternalScriptReposi
 }
 
 func newExternalScriptRepositories(
+	t *testing.T,
 	handlerFactory func(repoType string) ports.ScriptEventHandler,
-) (map[string]domain.ExternalScriptRepository, error) {
-	inmemoryRepoManager := inmemory.NewRepoManager()
-	badgerRepoManager, err := dbbadger.NewRepoManager("", nil)
-	if err != nil {
-		return nil, err
-	}
+) map[string]domain.ExternalScriptRepository {
+	inmemoryRepoManager, badgerRepoManager := setupRepoManagers(t)
 
 	handlers := []ports.ScriptEventHandler{
 		handlerFactory("badger"), handlerFactory("inmemory"),
 	}
 
-	repoManagers := []ports.RepoManager{badgerRepoManager, inmemoryRepoManager, pgRepoManager}
+	repoManagers := []ports.RepoManager{badgerRepoManager, inmemoryRepoManager}
 
 	for i, handler := range handlers {
 		repoManager := repoManagers[i]
@@ -93,5 +87,5 @@ func newExternalScriptRepositories(
 		"inmemory": inmemoryRepoManager.ExternalScriptRepository(),
 		"badger":   badgerRepoManager.ExternalScriptRepository(),
 		"postgres": pgRepoManager.ExternalScriptRepository(),
-	}, nil
+	}
 }
