@@ -174,18 +174,23 @@ func (c Config) ScoreEpoch(index uint64, samples []DepthSample, fills []FillFee)
 	if len(makers) == 0 {
 		return result, nil
 	}
+	if len(makers) > MaxClaims {
+		return EpochResult{}, errTooManyClaims
+	}
 	sort.Strings(makers)
 	_, end := c.bounds(index)
 	if !end.IsUint64() {
 		return EpochResult{}, errors.New("claim block height overflow")
 	}
 	start := end.Uint64()
-	if start > ^uint64(0)-c.Stage2Blocks || start > ^uint64(0)-c.StakingLockBlocks {
+	if start >= heightLimit || c.Stage2Blocks >= heightLimit-start {
 		return EpochResult{}, errors.New("claim block height overflow")
 	}
 	digest := c.Digest()
 	for _, k := range makers {
 		result.Claims = append(result.Claims, Claim{
+			Asset:                c.Asset,
+			VestCMR:              c.VestCMR,
 			ConfigDigest:         digest,
 			EpochIndex:           index,
 			ClaimStartBlock:      start,

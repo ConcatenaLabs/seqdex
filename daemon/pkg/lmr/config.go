@@ -4,10 +4,13 @@ package lmr
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"sort"
 	"strings"
 )
+
+const DefaultVestCMR = "77597fe6217434aa8daf20ec2bbfdfabce8e8d028a2ac60354e27e21438cc091"
 
 const (
 	BasisPoints                 uint64 = 10_000
@@ -36,6 +39,10 @@ type SpreadTier struct {
 }
 
 type Config struct {
+	// Asset (internal byte order) and VestCMR are bound by the vest script
+	// in each leaf, outside the scoring configuration digest.
+	Asset                Hash
+	VestCMR              Hash
 	TotalAllocationAtoms uint64
 	CliffBlocks          uint64
 	Stage1Blocks         uint64
@@ -51,8 +58,19 @@ type Config struct {
 	PairWeights          map[string]uint64
 }
 
+func mustHash(s string) (h Hash) {
+	if n, err := hex.Decode(h[:], []byte(s)); err != nil || n != len(h) {
+		panic("invalid hash constant")
+	}
+	return h
+}
+
+// DefaultConfig uses the example vest asset. Set Asset to the reward
+// asset of the target network before scoring.
 func DefaultConfig() Config {
 	return Config{
+		Asset:                mustHash("6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"),
+		VestCMR:              mustHash(DefaultVestCMR),
 		TotalAllocationAtoms: DefaultTotalAllocationAtoms,
 		CliffBlocks:          DefaultCliffBlocks,
 		Stage1Blocks:         DefaultStage1Blocks,
@@ -76,12 +94,16 @@ func DefaultConfig() Config {
 // Pair names are opaque, case-sensitive identifiers supplied by the caller.
 func (c Config) Validate() error {
 	switch {
+	case c.Asset == (Hash{}) || c.VestCMR == (Hash{}):
+		return errors.New("reward asset and vest CMR required")
+	case c.StakingLockBlocks > c.Stage2Blocks:
+		return errors.New("staking lock exceeds vest duration")
 	case c.TotalAllocationAtoms == 0:
 		return errors.New("allocation must be positive")
 	case c.Stage1Blocks == 0 || c.Stage2Blocks == 0 || c.StakingLockBlocks == 0 || c.EpochBlocks == 0:
 		return errors.New("stage, lock and epoch durations must be positive")
-	case c.CliffBlocks > ^uint64(0)-c.Stage1Blocks:
-		return errors.New("stage 1 end overflows block height")
+	case c.CliffBlocks >= heightLimit || c.Stage1Blocks >= heightLimit-c.CliffBlocks:
+		return errors.New("invalid stage 1 end height")
 	case c.DepthWeightBps > BasisPoints || c.FillWeightBps != BasisPoints-c.DepthWeightBps:
 		return errors.New("bucket weights must total 10000 bps")
 	case c.FeeRebateCapBps > BasisPoints:

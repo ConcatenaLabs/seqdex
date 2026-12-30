@@ -15,10 +15,23 @@ import (
 // seqdex/order, seqdex/pool and seqdex/round-order all have this shape, so an
 // instance's address is the template's root plus its terms.
 
+// TapDataHash commits to the serialized terms of a Simplicity data leaf.
+func TapDataHash(terms []byte) [32]byte { return taggedHash("TapData", terms) }
+
 // deriveDataTree computes the output of the program cmr beside the data leaf terms.
 func deriveDataTree(cmr [32]byte, terms []byte) (*SimTree, error) {
+	tree, err := DeriveDataTreeFromHash(cmr, TapDataHash(terms))
+	if err != nil {
+		return nil, err
+	}
+	tree.Terms = terms
+	return tree, nil
+}
+
+// DeriveDataTreeFromHash derives a NUMS output from a program CMR and a
+// precomputed TapData hash. The returned tree omits the terms preimage.
+func DeriveDataTreeFromHash(cmr, data [32]byte) (*SimTree, error) {
 	prog := taggedHash("TapLeaf/elements", []byte{simLeafVersion, 0x20}, cmr[:])
-	data := taggedHash("TapData", terms)
 	lo, hi := prog, data
 	if bytes.Compare(hi[:], lo[:]) < 0 {
 		lo, hi = hi, lo
@@ -33,7 +46,7 @@ func deriveDataTree(cmr [32]byte, terms []byte) (*SimTree, error) {
 	cb = append(cb, NUMS[:]...)
 	cb = append(cb, data[:]...)
 	return &SimTree{
-		Terms: terms, ProgramLeafHash: prog, TermsLeafHash: data, MerkleRoot: root,
+		ProgramLeafHash: prog, TermsLeafHash: data, MerkleRoot: root,
 		OutputKey: key, Parity: parity, ScriptPubKey: append([]byte{op1, 0x20}, key[:]...), ControlBlock: cb,
 	}, nil
 }
