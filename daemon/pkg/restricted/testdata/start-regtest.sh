@@ -5,18 +5,23 @@
 # asset's policy server) on that node. Prints the variables the test reads.
 #
 #   SEQUENTIAD=... BITCOIND=... OPENAMPD=... TOKEN_COVENANTS=... \
-#   RESTRICTED_E2E_DIR=/path/to/a/fresh/dir bash start-regtest.sh up|stop
+#   RESTRICTED_E2E_DIR=/path/to/a/fresh/dir bash start-regtest.sh up
+#   RESTRICTED_E2E_DIR=/path/to/the/run bash start-regtest.sh stop
 #
 # Every process's PID is written to $DIR/pids, and `stop` stops those only.
 set -euo pipefail
 DIR="${RESTRICTED_E2E_DIR:?a fresh directory for the run}"
-# stop needs nothing but the directory.
-if [ "${1:-up}" = stop ]; then
+
+case "${1:-up}" in
+stop)
   if [ -f "$DIR/pids" ]; then
     while read -r pid; do kill "$pid" 2>/dev/null || true; done < "$DIR/pids"
   fi
-  exit 0
-fi
+  exit 0 ;;
+up) ;;
+*) echo "usage: $0 up|stop" >&2; exit 2 ;;
+esac
+
 SEQD="${SEQUENTIAD:?sequentiad}"
 SEQC="$(dirname "$SEQD")/sequentia-cli"
 BTCD="${BITCOIND:-bitcoind}"
@@ -29,16 +34,6 @@ P="${RESTRICTED_PORTS:-28}"
 BTC_RPC=${P}443; BTC_P2P=${P}444; SEQ_RPC=${P}501; SEQ_P2P=${P}502; AMP=${P}600
 btc() { "$BTCC" -datadir="$DIR/btc" -regtest -rpcport=$BTC_RPC "$@"; }
 sq() { "$SEQC" -datadir="$DIR/seq" -chain=elementsregtest -rpcport=$SEQ_RPC "$@"; }
-
-case "${1:-up}" in
-stop)
-  if [ -f "$DIR/pids" ]; then
-    while read -r pid; do kill "$pid" 2>/dev/null || true; done < "$DIR/pids"
-  fi
-  exit 0 ;;
-up) ;;
-*) echo "usage: $0 up|stop" >&2; exit 2 ;;
-esac
 
 mkdir -p "$DIR/btc" "$DIR/seq" "$DIR/amp"
 : > "$DIR/pids"
