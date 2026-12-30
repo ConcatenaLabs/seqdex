@@ -222,13 +222,18 @@ holds, is outside the signed bytes, as an on-chain order's outpoint is.
 hashlock, with asymmetric timelocks (the BTC leg always refunds later than the
 Sequentia leg). Forward direction: the taker locks BTC first, the maker locks
 the Sequentia asset, the taker claims the asset (revealing the secret on
-Sequentia), the maker claims the BTC. What makes this fast and safe is
-Sequentia's anchoring: the claimant accepts the Sequentia leg only once it sits
-in a block whose Bitcoin anchor height is at or above the BTC leg's
-confirmation height, with `getanchorstatus` ok and the block quorum-certified.
-Because a Sequentia block reverts if and only if its anchored Bitcoin block
-reverts, no extra reorg buffer is needed on the Sequentia side. If anything
-stalls, each party refunds its own leg after its timelock. See
+Sequentia), the maker claims the BTC. The claimant proceeds once the asset
+block is on the active Sequentia chain, its Bitcoin anchor height is at least
+the BTC funding height, `getanchorstatus` is OK, and the block is certified
+where certification is available. This can happen with one Sequentia
+confirmation and one Bitcoin confirmation of the anchor. The gate adds no
+extra wait for either chain.
+
+If Bitcoin replaces the anchor, the Sequentia block leaves the chain. Its
+transactions remain valid, return to the mempool, and can be mined again even
+if the BTC leg disappears (ConcatenaLabs/seqdex#156, ConcatenaLabs/seqdex#136).
+More Bitcoin confirmations reduce reorg risk without eliminating it.
+If anything stalls, each party refunds its own leg after its timelock. See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the exact message flows.
 
 **Submarine (BTC over Lightning).** Same hashlock idea, but the BTC leg is a

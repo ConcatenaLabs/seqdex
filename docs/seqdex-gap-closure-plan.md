@@ -528,13 +528,14 @@ settlement. Concretely, three distinct things, only one of which involves any wa
   tolerated wherever the offer allows, `min_anchor_depth` default 0, pure-LN final on
   preimage instantly. Surfaces label finality honestly and never add waits beyond what an
   offer's maker asked for. Nothing in this plan adds confirmation waits anywhere.
-- **The cross-chain anchor-ORDERING gate stays, and it is not a wait-for-depth:**
-  `VerifySeqLegSafe` requires the asset leg's anchor height >= the BTC leg's height before
-  the secret is revealed. That is an ordering condition, not a confirmation count: it makes
-  the two legs reorg TOGETHER (any Bitcoin reorg deep enough to un-confirm one leg
-  un-confirms both), which is exactly why real-time reorg-following makes cross-chain
-  atomic swaps safe (Principle 1's point). Dropping it would not make anything faster on
-  the happy path; it would only let one leg settle while the other reverses.
+- **The cross-chain anchor gate checks ordering without adding a confirmation wait.**
+  Before the claimant reveals the preimage, `VerifySeqLegSafe` requires the asset block's
+  Bitcoin anchor height to equal or exceed the BTC funding height. This rules out an
+  unanchored asset block or one anchored before the BTC funding block, even at shallow depth.
+  If Bitcoin replaces the anchor, the Sequentia block leaves the chain. Its transactions
+  remain valid, return to the mempool, and can be mined again even if the BTC leg disappears
+  (ConcatenaLabs/seqdex#156, ConcatenaLabs/seqdex#136). Greater Bitcoin depth reduces
+  reorg risk without eliminating it.
 - **Reorg-undo of the book/trade feed (P3.9) is bookkeeping honesty, not protection:**
   when Bitcoin reorgs and a fill un-happens, the relay re-opens the offer, restores
   active_amount, and retracts the phantom trade print. No speed cost; it is the difference

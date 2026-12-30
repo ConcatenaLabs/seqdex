@@ -26,7 +26,10 @@ import (
 //     asset and revealing P to the taker (paying a hold invoice returns P on settle).
 //  4. Taker claims the on-chain BTC HTLC with P (device-signed).
 //
-// Safety: the BTC leg is on Bitcoin (the anchor) so no Sequentia-anchor gate is needed.
+// The BTC lock sits directly on Bitcoin, the anchor chain, so there is no
+// Sequentia block to check with the anchor gate. A Bitcoin reorg can still
+// remove the lock after the Lightning asset payment settles. Waiting for more
+// Bitcoin confirmations before paying reduces that risk without eliminating it.
 // The taker only pays the asset after verifying the maker's confirmed BTC HTLC and a
 // T_btc far enough out to still claim after learning P. If the taker never pays, its LN
 // payment never leaves (nothing lost) and the maker reclaims the BTC HTLC at T_btc.

@@ -20,13 +20,17 @@
 // paid to P2SH. The redeem (IF) branch reveals the preimage; the refund (ELSE)
 // branch spends back to the locker after nLockTime reaches <locktime> (CLTV).
 //
-// The Sequentia value-add — the whole point of this milestone — is the
-// "anchor-shortened ordering" enforced by the Swap orchestrator (see
-// orchestrator.go): lock the BTC leg first, then require the Sequentia leg to
-// land in a Sequentia block whose anchorheight >= the BTC-leg's block height
-// (paper Principle 7). Because of Bitcoin anchoring, if the BTC leg is later
-// reorged the SEQ leg reorgs with it, so the SEQ leg needs only ~1 confirmation
-// with NO extra reorg-protection buffer.
+// The Swap orchestrator locks BTC first. Before revealing the preimage,
+// the claimant checks that the asset block's Bitcoin anchor height is at
+// least the BTC funding height (paper Principle 7). Once VerifySeqLegSafe
+// passes, the claimant proceeds without an extra buffer. One Sequentia
+// confirmation and one Bitcoin confirmation of the anchor can suffice
+// to pass the gate.
+//
+// If Bitcoin replaces the anchor, the Sequentia block leaves the chain.
+// Its transactions remain valid, return to the mempool, and can be mined
+// again even if the BTC leg disappears (ConcatenaLabs/seqdex#156).
+// More Bitcoin confirmations reduce reorg risk without eliminating it.
 package xchain
 
 import (

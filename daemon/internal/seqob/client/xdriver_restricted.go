@@ -60,10 +60,11 @@ import (
 // MinBTCLegDepth is the least burial of the BTC leg before the seller locks
 // the asset. At 0 the payer can replace its lock in the mempool after the
 // seller locks; at 1 a one-block reorg, the common orphan, can remove it.
-// Deeper reorgs are rarer, and the seller re-verifies the leg in the best
-// chain after every wait and just before its lock, whose block anchors to a
-// Bitcoin block at or above the leg's: a Bitcoin reorg that removes the leg
-// reorgs that lock out with it.
+// Greater depth reduces reorg risk without eliminating it. The seller checks
+// the BTC leg in the best chain after every wait and just before locking.
+// If Bitcoin replaces the anchor of the Sequentia lock block, that block
+// leaves the chain. Its transactions remain valid, return to the mempool,
+// and can be re-mined without the BTC leg (ConcatenaLabs/seqdex#136).
 const MinBTCLegDepth = 2
 
 // RestrictedSwap is what a restricted swap's driver needs on either side.

@@ -10,15 +10,20 @@ yet implemented. Captures the 2026-07-03 discussion so we build the fast constru
 ## The problem
 
 The plugin-free submarine swaps that are live today (doc `seqln-phase2-dex-integration.md`) are gated by the
-**anchor-depth wait**: the party taking the irreversible Lightning action must wait until the on-chain
-Sequentia asset HTLC is buried `min_anchor_depth` Bitcoin blocks (~20–30 min at depth 2–3) before acting.
-Lightning makes the BTC leg instant, but the *swap* is gated by Bitcoin confirmations.
+**anchor-depth wait**: the party settling over Lightning waits for the Sequentia asset
+HTLC's anchor to reach `min_anchor_depth` Bitcoin confirmations (~20–30 min at depth 2–3).
 
-Why it's fundamental (and counterintuitive): in a pure on-chain BTC↔asset swap, BOTH legs are Bitcoin-anchored,
-so a reorg reverts them together (co-reorg) — that's what lets it settle at ~1 conf. A submarine swap moves
-the BTC leg onto Lightning, which does NOT reorg; the co-reorg atomicity is gone, so the seam needs a
-standalone confirmation buffer instead. "Instant + on-chain + strong-final" is impossible by anchoring
-supremacy (on-chain finality *is* Bitcoin-anchor depth).
+Even when both legs are on-chain, a Bitcoin reorg can affect them differently. If Bitcoin replaces
+the anchor, the Sequentia block leaves the chain. Its transactions remain valid, return to the
+mempool, and can be mined again even if the BTC leg disappears (ConcatenaLabs/seqdex#156,
+ConcatenaLabs/seqdex#136).
+
+A settled Lightning payment does not reverse with the Bitcoin chain the way an on-chain leg can,
+though a reorg can still displace a channel's funding transaction.
+If Bitcoin replaces the asset block's anchor after Lightning settlement, the asset HTLC
+returns to the mempool with no guarantee of being re-mined, leaving the Lightning leg
+settled while the asset leg is unconfirmed. More Bitcoin confirmations
+of the asset block's anchor before settlement reduce reorg risk without eliminating it.
 
 ## The reframe
 
@@ -58,7 +63,7 @@ No hold-invoice trick (the user receives the irreversible BTC-LN unconditionally
 
 Keep the LP's asset inventory in Sequentia asset-aware Lightning channels. Then:
 - **Value transfer = pure-LN atomic swap** (BTC-LN ↔ asset-LN), instant + trustless, both directions. The user
-  holds the asset in an asset-LN channel — final within LN, zero reorg risk (nothing on-chain happened).
+  holds the asset in an asset-LN channel — settled within LN with no on-chain transaction per trade.
 - **On-chain materialization is DECOUPLED**: the user gets it on-chain whenever, via a cooperative channel close
   or a *same-chain* hold-invoice swap. That same-chain delivery no longer races an irreversible BTC-LN leg
   (the cross-chain atomicity already happened on LN), so it carries only the INTRINSIC Sequentia confirmation

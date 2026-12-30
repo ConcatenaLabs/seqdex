@@ -11,23 +11,24 @@ import (
 // counterparty (Bob) holds the SEQ asset and wants BTC. A single preimage,
 // chosen by Alice, locks both legs (Design A).
 //
-// Flow (with the anchor-shortened ordering as the headline rule):
+// Swap flow:
 //
 //  1. Alice (secret holder) LOCKS the BTC leg first. claim=Bob, refund=Alice,
 //     CLTV = btcLocktime (the LONGER timeout — Alice refunds last).
 //  2. Once the BTC leg is confirmed at parent height Hp, Bob LOCKS the SEQ leg.
 //     claim=Alice, refund=Bob, CLTV = seqLocktime (the SHORTER timeout).
-//  3. ORDERING CHECK (the Sequentia value-add): the SEQ leg must land in a
-//     Sequentia block whose anchorheight >= Hp, and getanchorstatus must be
-//     "ok". VerifySeqLegSafe enforces this; if it fails the orchestrator
-//     refuses to treat the SEQ leg as safe (ErrAnchorOrdering). Because of
-//     anchoring, once this holds the SEQ leg needs only ~1 confirmation with NO
-//     extra reorg buffer: if the BTC leg is later reorged, the SEQ block
-//     (anchored to the now-orphaned parent height) reorgs with it, reverting
-//     BOTH legs together — proven in
-//     test/functional/feature_anchor_swap_consistency.py.
+//  3. VerifySeqLegSafe checks that the SEQ block is on the active chain,
+//     its anchor height is at least Hp, getanchorstatus reports "ok",
+//     and any reported certification passes. Alice can proceed with one
+//     SEQ confirmation and one Bitcoin confirmation of the anchor. The
+//     gate adds no depth buffer.
 //  4. Alice REDEEMS the SEQ leg with the preimage (revealing it on-chain).
 //  5. Bob reads the preimage off Alice's SEQ redeem and REDEEMS the BTC leg.
+//
+// If Bitcoin replaces the anchor, the Sequentia block leaves the chain.
+// Its transactions remain valid, return to the mempool, and can be mined
+// again even if the BTC leg disappears (ConcatenaLabs/seqdex#156).
+// More Bitcoin confirmations reduce reorg risk without eliminating it.
 //
 // If a counterparty stalls, the locker REFUNDS via the CLTV branch after its
 // timeout (RefundPath).
@@ -253,11 +254,12 @@ type AnchorEvidence struct {
 	OK               bool
 }
 
-// VerifySeqLegSafe is the anchor-shortened ordering check (step 3): it confirms
-// the Sequentia block carrying the SEQ leg anchors at a height >= the BTC-leg
-// height AND that the node's anchor status is "ok". Returns ErrAnchorOrdering
-// (wrapped) if not — the orchestrator must NOT let the SEQ-side claimant treat
-// the leg as final unless this passes.
+// VerifySeqLegSafe checks anchor ordering before the claimant reveals the
+// preimage (step 3). An inactive block, a non-OK anchor status, or a
+// reported certification failure wraps ErrAnchorOrdering. For an active
+// block anchored below the BTC funding height, the error instead wraps
+// ErrAnchorOrderingTerminal, which wraps ErrAnchorOrdering. RPC errors
+// pass through unchanged.
 func (s *Swap) VerifySeqLegSafe(seqBlockHash string, btcLegHeight int64) (*AnchorEvidence, error) {
 	// getblockheader answers for a disconnected block as well, and a stale header's
 	// anchorheight commits nothing. The gate establishes the block is on the active
