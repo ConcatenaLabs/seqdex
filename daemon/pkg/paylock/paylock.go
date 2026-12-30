@@ -939,7 +939,8 @@ func (w *Wallet) finishPayment(t *Terms, p *Payment, feeCoins json.Number) error
 	if err := rpc.Call(&info, "getaddressinfo", addr); err != nil {
 		return err
 	}
-	args := []string{"cancel", "--payment-hex", p.Raw, "--values", strings.Join(values, ","), "--to", info.SPK}
+	args := []string{"cancel", "--payment-hex", p.Raw, "--values", strings.Join(values, ","), "--to", info.SPK,
+		"--deadline", fmt.Sprint(t.Deadline)}
 	var cancel struct {
 		Hex   string `json:"hex"`
 		Floor uint64 `json:"fee_floor"`
