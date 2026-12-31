@@ -5,16 +5,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/ports"
-	dbbadger "github.com/aejkcs50/seqdex/wallet/internal/infrastructure/storage/db/badger"
-	"github.com/aejkcs50/seqdex/wallet/internal/infrastructure/storage/db/inmemory"
+	"github.com/stretchr/testify/require"
 )
 
 func TestTransactionRepository(t *testing.T) {
-	repositories, err := newTransactionRepositories(
-		func(repoType string) ports.TxEventHandler {
+	repositories := newTransactionRepositories(
+		t, func(repoType string) ports.TxEventHandler {
 			return func(event domain.TransactionEvent) {
 				fmt.Printf(
 					"received event from %s repo: {EventType: %s, Transaction: "+
@@ -24,7 +22,6 @@ func TestTransactionRepository(t *testing.T) {
 			}
 		},
 	)
-	require.NoError(t, err)
 
 	for name, repo := range repositories {
 		t.Run(name, func(t *testing.T) {
@@ -102,19 +99,16 @@ func testTransactionRepository(t *testing.T, repo domain.TransactionRepository) 
 }
 
 func newTransactionRepositories(
+	t *testing.T,
 	handlerFactory func(repoType string) ports.TxEventHandler,
-) (map[string]domain.TransactionRepository, error) {
-	inmemoryRepoManager := inmemory.NewRepoManager()
-	badgerRepoManager, err := dbbadger.NewRepoManager("", nil)
-	if err != nil {
-		return nil, err
-	}
+) map[string]domain.TransactionRepository {
+	inmemoryRepoManager, badgerRepoManager := setupRepoManagers(t)
 
 	handlers := []ports.TxEventHandler{
 		handlerFactory("badger"), handlerFactory("inmemory"),
 	}
 
-	repoManagers := []ports.RepoManager{badgerRepoManager, inmemoryRepoManager, pgRepoManager}
+	repoManagers := []ports.RepoManager{badgerRepoManager, inmemoryRepoManager}
 
 	for i, handler := range handlers {
 		repoManager := repoManagers[i]
@@ -127,5 +121,5 @@ func newTransactionRepositories(
 		"inmemory": inmemoryRepoManager.TransactionRepository(),
 		"badger":   badgerRepoManager.TransactionRepository(),
 		"postgres": pgRepoManager.TransactionRepository(),
-	}, nil
+	}
 }
