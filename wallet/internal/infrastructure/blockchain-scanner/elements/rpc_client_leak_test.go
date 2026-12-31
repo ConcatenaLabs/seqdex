@@ -31,10 +31,7 @@ func openSockets(t *testing.T) int {
 	return n
 }
 
-// clientConns counts this process's TCP connections whose far end is the given port: the client's
-// side of its connections to the stand-in node and none of the node's own side, which outlives an
-// abandoned call by however long the server takes to notice and is not the client's to bound.
-func clientConns(t *testing.T, port string) int {
+func socketInodes(t *testing.T) map[string]bool {
 	t.Helper()
 	ents, err := os.ReadDir("/proc/self/fd")
 	if err != nil {
@@ -46,12 +43,20 @@ func clientConns(t *testing.T, port string) int {
 			mine[strings.TrimSuffix(strings.TrimPrefix(l, "socket:["), "]")] = true
 		}
 	}
+	return mine
+}
+
+// clientConns counts this process's established and connecting sockets to the
+// node. The server's end can outlive an abandoned call.
+func clientConns(t *testing.T, port string) int {
+	t.Helper()
 	p, err := strconv.ParseUint(port, 10, 16)
 	if err != nil {
 		t.Fatal(err)
 	}
 	far := fmt.Sprintf(":%04X", p)
-	n := 0
+	mine := socketInodes(t)
+	active := map[string]bool{}
 	for _, f := range []string{"/proc/self/net/tcp", "/proc/self/net/tcp6"} {
 		b, err := os.ReadFile(f)
 		if err != nil {
@@ -60,9 +65,18 @@ func clientConns(t *testing.T, port string) int {
 		// sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode ...
 		for _, line := range strings.Split(string(b), "\n")[1:] {
 			fs := strings.Fields(line)
-			if len(fs) > 9 && strings.HasSuffix(fs[2], far) && mine[fs[9]] {
-				n++
+			// Only TCP_ESTABLISHED (01) and TCP_SYN_SENT (02) count.
+			if len(fs) > 9 && (fs[3] == "01" || fs[3] == "02") && strings.HasSuffix(fs[2], far) && mine[fs[9]] {
+				active[fs[9]] = true
 			}
+		}
+	}
+	// net/http can start a replacement dial before closing the old socket.
+	// Keep only sockets open across the non-atomic /proc scan.
+	n := 0
+	for inode := range socketInodes(t) {
+		if active[inode] {
+			n++
 		}
 	}
 	return n
@@ -97,18 +111,22 @@ func TestRpcClientHoldsNoConnectionAfterATimeout(t *testing.T) {
 	before, goBefore := openSockets(t), runtime.NumGoroutine()
 
 	var wg sync.WaitGroup
-	var maxOpen, maxClient int64
+	var mu sync.Mutex
+	var maxOpen, maxClient int
 	for i := 0; i < 120; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			_, _ = c.call("getblockchaininfo", nil)
-			if n := int64(openSockets(t)); n > atomic.LoadInt64(&maxOpen) {
-				atomic.StoreInt64(&maxOpen, n)
+			open, client := openSockets(t), clientConns(t, u.Port())
+			mu.Lock()
+			if open > maxOpen {
+				maxOpen = open
 			}
-			if n := int64(clientConns(t, u.Port())); n > atomic.LoadInt64(&maxClient) {
-				atomic.StoreInt64(&maxClient, n)
+			if client > maxClient {
+				maxClient = client
 			}
+			mu.Unlock()
 		}()
 	}
 	wg.Wait()
