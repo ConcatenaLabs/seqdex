@@ -1,14 +1,10 @@
 package grpc_interface
 
 import (
-	"crypto/rand"
-	"crypto/tls"
 	"fmt"
 	"net"
 	"path/filepath"
 	"strings"
-
-	"golang.org/x/net/http2"
 )
 
 const (
@@ -57,32 +53,8 @@ func (c ServiceConfig) address() string {
 }
 
 func (c ServiceConfig) listener() (net.Listener, error) {
-	lis, err := net.Listen("tcp", c.address())
-	if err != nil {
-		return nil, err
-	}
-
-	if c.insecure() {
-		return lis, nil
-	}
-	return tls.NewListener(lis, c.tlsConfig()), nil
-}
-
-func (c ServiceConfig) tlsConfig() *tls.Config {
-	if c.insecure() {
-		return nil
-	}
-	cert, _ := tls.LoadX509KeyPair(c.tlsCertPath(), c.tlsKeyPath())
-	return &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		NextProtos:   []string{"http/1.1", http2.NextProtoTLS, "h2-14"}, // h2-14 is just for compatibility. will be eventually removed.
-		Certificates: []tls.Certificate{cert},
-		CipherSuites: []uint16{
-			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-		},
-		Rand: rand.Reader,
-	}
+	// gRPC transport credentials handle TLS on the accepted TCP connections.
+	return net.Listen("tcp", c.address())
 }
 
 func (c ServiceConfig) tlsKeyPath() string {
