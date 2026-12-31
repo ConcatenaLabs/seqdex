@@ -3,6 +3,7 @@ package db_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -54,12 +55,13 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 
-	defer pg.Close()
 	pgRepoManager = pg
 	pg.Reset()
 	registerUtxoHandler(pg, "postgres")
 
-	m.Run()
+	code := m.Run()
+	pg.Close()
+	os.Exit(code)
 }
 
 func setupRepoManagers(t *testing.T) (memory, badger ports.RepoManager) {
