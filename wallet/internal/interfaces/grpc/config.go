@@ -56,13 +56,16 @@ func (c ServiceConfig) address() string {
 	return net.JoinHostPort(c.Host, fmt.Sprint(c.Port))
 }
 
-func (c ServiceConfig) listener() net.Listener {
-	lis, _ := net.Listen("tcp", c.address())
+func (c ServiceConfig) listener() (net.Listener, error) {
+	lis, err := net.Listen("tcp", c.address())
+	if err != nil {
+		return nil, err
+	}
 
 	if c.insecure() {
-		return lis
+		return lis, nil
 	}
-	return tls.NewListener(lis, c.tlsConfig())
+	return tls.NewListener(lis, c.tlsConfig()), nil
 }
 
 func (c ServiceConfig) tlsConfig() *tls.Config {

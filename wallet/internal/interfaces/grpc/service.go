@@ -127,6 +127,11 @@ func (s *service) start() (*grpc.Server, error) {
 		)
 	}
 
+	lis, err := s.config.listener()
+	if err != nil {
+		return nil, err
+	}
+
 	grpcServer := grpc.NewServer(grpcConfig...)
 
 	walletHandler := grpc_handler.NewWalletHandler(s.appConfig.WalletService())
@@ -149,7 +154,7 @@ func (s *service) start() (*grpc.Server, error) {
 	s.log("registered transaction handler on public interface")
 	s.log("registered notification handler on public interface")
 
-	go grpcServer.Serve(s.config.listener())
+	go grpcServer.Serve(lis)
 
 	switch {
 	case s.appConfig.WithAutoInit():
