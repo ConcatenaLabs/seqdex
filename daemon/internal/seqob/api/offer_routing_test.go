@@ -99,6 +99,17 @@ func readInbox(t *testing.T, ch <-chan *seqobv1.From) *seqobv1.From {
 	}
 }
 
+func waitForRouting(t *testing.T, description string, ready func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !ready() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", description)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func expectNoInboxFrame(t *testing.T, ch <-chan *seqobv1.From, wait time.Duration) {
 	t.Helper()
 	select {
@@ -248,7 +259,7 @@ func TestSiblingDisconnectDoesNotStrandSurvivingMaker(t *testing.T) {
 // without disrupting Process B (Offer B), and the old Process A socket closing afterwards
 // must NOT delete the new Process A socket's ownership or evict Offer A.
 func TestReconnectReplacementNotDeletedByOldClose(t *testing.T) {
-	ts, _, store := newServerWithHandle(t)
+	ts, srv, store := newServerWithHandle(t)
 	mk := key(t)
 	offerA := mkSignedOffer(t, mk, "offer-a")
 	offerB := mkSignedOffer(t, mk, "offer-b")
@@ -256,6 +267,10 @@ func TestReconnectReplacementNotDeletedByOldClose(t *testing.T) {
 	procA1 := dialWS(t, ts)
 	sendTo(t, procA1, &seqobv1.To{Msg: &seqobv1.To_OfferSubmit{OfferSubmit: offerA}})
 	readFrom(t, procA1)
+	oldOwner, live := srv.makerConnForOffer(offerstore.Key{MakerPubkey: offerA.GetMakerPubkey(), OfferID: "offer-a"})
+	if !live {
+		t.Fatal("procA1 was not registered")
+	}
 
 	procB := dialWS(t, ts)
 	defer procB.Close()
@@ -279,7 +294,12 @@ func TestReconnectReplacementNotDeletedByOldClose(t *testing.T) {
 
 	// Now the old procA1 closes.
 	procA1.Close()
-	time.Sleep(150 * time.Millisecond)
+	waitForRouting(t, "procA1 to unregister", func() bool {
+		srv.makerConns.mu.Lock()
+		defer srv.makerConns.mu.Unlock()
+		_, registered := srv.makerConns.connMakers[oldOwner]
+		return !registered
+	})
 
 	// Both Offer A and Offer B must still be resting.
 	if _, ok := store.Get(offerstore.Key{MakerPubkey: offerA.GetMakerPubkey(), OfferID: "offer-a"}); !ok {
@@ -402,13 +422,14 @@ func TestAbandonedLiftNotifiesOwningProcess(t *testing.T) {
 //     immediately (409) instead of misrouting onto procA.
 //   - If procB reconnects before grace expires, its offer routes to procB2 and survives
 //     the grace timer.
-//   - If procB does not reconnect, only procB's offer is evicted after grace; procA stays.
+//   - Only procC's offer is evicted after grace because procC never reconnects.
 func TestDurableSiblingDisconnectRefusesDeadOfferAndReclaimsOnReconnect(t *testing.T) {
+	const grace = 400 * time.Millisecond
 	orig := makerReconnectGrace.Get()
-	makerReconnectGrace.Set(150 * time.Millisecond)
+	makerReconnectGrace.Set(grace)
 	t.Cleanup(func() { makerReconnectGrace.Set(orig) })
 
-	ts, _, store := newServerWithHandle(t)
+	ts, srv, store := newServerWithHandle(t)
 	mk := key(t)
 	offerA := mkSignedCrossOffer(t, mk, "cross-a")
 	offerB := mkSignedCrossOffer(t, mk, "cross-b")
@@ -428,33 +449,31 @@ func TestDurableSiblingDisconnectRefusesDeadOfferAndReclaimsOnReconnect(t *testi
 	sendTo(t, procC, &seqobv1.To{Msg: &seqobv1.To_OfferSubmit{OfferSubmit: offerC}})
 	readFrom(t, procC)
 
-	// Both procB and procC disconnect.
+	// Client Close returns before the server necessarily unregisters either maker.
+	keyB := offerstore.Key{MakerPubkey: offerB.GetMakerPubkey(), OfferID: "cross-b"}
+	keyC := offerstore.Key{MakerPubkey: offerC.GetMakerPubkey(), OfferID: "cross-c"}
 	procB.Close()
 	procC.Close()
+	waitForRouting(t, "procB and procC to unregister", func() bool {
+		_, liveB := srv.makerConnForOffer(keyB)
+		_, liveC := srv.makerConnForOffer(keyC)
+		return !liveB && !liveC
+	})
 
-	// Wait until procB's offer is seen as disconnected (409 on lift) without touching procA.
+	// The first lift after unregistering must be refused.
 	takerCheck := dialWS(t, ts)
 	defer takerCheck.Close()
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		sendTo(t, takerCheck, &seqobv1.To{Msg: &seqobv1.To_StartLift{StartLift: &seqobv1.StartLift{
-			OfferId: "cross-b", MakerPubkey: offerB.GetMakerPubkey(), TakeAmount: 10,
-			TakerSessionPubkey: key(t).PubKey().SerializeCompressed(),
-		}}})
-		fr := readFrom(t, takerCheck)
-		if e := fr.GetError(); e != nil && e.GetCode() == 409 && strings.Contains(e.GetMessage(), "maker is not connected") {
-			break
-		}
-		if fr.GetLiftAccepted() != nil {
-			t.Fatal("lift of departed procB's offer was accepted instead of refused")
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for departed procB's offer to refuse lifts")
-		}
-		time.Sleep(10 * time.Millisecond)
+	sendTo(t, takerCheck, &seqobv1.To{Msg: &seqobv1.To_StartLift{StartLift: &seqobv1.StartLift{
+		OfferId: "cross-b", MakerPubkey: offerB.GetMakerPubkey(), TakeAmount: 10,
+		TakerSessionPubkey: key(t).PubKey().SerializeCompressed(),
+	}}})
+	fr := readFrom(t, takerCheck)
+	if fr.GetLiftAccepted() != nil {
+		t.Fatal("lift of departed procB's offer was accepted instead of refused")
 	}
-	// procA must NOT have received any misrouted lift_requested for cross-b.
-	expectNoInboxFrame(t, inA, 50*time.Millisecond)
+	if e := fr.GetError(); e == nil || e.GetCode() != 409 || !strings.Contains(e.GetMessage(), "maker is not connected") {
+		t.Fatalf("expected 409 maker is not connected for cross-b, got %+v", fr)
+	}
 
 	// procB reconnects on procB2 BEFORE grace expires and refreshes cross-b.
 	refreshedB := proto.Clone(offerB).(*seqobv1.Offer)
@@ -471,15 +490,16 @@ func TestDurableSiblingDisconnectRefusesDeadOfferAndReclaimsOnReconnect(t *testi
 		t.Fatal("procB2 refresh submit was not acked")
 	}
 
-	// Wait past the grace window: cross-c (never reconnected) must be evicted; cross-a and cross-b survive.
-	time.Sleep(300 * time.Millisecond)
-	if _, ok := store.Get(offerstore.Key{MakerPubkey: offerC.GetMakerPubkey(), OfferID: "cross-c"}); ok {
-		t.Fatal("departed procC's cross-c should have been evicted after grace")
-	}
+	// Watch procA for a misrouted lift_requested through the end of the grace window.
+	expectNoInboxFrame(t, inA, grace+50*time.Millisecond)
+	waitForRouting(t, "cross-c eviction after grace", func() bool {
+		_, ok := store.Get(keyC)
+		return !ok
+	})
 	if _, ok := store.Get(offerstore.Key{MakerPubkey: offerA.GetMakerPubkey(), OfferID: "cross-a"}); !ok {
 		t.Fatal("surviving procA's cross-a must remain after sibling grace eviction")
 	}
-	if _, ok := store.Get(offerstore.Key{MakerPubkey: offerB.GetMakerPubkey(), OfferID: "cross-b"}); !ok {
+	if _, ok := store.Get(keyB); !ok {
 		t.Fatal("reconnected procB2's cross-b must survive old procB's grace timer")
 	}
 
@@ -674,7 +694,7 @@ func TestOfferRoutingAuthAndEditHijackPrevention(t *testing.T) {
 // SessionReattach by a maker for an in-flight lift of Offer A re-binds Offer A to the
 // reconnected socket without disturbing sibling Process B (Offer B).
 func TestMakerSessionReattachPreservesSiblingOffer(t *testing.T) {
-	ts, _, _ := newServerWithHandle(t)
+	ts, srv, _ := newServerWithHandle(t)
 	mk := key(t)
 	offerA := mkSignedCrossOffer(t, mk, "ra-a")
 	offerB := mkSignedCrossOffer(t, mk, "ra-b")
@@ -701,7 +721,10 @@ func TestMakerSessionReattachPreservesSiblingOffer(t *testing.T) {
 	}
 	readFrom(t, takerA) // lift_accepted
 	procA1.Close()
-	time.Sleep(50 * time.Millisecond)
+	waitForRouting(t, "procA1 to unregister", func() bool {
+		_, live := srv.makerConnForOffer(offerstore.Key{MakerPubkey: offerA.GetMakerPubkey(), OfferID: "ra-a"})
+		return !live
+	})
 
 	// procA2 reconnects and re-attaches to the in-flight session.
 	procA2 := dialWS(t, ts)
