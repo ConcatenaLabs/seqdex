@@ -133,6 +133,17 @@ func VerifyPoW(hash Hash, bits uint32, powLimit *big.Int) (*big.Int, error) {
 	return target, nil
 }
 
+// The smallest permitted target is encoded in nBits after division by four.
+func validRetarget(previous, target *big.Int) bool {
+	lower := new(big.Int).Rsh(previous, 2)
+	// Compact encoding keeps three leading bytes, including a sign bit.
+	if size := (lower.BitLen() + 1 + 7) / 8; size > 3 {
+		shift := uint(size-3) * 8
+		lower.Rsh(lower, shift).Lsh(lower, shift)
+	}
+	return target.Cmp(lower) >= 0 && target.Cmp(new(big.Int).Lsh(previous, 2)) <= 0
+}
+
 // VerifyBitcoinChain checks every header from the trusted checkpoint through
 // the agreed tip, inclusive. At retargets it bounds the change by a factor
 // of four without reconstructing the full period's timestamp history.
@@ -145,8 +156,8 @@ func VerifyBitcoinChain(cfg Config, tip BlockRef, headers [][]byte, anchors ...A
 		return errors.New("negative minimum chain work")
 	}
 	var prev Hash
-	var prevBits uint32
-	var prevTarget *big.Int
+	var prevTime, periodRealBits uint32
+	var periodRealTarget *big.Int
 	var work, blockWork big.Int
 	two256 := new(big.Int).Lsh(big.NewInt(1), 256)
 	for i, raw := range headers {
@@ -165,20 +176,25 @@ func VerifyBitcoinChain(cfg Config, tip BlockRef, headers [][]byte, anchors ...A
 		if err != nil {
 			return fmt.Errorf("header %d: %w", i, err)
 		}
-		if i > 0 && h.Bits != prevBits {
-			height := checkpoint.Height + uint32(i)
-			if height%2016 != 0 {
-				return fmt.Errorf("nBits changed within period at height %d", height)
-			}
-			if target.Cmp(new(big.Int).Lsh(prevTarget, 2)) > 0 || new(big.Int).Lsh(target, 2).Cmp(prevTarget) < 0 {
+		height := checkpoint.Height + uint32(i)
+		switch {
+		case i == 0 || height%2016 == 0:
+			if i > 0 && !validRetarget(periodRealTarget, target) {
 				return fmt.Errorf("retarget exceeds factor of four at height %d", height)
 			}
+			periodRealBits, periodRealTarget = h.Bits, target
+		case cfg.AllowMinDifficulty && uint64(h.Timestamp) > uint64(prevTime)+1200:
+			if target.Cmp(cfg.PoWLimit) != 0 {
+				return fmt.Errorf("expected minimum difficulty at height %d", height)
+			}
+		case h.Bits != periodRealBits:
+			return fmt.Errorf("nBits changed within period at height %d", height)
 		}
 		// Floor each header's work before summing.
 		blockWork.Add(target, big.NewInt(1))
 		blockWork.Quo(two256, &blockWork)
 		work.Add(&work, &blockWork)
-		prev, prevBits, prevTarget = hash, h.Bits, target
+		prev, prevTime = hash, h.Timestamp
 	}
 	if prev != tip.Hash {
 		return errors.New("Bitcoin tip hash mismatch")

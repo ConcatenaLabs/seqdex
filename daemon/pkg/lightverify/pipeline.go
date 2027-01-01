@@ -89,6 +89,8 @@ type Config struct {
 	Committees     map[Hash]Committee
 	BLS            BLSVerifier
 	Policy         seqdex1.Policy
+
+	AllowMinDifficulty bool // enable the testnet4 exception for blocks over 20 minutes apart
 }
 
 // OrderOffer supplies a signed offer's funding evidence. Header must be the

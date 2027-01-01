@@ -123,8 +123,14 @@ func TestAnchorDepth(t *testing.T) {
 
 func mineHeader(t *testing.T, parent Hash, bits uint32) []byte {
 	t.Helper()
+	return mineHeaderAt(t, parent, bits, 0)
+}
+
+func mineHeaderAt(t *testing.T, parent Hash, bits, timestamp uint32) []byte {
+	t.Helper()
 	raw := make([]byte, BitcoinHeaderSize)
 	copy(raw[4:], parent[:])
+	binary.LittleEndian.PutUint32(raw[68:], timestamp)
 	binary.LittleEndian.PutUint32(raw[72:], bits)
 	limit := targetFor(t, bits)
 	for n := uint32(0); n < 1000; n++ {
@@ -200,6 +206,44 @@ func TestForgedMainnetChain(t *testing.T) {
 	}
 }
 
+func TestBitcoinMinDifficulty(t *testing.T) {
+	// Use easy targets so each testnet4 transition can be mined locally.
+	const realBits, limitBits = 0x20100000, 0x207fffff
+	first := mineHeaderAt(t, Hash{}, realBits, 1000)
+	for _, tc := range []struct {
+		name                                     string
+		allow                                    bool
+		height, delay, bits, nextDelay, nextBits uint32
+		ok                                       bool
+	}{
+		{"strict", false, 2014, 1201, limitBits, 100, realBits, false},
+		{"before threshold", true, 2014, 1199, limitBits, 100, realBits, false},
+		{"at threshold", true, 2014, 1200, limitBits, 100, realBits, false},
+		{"restore real difficulty", true, 2014, 1201, limitBits, 100, realBits, true},
+		{"late non-limit", true, 2014, 1201, realBits, 100, realBits, false},
+		{"no early repeat", true, 2014, 1201, limitBits, 1200, limitBits, false},
+		{"late repeat", true, 2014, 1201, limitBits, 1201, limitBits, true},
+		{"retarget from real difficulty", true, 2015, 1201, limitBits, 100, 0x20080000, true},
+		{"retarget too easy", true, 2015, 1201, limitBits, 1201, limitBits, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := BlockRef{tc.height - 1, doubleSHA256(first)}
+			cfg := Config{Checkpoint: start, PoWLimit: targetFor(t, limitBits), AllowMinDifficulty: tc.allow}
+			mid := mineHeaderAt(t, start.Hash, tc.bits, 1000+tc.delay)
+			next := mineHeaderAt(t, doubleSHA256(mid), tc.nextBits, 1000+tc.delay+tc.nextDelay)
+			headers := [][]byte{first, mid, next}
+			if tc.height == 2015 {
+				// The first block after the retarget must use the new period's bits.
+				headers = append(headers, mineHeaderAt(t, doubleSHA256(next), tc.nextBits, 3500))
+			}
+			tip := BlockRef{start.Height + uint32(len(headers)-1), doubleSHA256(headers[len(headers)-1])}
+			if err := VerifyBitcoinChain(cfg, tip, headers); (err == nil) != tc.ok {
+				t.Fatalf("chain verification error %v", err)
+			}
+		})
+	}
+}
+
 func TestBitcoinWorkLimits(t *testing.T) {
 	headers, refs := chain(t)
 	for _, limit := range []*big.Int{nil, big.NewInt(0), big.NewInt(-1), new(big.Int).Lsh(big.NewInt(1), 256), targetFor(t, 0x207ffffe)} {
@@ -222,6 +266,8 @@ func TestBitcoinWorkLimits(t *testing.T) {
 		{"over four times", 2016, 0x20100000, 0x20400001, 0, false},
 		{"under one quarter", 2016, 0x20400000, 0x200fffff, 0, false},
 		{"one quarter", 2016, 0x20400000, 0x20100000, 0, true},
+		{"compact rounded quarter", 2016, 0x20400001, 0x20100000, 0, true},
+		{"below rounded quarter", 2016, 0x20400001, 0x200fffff, 0, false},
 		// Targets 2^252 and 2^254 contribute exactly 15 and 3.
 		{"four times", 2016, 0x20100000, 0x20400000, 18, true},
 		{"one work short", 2016, 0x20100000, 0x20400000, 19, false},
