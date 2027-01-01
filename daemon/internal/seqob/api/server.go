@@ -46,6 +46,7 @@ import (
 
 // Server wires the store, validator, matcher, and session router behind HTTP.
 type Server struct {
+	relay     perpRelay
 	store     *offerstore.Store
 	validator *validator.Validator
 	matcher   *matcher.Matcher
@@ -176,6 +177,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/trades/report", s.handleTradeReport)
 	mux.HandleFunc("/v1/trades", s.handleAllTrades)
 	mux.HandleFunc("/v1/tickers", s.handleTickers)
+	s.registerPerpRelay(mux)
 	return mux
 }
 

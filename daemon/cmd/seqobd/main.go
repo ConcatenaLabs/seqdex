@@ -25,7 +25,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"log"
 	"net"
@@ -234,6 +237,11 @@ func main() {
 	}
 
 	stop := make(chan struct{})
+	if path := os.Getenv("SEQOB_RELAY_VIEW"); path != "" {
+		if err := followRelayView(srv, path, stop, logger); err != nil {
+			logger.Fatalf("relay view: %v", err)
+		}
+	}
 	go store.RunExpirySweeper(*expirySweep, stop)
 	go router.RunDeadlineSweeper(*sessionSweep, stop)
 
@@ -294,4 +302,52 @@ func main() {
 	if keptDone != nil {
 		<-keptDone // the covenant book written as the relay stops
 	}
+}
+
+// SEQOB_RELAY_VIEW optionally names a local JSON api.RelayView. Its producer
+// replaces the file atomically before expires_at (Unix seconds). Pin the first
+// genesis before serving and retain the last good view only until its expiry.
+func followRelayView(srv *api.Server, path string, stop <-chan struct{}, logger *log.Logger) error {
+	var last []byte
+	refresh := func() error {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if last != nil && bytes.Equal(data, last) {
+			return nil
+		}
+		if !json.Valid(data) {
+			return errors.New("invalid relay view JSON")
+		}
+		var view api.RelayView
+		d := json.NewDecoder(bytes.NewReader(data))
+		d.DisallowUnknownFields()
+		if err := d.Decode(&view); err != nil {
+			return err
+		}
+		if err := srv.SetRelayView(view); err != nil {
+			return err
+		}
+		last = data
+		return nil
+	}
+	if err := refresh(); err != nil {
+		return err
+	}
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				if err := refresh(); err != nil {
+					logger.Printf("relay view refresh: %v", err)
+				}
+			}
+		}
+	}()
+	return nil
 }
