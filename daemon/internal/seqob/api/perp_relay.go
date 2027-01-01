@@ -88,11 +88,16 @@ func relayClientKey(r *http.Request) string {
 	}
 	peer = peer.Unmap()
 	if peer.IsLoopback() {
-		parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+		parts := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
 		for i := len(parts) - 1; i >= 0; i-- {
-			cand, err := netip.ParseAddr(strings.TrimSpace(parts[i]))
+			raw := strings.TrimSpace(parts[i])
+			cand, err := netip.ParseAddr(raw)
 			if err != nil {
-				continue
+				ap, err := netip.ParseAddrPort(raw)
+				if err != nil {
+					break
+				}
+				cand = ap.Addr()
 			}
 			cand = cand.Unmap()
 			if !cand.IsLoopback() {
@@ -159,6 +164,7 @@ type perpRelay struct {
 	book     *perprelay.QuoteBook
 	locks    *griefing.LockBook
 	notices  map[griefing.Outpoint]griefing.LockNotice
+	spent    map[griefing.Outpoint]struct{}
 	evidence map[griefing.Outpoint]griefing.LockEvidence
 	oracle   perpmath.Oracle
 	expires  uint64
@@ -187,6 +193,7 @@ func (p *perpRelay) init(genesis [32]byte) error {
 	}
 	p.genesis, p.book, p.locks = genesis, book, locks
 	p.notices = make(map[griefing.Outpoint]griefing.LockNotice)
+	p.spent = make(map[griefing.Outpoint]struct{})
 	if p.limiter.rate == 0 {
 		p.limiter.rate = defaultRelayPostRate
 		p.limiter.burst = defaultRelayPostBurst
@@ -233,6 +240,15 @@ func (s *Server) SetRelayView(v RelayView) error {
 	for out := range p.notices {
 		if !p.locks.Open(out) {
 			delete(p.notices, out)
+			delete(p.spent, out)
+			continue
+		}
+		if ev, ok := evidence[out]; ok {
+			if ev.Unspent {
+				delete(p.spent, out)
+			} else {
+				p.spent[out] = struct{}{}
+			}
 		}
 	}
 	p.height, p.evidence, p.expires = v.Height, evidence, v.ExpiresAt
@@ -544,6 +560,7 @@ func (p *perpRelay) registerLock(n griefing.LockNotice, now uint64) error {
 	}
 	// The book keeps only digests. Retain the signed notice for GET and sync.
 	p.notices[n.Bitcoin] = n
+	delete(p.spent, n.Bitcoin)
 	return nil
 }
 
@@ -555,7 +572,7 @@ func (p *perpRelay) openLocks(now uint64) ([]griefing.LockNotice, error) {
 	}
 	out := make([]griefing.LockNotice, 0, len(p.notices))
 	for outpoint, n := range p.notices {
-		if ev, ok := p.evidence[outpoint]; ok && !ev.Unspent {
+		if _, spent := p.spent[outpoint]; spent {
 			continue
 		}
 		out = append(out, n)

@@ -491,6 +491,16 @@ func TestRelayViewRequired(t *testing.T) {
 	if len(gotLocks.Locks) != 0 {
 		t.Fatalf("spent notice still advertised: %+v", gotLocks.Locks)
 	}
+	// Omitting the outpoint in a subsequent view must keep it hidden until explicit Unspent: true.
+	omitted := v
+	omitted.Evidence = nil
+	if err := s.SetRelayView(omitted); err != nil {
+		t.Fatal(err)
+	}
+	relayHTTP(t, h, "GET", locksURL, nil, 200, &gotLocks)
+	if len(gotLocks.Locks) != 0 {
+		t.Fatalf("omitted spent notice reappeared: %+v", gotLocks.Locks)
+	}
 	if err := s.SetRelayView(v); err != nil {
 		t.Fatal(err)
 	}
@@ -528,19 +538,47 @@ func TestRelayRateLimit(t *testing.T) {
 	if !l.allow("198.51.100.3", now) || !l.allow("198.51.100.4", now) || l.allow("198.51.100.5", now) {
 		t.Fatal("overflow bucket did not allow bounded unseen clients")
 	}
-	// Stale eviction clears expired entries after refill window.
+	// Stale eviction clears expired entries after refill window and inserts the new client.
 	if !l.allow("198.51.100.9", now.Add(10*time.Second)) {
 		t.Fatal("stale eviction did not reclaim space")
 	}
+	if _, ok := l.clients["198.51.100.9"]; !ok {
+		t.Fatal("eviction did not insert new client into clients map")
+	}
+	if _, ok := l.clients["198.51.100.1"]; ok {
+		t.Fatal("stale client was not evicted")
+	}
+	// A second sweep within one second is skipped even when a stale entry exists.
+	l.clients["198.51.100.2"] = relayBucket{tokens: 2, last: now}
+	if !l.allow("198.51.100.10", now.Add(10*time.Second)) {
+		t.Fatal("expected second client within maxKeys to succeed")
+	}
+	l.clients["198.51.100.11"] = relayBucket{tokens: 2, last: now}
+	delete(l.clients, "198.51.100.9")
+	_ = l.allow("198.51.100.12", now.Add(10*time.Second+500*time.Millisecond))
+	if _, ok := l.clients["198.51.100.2"]; !ok {
+		t.Fatal("sweep ran again within one second")
+	}
 	// Loopback reverse proxy honors rightmost non-loopback X-Forwarded-For; direct peer ignores it.
-	reqProxy := func(xff string) *http.Request {
+	reqProxy := func(xff ...string) *http.Request {
 		req, _ := http.NewRequest("POST", makersURL, nil)
 		req.RemoteAddr = "127.0.0.1:4000"
-		req.Header.Set("X-Forwarded-For", xff)
+		for _, line := range xff {
+			req.Header.Add("X-Forwarded-For", line)
+		}
 		return req
 	}
 	if got := relayClientKey(reqProxy("192.0.2.1, 198.51.100.10, 127.0.0.1")); got != "198.51.100.10" {
 		t.Fatalf("proxy rightmost client key: %q", got)
+	}
+	if got := relayClientKey(reqProxy("192.0.2.1", "198.51.100.11")); got != "198.51.100.11" {
+		t.Fatalf("multi-line X-Forwarded-For client key: %q", got)
+	}
+	if got := relayClientKey(reqProxy("192.0.2.1, 198.51.100.12:5555")); got != "198.51.100.12" {
+		t.Fatalf("host:port X-Forwarded-For client key: %q", got)
+	}
+	if got := relayClientKey(reqProxy("192.0.2.1, unknown")); got != "127.0.0.1" {
+		t.Fatalf("unparseable rightmost X-Forwarded-For fell through: %q", got)
 	}
 	if got := relayClientKey(reqProxy("2001:db8:abcd:1234::1")); got != relayClientKey(reqProxy("2001:db8:abcd:1234::99")) {
 		t.Fatal("IPv6 /64 addresses did not collapse to one bucket")
