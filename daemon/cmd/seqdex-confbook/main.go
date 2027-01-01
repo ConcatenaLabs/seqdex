@@ -37,8 +37,18 @@ and value_commitment.
 Prevouts and ladder digests are taken as given: resolve and compute them
 locally, never from a counterparty.
 
+Input is limited to 16 MiB, and each list in it to 4096 entries. Diagnostics
+never repeat arguments or input, which may hold blinding factors.
+
 exit status: 0 success, 1 verification failed, 2 bad usage, input or parameters
 `
+
+const (
+	maxInputBytes = 16 << 20
+	// maxEntries exceeds the inputs or outputs that fit in a standard
+	// transaction of 100,000 virtual bytes, at 41 bytes or more each.
+	maxEntries = 4096
+)
 
 // errInvalid marks a completed check with a negative verdict.
 var errInvalid = errors.New("verification failed")
@@ -59,7 +69,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if ok {
 		err = command(args[1:], stdin, stdout)
 	} else if args[0] != "-h" && args[0] != "-help" && args[0] != "--help" && args[0] != "help" {
-		err = fmt.Errorf("unknown command %q", args[0])
+		err = errors.New("unknown command")
 	}
 	switch {
 	case err == nil:
@@ -75,67 +85,131 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return 2
 }
 
-// Input and output.
+// Input and output. Errors here never quote arguments, field names outside the
+// schema or values, since any of them can be a misplaced blinding factor.
 
 // load parses the flags shared by every command and decodes its input.
 func load(name string, args []string, stdin io.Reader, dst interface{}) error {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(ioutil.Discard)
 	path := fs.String("in", "-", "input file, or - for stdin")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
 		return err
+	} else if err != nil {
+		return errors.New("invalid flags, only -in with a file is accepted")
 	}
 	if fs.NArg() != 0 {
-		return fmt.Errorf("unexpected argument %q", fs.Arg(0))
+		return errors.New("unexpected argument")
 	}
-	var data []byte
-	var err error
-	if *path == "-" {
-		data, err = ioutil.ReadAll(stdin)
-	} else {
-		data, err = ioutil.ReadFile(*path)
+	data, err := read(*path, stdin)
+	if err == nil {
+		err = decode(data, dst)
 	}
 	if err != nil {
-		return err
-	}
-	if err := decode(data, dst); err != nil {
 		return fmt.Errorf("input: %w", err)
 	}
 	return nil
 }
 
+// read returns the whole input and holds no more than maxInputBytes+1 of it.
+func read(path string, stdin io.Reader) ([]byte, error) {
+	in := stdin
+	if path != "-" {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, withoutPath(err)
+		}
+		defer f.Close()
+		in = f
+	}
+	data, err := ioutil.ReadAll(io.LimitReader(in, maxInputBytes+1))
+	if err != nil {
+		return nil, withoutPath(err)
+	}
+	if len(data) > maxInputBytes {
+		return nil, fmt.Errorf("larger than %d bytes", maxInputBytes)
+	}
+	return data, nil
+}
+
+// withoutPath drops the file name, which is an argument, from a file error.
+func withoutPath(err error) error {
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return fmt.Errorf("cannot %s file: %w", pathErr.Op, pathErr.Err)
+	}
+	return err
+}
+
 // decode accepts exactly one JSON value. encoding/json alone would fold the
 // case of names, keep the last of two duplicates and skip null or absent
-// fields, so the shape is checked again against the destination type.
+// fields, so the shape is checked against the destination type as well. That
+// comes first, so that short entries cannot expand into large structs.
 func decode(data []byte, dst interface{}) error {
-	if err := json.Unmarshal(data, dst); err != nil {
-		return err
+	var raw json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return withoutValue(err)
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	return checkShape(dec, reflect.TypeOf(dst).Elem())
+	if err := checkShape(dec, reflect.TypeOf(dst).Elem()); err != nil {
+		return err
+	}
+	return withoutValue(json.Unmarshal(data, dst))
 }
 
-// checkShape runs after Unmarshal, so brackets already agree with t. A field
-// is required unless its tag says omitempty.
+// withoutValue drops the input that encoding/json quotes in its errors. The
+// field of a type error comes from the destination type, not from the input.
+func withoutValue(err error) error {
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	switch {
+	case errors.As(err, &syntaxErr):
+		return fmt.Errorf("invalid JSON at byte %d", syntaxErr.Offset)
+	case errors.As(err, &typeErr):
+		return fmt.Errorf("%s: cannot unmarshal into %v", typeErr.Field, typeErr.Type)
+	}
+	return err
+}
+
+// checkShape reads one value of valid JSON and allocates nothing of type t. A
+// field is required unless its tag says omitempty.
 func checkShape(dec *json.Decoder, t reflect.Type) error {
 	if t.Kind() == reflect.Ptr {
 		t = t.Elem()
 	}
 	token, err := dec.Token()
 	if err != nil {
-		return err
+		return withoutValue(err)
 	}
+	got, want := "scalar", "scalar"
 	switch token {
 	case nil:
 		return errors.New("null is not allowed")
 	case json.Delim('['):
+		got = "array"
+	case json.Delim('{'):
+		got = "object"
+	}
+	if t.Kind() == reflect.Struct {
+		want = "object"
+	} else if t.Kind() == reflect.Slice && t != reflect.TypeOf(script(nil)) {
+		want = "array"
+	}
+	if got != want {
+		return fmt.Errorf("got %s, want %s", got, want)
+	}
+	switch got {
+	case "array":
 		for i := 0; dec.More(); i++ {
+			if i == maxEntries {
+				return fmt.Errorf("more than %d entries", maxEntries)
+			}
 			if err := checkShape(dec, t.Elem()); err != nil {
 				return fmt.Errorf("[%d]: %w", i, err)
 			}
 		}
-	case json.Delim('{'):
+	case "object":
 		fields, required := make(map[string]reflect.Type), []string(nil)
 		for i := 0; i < t.NumField(); i++ {
 			tag := strings.Split(t.Field(i).Tag.Get("json"), ",")
@@ -148,12 +222,12 @@ func checkShape(dec *json.Decoder, t reflect.Type) error {
 		for dec.More() {
 			key, err := dec.Token()
 			if err != nil {
-				return err
+				return withoutValue(err)
 			}
 			name, _ := key.(string)
 			field, ok := fields[name]
 			if !ok {
-				return fmt.Errorf("unknown field %q", name)
+				return errors.New("unknown field")
 			}
 			if seen[name] {
 				return fmt.Errorf("duplicate field %q", name)
@@ -172,7 +246,7 @@ func checkShape(dec *json.Decoder, t reflect.Type) error {
 		return nil
 	}
 	_, err = dec.Token()
-	return err
+	return withoutValue(err)
 }
 
 func write(w io.Writer, v interface{}) error {
@@ -213,11 +287,14 @@ func (a *amount) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	if s == "" || len(s) > 1 && s[0] == '0' || strings.Trim(s, "0123456789") != "" {
-		return fmt.Errorf("%q is not an unsigned decimal integer", s)
+		return errors.New("not an unsigned decimal integer")
 	}
 	n, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return errors.New("decimal integer is out of range")
+	}
 	*a = amount(n)
-	return err
+	return nil
 }
 
 // Byte strings are hex in raw byte order. The fixed sizes are exact.
@@ -236,7 +313,14 @@ func fromHex(data []byte) ([]byte, error) {
 	if err := json.Unmarshal(data, &s); err != nil {
 		return nil, err
 	}
-	return hex.DecodeString(s)
+	if len(s)%2 != 0 {
+		return nil, errors.New("odd length hex string")
+	}
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		return nil, errors.New("invalid byte in hex string")
+	}
+	return b, nil
 }
 
 func fill(dst, data []byte) error {
@@ -505,7 +589,7 @@ func (l *leaf) UnmarshalJSON(data []byte) error {
 	}
 	known, ok := leaves[s]
 	if !ok {
-		return fmt.Errorf("unknown leaf %q", s)
+		return errors.New("unknown leaf")
 	}
 	*l = leaf(known)
 	return nil

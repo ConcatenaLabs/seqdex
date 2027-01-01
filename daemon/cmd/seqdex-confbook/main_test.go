@@ -8,9 +8,11 @@ import (
 	"go/parser"
 	"go/token"
 	"io/ioutil"
+	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -88,13 +90,13 @@ func malformed(t *testing.T, valid, first string, args ...string) {
 	}
 	rest := strings.TrimPrefix(valid, "{")
 	for _, c := range []struct{ cause, input string }{
-		{"unexpected end", ""},
-		{"unexpected end", valid[:len(valid)-1]},
-		{"after top-level value", valid + "{}"},
-		{"after top-level value", valid + " x"},
-		{"cannot unmarshal", "[]"},
+		{"invalid JSON", ""},
+		{"invalid JSON", valid[:len(valid)-1]},
+		{"invalid JSON", valid + "{}"},
+		{"invalid JSON", valid + " x"},
+		{"got array, want object", "[]"},
 		{"null", "null"},
-		{`unknown field "extra"`, `{"extra":1,` + rest},
+		{"input: unknown field\n", `{"extra":1,` + rest},
 		{"unknown field", `{"` + strings.ToUpper(first) + `":` + strings.TrimPrefix(valid, key)},
 		{"duplicate field", valid[:len(valid)-1] + "," + rest},
 		{"missing field", "{}"},
@@ -109,7 +111,7 @@ func badAmounts(t *testing.T, valid, name, value string, args ...string) {
 	old := `"` + name + `":"` + value + `"`
 	for _, c := range []struct{ cause, value string }{
 		{"decimal strings", value}, {"decimal strings", "1.0"}, {"decimal strings", "1e3"},
-		{"decimal strings", "null"}, {"decimal strings", "true"},
+		{"null", "null"}, {"decimal strings", "true"},
 		{"unsigned decimal", `""`}, {"unsigned decimal", `"0` + value + `"`}, {"unsigned decimal", `"-1"`},
 		{"unsigned decimal", `"+1"`}, {"unsigned decimal", `" 1"`}, {"unsigned decimal", `"1.0"`},
 		{"unsigned decimal", `"0x10"`}, {"unsigned decimal", `"1_0"`}, {"out of range", `"18446744073709551616"`},
@@ -153,6 +155,40 @@ func TestCommands(t *testing.T) {
 			t.Errorf("%v: exit %d, stdout %q, stderr %q", c.args, code, stdout, stderr)
 		}
 	}
+}
+
+// endless never ends, so only a bounded read of it returns.
+type endless struct{}
+
+func (endless) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = ' '
+	}
+	return len(p), nil
+}
+
+func TestInputLimit(t *testing.T) {
+	const cause = "larger than 16777216 bytes"
+	path := filepath.Join(t.TempDir(), "large.json")
+	if err := ioutil.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, 1<<30); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{"burn-prove", "burn-verify", "verify-swap", "verify-paylock"} {
+		var stdout, stderr bytes.Buffer
+		code := run([]string{command}, endless{}, &stdout, &stderr)
+		if code != 2 || stdout.Len() != 0 || !strings.Contains(stderr.String(), cause) {
+			t.Fatalf("%s: exit %d, stdout %q, stderr %q", command, code, stdout.String(), stderr.String())
+		}
+		refuse(t, cause, "", command, "-in", path)
+	}
+	// The limit itself is accepted, and one more byte is not.
+	input := encode(t, burn(t, 900, opening{secret(3), secret(60)}))
+	input += strings.Repeat(" ", maxInputBytes-len(input))
+	pass(t, new(provenBurn), input, "burn-prove")
+	refuse(t, cause, input+" ", "burn-prove")
 }
 
 // burn-prove and burn-verify
@@ -307,7 +343,7 @@ func TestBurnInput(t *testing.T) {
 			{`"burn_vout":2`, `"burn_vout":4294967296`, "burn_vout"},
 			{`"burn_vout":2`, `"burn_vout":null`, "statement: burn_vout: null"},
 			{`"burn_vout":2,`, ``, `statement: missing field "burn_vout"`},
-			{`"burn_vout":2`, `"Burn_Vout":2`, `statement: unknown field "Burn_Vout"`},
+			{`"burn_vout":2`, `"Burn_Vout":2`, "statement: unknown field\n"},
 			{`"burn_vout":2`, `"burn_vout":2,"burn_vout":2`, `statement: duplicate field "burn_vout"`},
 			{credit, credit + "00", "got 33 bytes"},
 			{credit, credit[:len(credit)-2], "got 31 bytes"},
@@ -326,6 +362,52 @@ func TestBurnInput(t *testing.T) {
 	refuse(t, `missing field "secrets"`, `{"statement":`+encode(t, in.Statement)+`}`, "burn-prove")
 	refuse(t, `missing field "proof"`, `{"statement":`+encode(t, in.Statement)+`}`, "burn-verify")
 	refuse(t, `secrets: missing field "r"`, replace(t, prove, `,"r":"`+hex.EncodeToString(in.Secrets.R[:])+`"`, ""), "burn-prove")
+}
+
+// A blinding factor can be misplaced anywhere in the arguments or the input.
+// No diagnostic may repeat it, whole or in part.
+func TestSecretsNotEchoed(t *testing.T) {
+	in := burn(t, 900, opening{secret(3), secret(60)})
+	input := encode(t, in)
+	key := hex.EncodeToString(in.Secrets.S[:])
+	digits := strings.Repeat("7", 64)
+	hide := func(cause, token, input string, args ...string) {
+		t.Helper()
+		refuse(t, cause, input, args...)
+		if _, _, stderr := exec(input, args...); strings.Contains(stderr, token[:8]) {
+			t.Errorf("%q repeats a secret", stderr)
+		}
+	}
+	hide("unknown command", key, "", key)
+	hide("unknown command", key, "", input)
+	for _, command := range []string{"burn-prove", "burn-verify", "verify-swap", "verify-paylock"} {
+		hide("unexpected argument", key, "", command, input)
+		hide("unexpected argument", key, "", command, key)
+		hide("invalid flags", key, "", command, "-"+key)
+		hide("invalid flags", key, "", command, "--="+key)
+		hide("cannot open file", key, "", command, "-in", key)
+		hide("cannot open file", key, "", command, "-in", input)
+		hide("unknown field", key, `{"`+key+`":1}`, command)
+		hide("want object", key, `"`+key+`"`, command)
+		hide("invalid JSON", key, key, command)
+	}
+	s := `"s":"` + key + `"`
+	for _, c := range []struct{ cause, token, old, new string }{
+		{"secrets: unknown field", key, `"s":`, `"` + key + `":`},
+		{"statement: unknown field", key, `"v":`, `"` + key + `":`},
+		{"invalid JSON", key, s, `"s":` + key},
+		{"cannot unmarshal", digits, s, `"s":` + digits},
+		{"got 33 bytes", key, s, `"s":"` + key + `00"`},
+		{"odd length", key, s, `"s":"` + key + `0"`},
+		{"invalid byte", key, s, `"s":"` + key + `zz"`},
+		{"unsigned decimal", key, `"v":"900"`, `"v":"` + key + `"`},
+		{"out of range", digits, `"v":"900"`, `"v":"` + digits + `"`},
+		{"burn_vout: cannot unmarshal", digits, `"burn_vout":2`, `"burn_vout":` + digits},
+	} {
+		hide(c.cause, c.token, replace(t, input, c.old, c.new), "burn-prove")
+	}
+	terms := encode(t, payLockFixture(t))
+	hide("unknown leaf", key, replace(t, terms, `"leaf":"claim"`, `"leaf":"`+key+`"`), "verify-paylock")
 }
 
 // verify-swap
@@ -438,8 +520,8 @@ func TestSwapInput(t *testing.T) {
 		{`"script":"51"`, `"script":null`, "quote: maker: script: null"},
 		{`"script":"51"`, `"script":"5"`, "odd length"},
 		{`"vout":1,`, ``, `request: inputs: [1]: missing field "vout"`},
-		{`"taker":true,"opening":{`, `"taker":true,"opening":{"k":1,`, `request: inputs: [0]: opening: unknown field "k"`},
-		{`"opening":{"s"`, `"opening":{"S"`, `request: inputs: [0]: opening: unknown field "S"`},
+		{`"taker":true,"opening":{`, `"taker":true,"opening":{"k":1,`, "request: inputs: [0]: opening: unknown field\n"},
+		{`"opening":{"s"`, `"opening":{"S"`, "request: inputs: [0]: opening: unknown field\n"},
 		{`"burn_vout":2,`, `"burn_vout":2,"burn_vout":2,`, `request: duplicate field "burn_vout"`},
 		{`"burn_vout":2,`, ``, `request: missing field "burn_vout"`},
 		{`"asset_generator":"`, `"asset_generator":"00`, "got 34 bytes"},
@@ -584,7 +666,7 @@ func TestPayLockInput(t *testing.T) {
 		{`"sighash":0`, `"sighash":256`, "sighash"},
 		{`"sighash":0`, `"sighash":null`, "claim: [0]: sighash: null"},
 		{`"sighash":0,`, ``, `claim: [0]: missing field "sighash"`},
-		{`"sighash":0`, `"SigHash":0`, `claim: [0]: unknown field "SigHash"`},
+		{`"sighash":0`, `"SigHash":0`, "claim: [0]: unknown field\n"},
 		{`"receipt_opening":{`, `"receipt_opening":null,"x":{`, "claim: [0]: receipt_opening: null"},
 		{`"nonce":"00"`, `"nonce":"00","nonce":"00"`, `claim: [0]: outputs: [1]: duplicate field "nonce"`},
 		{sig, sig + "00", "got 65 bytes"},
@@ -596,6 +678,37 @@ func TestPayLockInput(t *testing.T) {
 	for _, name := range []string{"claim", "refund", "emergency_refund"} {
 		refuse(t, name+": null", replace(t, input, `"`+name+`":[`, `"`+name+`":null,"x":[`), "verify-paylock")
 	}
+}
+
+// The shape is checked before any typed decoding. A million empty entries would
+// otherwise take hundreds of megabytes of structs from 3 MB of input.
+func TestPayLockEntryLimit(t *testing.T) {
+	p := payLockFixture(t)
+	p.Claim = []ladderEntry{}
+	input := encode(t, p)
+	many := strings.TrimSuffix(strings.Repeat("{},", 1000000), ",")
+	var before, after runtime.MemStats
+	for _, c := range []struct{ cause, input string }{
+		{`claim: [0]: missing field "leaf"`, `{"claim":[` + many + `]}`},
+		{`claim: [0]: missing field "leaf"`, replace(t, input, `"claim":[]`, `"claim":[`+many+`]`)},
+	} {
+		runtime.ReadMemStats(&before)
+		refuse(t, c.cause, c.input, "verify-paylock")
+		runtime.ReadMemStats(&after)
+		if used := after.TotalAlloc - before.TotalAlloc; used > 64<<20 {
+			t.Errorf("allocated %d bytes for %d bytes of input", used, len(c.input))
+		}
+	}
+
+	// Entries with the right shape are counted. The limit itself is accepted.
+	const cause = "claim: [0]: inputs: more than 4096 entries"
+	p = payLockFixture(t)
+	for len(p.Claim[0].Inputs) < maxEntries {
+		p.Claim[0].Inputs = append(p.Claim[0].Inputs, p.Claim[0].Inputs[2])
+	}
+	deny(t, confbook.ErrInputs, encode(t, p), "verify-paylock")
+	p.Claim[0].Inputs = append(p.Claim[0].Inputs, p.Claim[0].Inputs[2])
+	refuse(t, cause, encode(t, p), "verify-paylock")
 }
 
 func TestNoFloatingPoint(t *testing.T) {
