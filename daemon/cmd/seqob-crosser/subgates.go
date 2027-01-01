@@ -63,6 +63,9 @@ func CheckSubmarineEntryGate(in SubmarineLegInput) error {
 	if depth == 0 {
 		depth = p.DAnchor
 	}
+	if depth == 0 {
+		return subgates.ErrZeroAnchorDepth
+	}
 	if err := subgates.VerifySeqLegSafe(in.Snapshot, depth); err != nil {
 		return err
 	}

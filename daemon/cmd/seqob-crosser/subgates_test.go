@@ -96,8 +96,25 @@ func TestSubmarineEntryParamDepth(t *testing.T) {
 	}
 	in.Params.DAnchor = 0
 	in.Snapshot = submarineSnapshot(2) // Invalid depth must take precedence over a shallow anchor.
-	if err := CheckSubmarineEntryGate(in); err != subgates.ErrZeroAnchorDepth {
-		t.Errorf("missing depth: %v", err)
+	for _, tc := range []struct {
+		name                 string
+		family               Family
+		side                 Side
+		lock, expiry, refund uint32
+	}{
+		{"submarine ask", FamSubmarine, SideAsk, 100, 200, 0},
+		{"submarine bid", FamSubmarine, SideBid, 100, 0, 260},
+		{"subasset ask", FamSubAsset, SideAsk, 4900, 0, 6560},
+		{"subasset bid", FamSubAsset, SideBid, 4900, 5260, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			leg := in
+			leg.Family, leg.Side = tc.family, tc.side
+			leg.AnchorLockHeight, leg.IncomingExpiry, leg.RefundHeight = tc.lock, tc.expiry, tc.refund
+			if err := CheckSubmarineEntryGate(leg); err != subgates.ErrZeroAnchorDepth {
+				t.Errorf("missing depth: got %v, want %v", err, subgates.ErrZeroAnchorDepth)
+			}
+		})
 	}
 }
 
