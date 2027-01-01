@@ -41,6 +41,7 @@ import (
 	"time"
 
 	"github.com/aejkcs50/seqdex/daemon/internal/seqob/offer"
+	"github.com/aejkcs50/seqdex/daemon/pkg/subgates"
 )
 
 // Caps is the crosser's configured inventory/endpoints — what decides which
@@ -62,6 +63,9 @@ type Caps struct {
 	BtcFeeRate float64
 	MinBTCConf int
 	LegTimeout time.Duration
+
+	Finality        FinalityProvider // nil disables the pre-leg submarine check
+	SubmarineParams subgates.Params
 }
 
 // Executable implements the Executability check for the configured caps.
@@ -150,6 +154,9 @@ func (e *Executor) RunLeg(n *NormOrder, take uint64) LegResult {
 	}
 	args, state, resume, err := e.legCommand(n, take)
 	if err != nil {
+		return LegResult{Err: err.Error()}
+	}
+	if err := e.Caps.SubmarineClockGate(n.Family); err != nil {
 		return LegResult{Err: err.Error()}
 	}
 	res := LegResult{StateFile: state, Resume: resume}
