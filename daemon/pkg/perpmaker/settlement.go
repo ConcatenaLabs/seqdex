@@ -117,27 +117,27 @@ func CheckPledgeCap(activeUSD, newUSD *big.Int, oracleBondsUSD [OracleSigners]ui
 type Registration struct {
 	Pledge         perpmath.PledgeStatic
 	InitialPrice   int64    // verified median BTC price
-	ActiveUSD      *big.Int // see CheckPledgeCap
+	ActiveUSD      *big.Int // quorum snapshot including committed registrations, excluding pending ones
 	OracleBondsUSD [OracleSigners]uint64
 }
 
-func (r *Registration) check(settleScale int64) error {
+func (r *Registration) check(settleScale int64) (*big.Int, error) {
 	p := r.Pledge
 	if !p.Registered {
-		return fmt.Errorf("%w: not registered", ErrPledge)
+		return nil, fmt.Errorf("%w: not registered", ErrPledge)
 	}
 	least, err := MinReleaseBond(p.Satoshis, r.InitialPrice, settleScale)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if p.MinBond != least {
-		return fmt.Errorf("%w: commits a minimum bond of %d atoms, want %d", ErrPledge, p.MinBond, least)
+		return nil, fmt.Errorf("%w: commits a minimum bond of %d atoms, want %d", ErrPledge, p.MinBond, least)
 	}
 	usd, err := PledgeUSD(p.Satoshis, r.InitialPrice)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return CheckPledgeCap(r.ActiveUSD, usd, r.OracleBondsUSD)
+	return usd, CheckPledgeCap(r.ActiveUSD, usd, r.OracleBondsUSD)
 }
 
 // SpliceRequest ends a funding epoch. Flows are settlement atoms, or atoms of the
@@ -166,6 +166,7 @@ type SpliceRequest struct {
 // SplicePlan is the outcome of a splice. With the flows of the request it accounts
 // for every atom of the closing state.
 type SplicePlan struct {
+	SpliceID uint64 // assigned by BeginSplice, zero for an unreserved plan
 	Terminal bool
 	// Vault and State open the next epoch at sequence 0. They are zero if Terminal.
 	Vault perpmath.Vault
@@ -179,9 +180,13 @@ type SplicePlan struct {
 	AuxPayout                    []uint64 // to the trader; nil unless Terminal
 
 	before, after perpmath.Margin // at the mark; zero if Terminal
+	pledgeUSD     *big.Int        // value of a new registration, if any
 }
 
 func (p SplicePlan) clone() SplicePlan {
+	if p.pledgeUSD != nil {
+		p.pledgeUSD = new(big.Int).Set(p.pledgeUSD)
+	}
 	p.Vault, p.State = cloneVault(p.Vault), cloneState(p.State)
 	p.AuxPayout = append([]uint64(nil), p.AuxPayout...)
 	return p
@@ -205,6 +210,9 @@ func PlanSplice(v perpmath.Vault, s perpmath.VaultState, r SpliceRequest, o perp
 		return SplicePlan{}, fmt.Errorf("%w: status %d", ErrPledge, r.PledgeStatus)
 	}
 	if r.Terminal {
+		if r.PledgeStatus == PledgeActive {
+			return SplicePlan{}, fmt.Errorf("%w: terminal close requires release or certification", ErrPledge)
+		}
 		return planClose(v, s, r)
 	}
 	return planRoll(v, s, r, o)
@@ -277,9 +285,11 @@ func planRoll(v perpmath.Vault, s perpmath.VaultState, r SpliceRequest, o perpma
 		if s.Pledge.Registered {
 			return SplicePlan{}, fmt.Errorf("%w: another is registered", ErrPledge)
 		}
-		if err := r.Register.check(v.SettleScale); err != nil {
+		usd, err := r.Register.check(v.SettleScale)
+		if err != nil {
 			return SplicePlan{}, err
 		}
+		p.pledgeUSD = usd
 		t.Pledge = r.Register.Pledge
 	}
 	w.Pledge = t.Pledge

@@ -8,9 +8,11 @@
 package perpmaker
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math/big"
+	"sort"
 	"sync"
 
 	"github.com/aejkcs50/seqdex/daemon/pkg/perpmath"
@@ -69,15 +71,23 @@ func abs64(n int64) int64 {
 }
 
 // ReserveSlack is 4*L_0*S - 5*max(0, PnL) in USD reference atoms. The section 4.3
-// limit of 80% of the reserve holds exactly when it is not negative.
+// limit of 80% of the reserve holds exactly when it is not negative. A non-positive
+// settlement scale returns nil.
 func ReserveSlack(totalPnL *big.Int, reserve uint64, settleScale int64) *big.Int {
-	return sub(mul(u(reserve), i(4*settleScale)), mul(positive(totalPnL), i(5)))
+	if settleScale <= 0 {
+		return nil
+	}
+	return sub(mul(u(reserve), mul(i(4), i(settleScale))), mul(positive(totalPnL), i(5)))
 }
 
 // BondSlack is 10*LIQ_BOND_ATOMS*S - C_usd(raw) in USD reference atoms. The section
-// 4.3 limit on trader collateral holds exactly when it is not negative.
+// 4.3 limit on trader collateral holds exactly when it is not negative. A
+// non-positive settlement scale returns nil.
 func BondSlack(rawCollateral *big.Int, bond uint64, settleScale int64) *big.Int {
-	return sub(mul(u(bond), i(10*settleScale)), rawCollateral)
+	if settleScale <= 0 {
+		return nil
+	}
+	return sub(mul(u(bond), mul(i(10), i(settleScale))), rawCollateral)
 }
 
 // kept reports whether a limit survives a step that adds no risk. Such a step may
@@ -332,17 +342,19 @@ type Config struct {
 // backwards it goes by the latest.
 //
 // A quote reserves the initial margin of its full size from the clearing reserve of
-// one vault. A fill takes over its share, and commit, cancellation and expiry give
-// it back. A vault signs one step at a time, since each state builds on the last.
+// one vault. A fill and the unfilled balance each need their own margin. A vault
+// signs one step at a time, since each state builds on the last.
 type Engine struct {
 	cfg       Config
 	policy    perprelay.Policy
 	inventory *Inventory
 
-	mu      sync.Mutex
-	lastNow uint64
-	vaults  map[[32]byte]*ledger
-	quotes  map[[32]byte]*quoteHold
+	mu               sync.Mutex
+	lastNow          uint64
+	vaults           map[[32]byte]*ledger
+	quotes           map[[32]byte]*quoteHold
+	lastSpliceID     uint64
+	pendingPledgeUSD big.Int
 }
 
 type ledger struct {
@@ -361,9 +373,11 @@ type quoteHold struct {
 }
 
 type fillHold struct {
-	proposal Proposal
-	quote    *quoteHold // nil without one
-	size     int64
+	proposal   Proposal
+	quote      *quoteHold // nil without one
+	size       int64
+	original   uint64 // quote reservation to restore on abort
+	quoteLimit uint64 // reserve left after paying positive PnL at the proposed mark
 }
 
 // NewEngine returns an engine without vaults.
@@ -491,30 +505,43 @@ func (e *Engine) Reserved(id [32]byte, o perpmath.Oracle, now uint64) (reserved 
 	if l == nil {
 		return 0, nil, ErrVault
 	}
-	r, err := l.vault.Evaluate(l.state, o)
+	free, err = l.free(o)
 	if err != nil {
-		return 0, nil, fmt.Errorf("%w: %v", perprelay.ErrFeed, err)
+		return 0, nil, err
 	}
-	return l.reserved, unreserved(l.state.Reserve, l.reserved, r.Mark.TotalPnL, l.vault.SettleScale), nil
+	return l.reserved, free, nil
 }
 
-// reserve sets aside margin worth usd. Nothing at all is needed to set aside
-// nothing, so a close never waits for the reserve.
-func (l *ledger) reserve(usd *big.Int, o perpmath.Oracle) (uint64, error) {
-	if usd.Sign() == 0 {
-		return 0, nil
-	}
-	r, err := l.vault.Evaluate(l.state, o)
+func (l *ledger) capacity(s perpmath.VaultState, o perpmath.Oracle) (*big.Int, error) {
+	r, err := l.vault.Evaluate(s, o)
 	if err != nil {
-		return 0, fmt.Errorf("%w: %v", perprelay.ErrFeed, err)
+		return nil, fmt.Errorf("%w: %v", perprelay.ErrFeed, err)
 	}
-	atoms := ceilDiv(usd, i(l.vault.SettleScale))
-	free := unreserved(l.state.Reserve, l.reserved, r.Mark.TotalPnL, l.vault.SettleScale)
-	if atoms.Cmp(free) > 0 {
-		return 0, fmt.Errorf("%w: %s atoms needed, %s free", ErrReserve, atoms, free)
+	return unreserved(s.Reserve, 0, r.Mark.TotalPnL, l.vault.SettleScale), nil
+}
+
+// New quotes must fit whether the pending fill commits or aborts.
+func (l *ledger) free(o perpmath.Oracle) (*big.Int, error) {
+	before, err := l.capacity(l.state, o)
+	if err != nil {
+		return nil, err
 	}
-	l.reserved += atoms.Uint64()
-	return atoms.Uint64(), nil
+	if f := l.fill; f != nil {
+		after, err := l.capacity(f.proposal.Next, o)
+		if err != nil {
+			return nil, err
+		}
+		if f.quote != nil {
+			// A lower mark or a close may have freed margin needed on rollback.
+			if split := f.quote.atoms + f.proposal.Reserved; split < f.original {
+				before.Sub(before, u(f.original-split))
+			}
+		}
+		if after.Cmp(before) < 0 {
+			before = after
+		}
+	}
+	return sub(before, u(l.reserved)), nil
 }
 
 // idle returns a vault that can take a new step.
@@ -551,24 +578,36 @@ func (e *Engine) PublishQuote(vaultID [32]byte, q perprelay.PerpQuote, o perpmat
 	if l.splice != nil {
 		return ErrBusy
 	}
-	fills, err := QuoteFills(q, q.SizeAtoms, o)
+	atoms, err := l.quoteAtoms(q, q.SizeAtoms, o)
 	if err != nil {
 		return err
+	}
+	free, err := l.free(o)
+	if err != nil {
+		return err
+	}
+	if atoms.Cmp(free) > 0 {
+		return fmt.Errorf("%w: %s atoms needed, %s free", ErrReserve, atoms, free)
+	}
+	l.reserved += atoms.Uint64()
+	e.quotes[q.QuoteID] = &quoteHold{vaultID: vaultID, quote: q, remaining: q.SizeAtoms, atoms: atoms.Uint64()}
+	return nil
+}
+
+func (l *ledger) quoteAtoms(q perprelay.PerpQuote, size int64, o perpmath.Oracle) (*big.Int, error) {
+	fills, err := QuoteFills(q, size, o)
+	if err != nil {
+		return nil, err
 	}
 	total := i(0)
 	for _, f := range fills {
 		im, err := marginUSD(f.MarketID, f.Delta, f.Price, o.Feeds[f.MarketID])
 		if err != nil {
-			return err
+			return nil, err
 		}
 		total.Add(total, im)
 	}
-	atoms, err := l.reserve(total, o)
-	if err != nil {
-		return err
-	}
-	e.quotes[q.QuoteID] = &quoteHold{vaultID: vaultID, quote: q, remaining: q.SizeAtoms, atoms: atoms}
-	return nil
+	return ceilDiv(total, i(l.vault.SettleScale)), nil
 }
 
 // CancelQuote releases a quote. A fill already taken from it goes on.
@@ -584,7 +623,11 @@ func (e *Engine) CancelQuote(quoteID [32]byte) error {
 }
 
 func (e *Engine) dropQuote(h *quoteHold) {
-	e.vaults[h.vaultID].reserved -= h.atoms
+	l := e.vaults[h.vaultID]
+	l.reserved -= h.atoms
+	if l.fill != nil && l.fill.quote == h {
+		l.fill.quote = nil
+	}
 	delete(e.quotes, h.quote.QuoteID)
 }
 
@@ -690,20 +733,42 @@ func (e *Engine) BeginFill(r FillRequest, o perpmath.Oracle, now uint64) (Propos
 	if err != nil {
 		return Proposal{}, fmt.Errorf("%w: %v", ErrRefused, err)
 	}
-	var atoms uint64
-	if h == nil {
-		if atoms, err = l.reserve(margin, o); err != nil {
-			return Proposal{}, err
+	// Round each obligation independently before replacing the original hold.
+	atoms := ceilDiv(margin, i(l.vault.SettleScale))
+	left := i(0)
+	var original uint64
+	if h != nil {
+		original = h.atoms
+		if r.Size < h.remaining {
+			left, err = l.quoteAtoms(h.quote, h.remaining-r.Size, o)
+			if err != nil {
+				return Proposal{}, err
+			}
 		}
-	} else {
-		// Move a share of what the quote holds, so that the sum never changes.
-		left := ceilDiv(mul(u(h.atoms), i(h.remaining-r.Size)), i(h.remaining)).Uint64()
-		atoms = h.atoms - left
-		h.atoms = left
+	}
+	before, err := l.capacity(l.state, o)
+	if err != nil {
+		return Proposal{}, err
+	}
+	after, err := l.capacity(next, o)
+	if err != nil {
+		return Proposal{}, err
+	}
+	total := add(u(l.reserved-original), add(atoms, left))
+	// A strict close can proceed despite a shortfall. Any extra margin for
+	// repricing the remainder still needs funding.
+	if atoms.Sign() > 0 || left.Cmp(u(original)) > 0 {
+		if total.Cmp(before) > 0 || total.Cmp(after) > 0 {
+			return Proposal{}, ErrReserve
+		}
+	}
+	if h != nil {
+		h.atoms = left.Uint64()
 		h.remaining -= r.Size
 	}
-	p := Proposal{Step: step, Next: next, Digest: digest, Fee: next.Fees - l.state.Fees, Reserved: atoms, ExpiresAt: expires}
-	l.fill = &fillHold{proposal: p, quote: h, size: r.Size}
+	l.reserved = total.Uint64()
+	p := Proposal{Step: step, Next: next, Digest: digest, Fee: next.Fees - l.state.Fees, Reserved: atoms.Uint64(), ExpiresAt: expires}
+	l.fill = &fillHold{proposal: p, quote: h, size: r.Size, original: original, quoteLimit: positive(after).Uint64()}
 	return p.clone(), nil
 }
 
@@ -722,6 +787,8 @@ func (e *Engine) inFlight(vaultID, digest [32]byte) (*ledger, error) {
 // trader checks the trader's signature over the digest; sign then makes the maker's.
 // The maker's signature is thus never out while the fill can still expire. Neither
 // function may call the engine back. On error the fill is still in flight.
+// A close that increases trader profit may withdraw quotes to cover it at the
+// mark supplied to BeginFill.
 func (e *Engine) CommitFill(vaultID, digest [32]byte, trader func(digest [32]byte) bool, sign func(digest [32]byte) ([64]byte, error), now uint64) ([64]byte, error) {
 	if trader == nil || sign == nil {
 		return [64]byte{}, fmt.Errorf("%w: both signature functions are required", perprelay.ErrConfig)
@@ -743,11 +810,42 @@ func (e *Engine) CommitFill(vaultID, digest [32]byte, trader func(digest [32]byt
 	f := l.fill
 	l.state, l.fill = f.proposal.Next, nil
 	l.reserved -= f.proposal.Reserved
-	if h := f.quote; h != nil && h.remaining == 0 && e.quotes[h.quote.QuoteID] == h {
+	if h := f.quote; h != nil && h.remaining == 0 {
 		e.dropQuote(h)
+	}
+	if l.reserved > f.quoteLimit {
+		e.trimQuotes(vaultID, f.quoteLimit)
 	}
 	e.inventory.set(vaultID, l.state.Positions)
 	return sig, nil
+}
+
+// Withdraw the fewest quotes needed to cover a close. Prefer the smallest
+// quote that covers the remaining shortfall, breaking ties by quote ID.
+func (e *Engine) trimQuotes(vaultID [32]byte, limit uint64) {
+	l := e.vaults[vaultID]
+	var quotes []*quoteHold
+	for _, h := range e.quotes {
+		if h.vaultID == vaultID {
+			quotes = append(quotes, h)
+		}
+	}
+	sort.Slice(quotes, func(i, j int) bool {
+		a, b := quotes[i], quotes[j]
+		if a.atoms != b.atoms {
+			return a.atoms > b.atoms
+		}
+		return bytes.Compare(a.quote.QuoteID[:], b.quote.QuoteID[:]) < 0
+	})
+	for j, h := range quotes {
+		if j+1 < len(quotes) && quotes[j+1].atoms >= l.reserved-limit {
+			continue
+		}
+		e.dropQuote(h)
+		if l.reserved <= limit {
+			break
+		}
+	}
 }
 
 // AbortFill gives up on a fill. What it took from a quote returns to the quote if
@@ -766,17 +864,18 @@ func (e *Engine) AbortFill(vaultID, digest [32]byte) error {
 func (e *Engine) abort(l *ledger) {
 	f := l.fill
 	l.fill = nil
-	if h := f.quote; h != nil && e.quotes[h.quote.QuoteID] == h {
-		h.atoms += f.proposal.Reserved
-		h.remaining += f.size
-		return
-	}
 	l.reserved -= f.proposal.Reserved
+	if h := f.quote; h != nil {
+		l.reserved = l.reserved - h.atoms + f.original
+		h.atoms = f.original
+		h.remaining += f.size
+	}
 }
 
 // BeginSplice plans the end of a vault's funding epoch from its latest state and
 // blocks fills and new quotes until CommitSplice or AbortSplice. Live quotes carry
 // over to the next epoch, but a terminal close needs them cancelled first.
+// The returned SpliceID identifies this attempt even if the same plan is retried.
 func (e *Engine) BeginSplice(vaultID [32]byte, r SpliceRequest, o perpmath.Oracle, now uint64) (SplicePlan, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -807,49 +906,62 @@ func (e *Engine) BeginSplice(vaultID [32]byte, r SpliceRequest, o perpmath.Oracl
 			return SplicePlan{}, fmt.Errorf("%w: %d atoms are in flight", ErrReserve, l.reserved)
 		}
 	}
+	if e.lastSpliceID == ^uint64(0) {
+		return SplicePlan{}, fmt.Errorf("%w: splice IDs exhausted", ErrRefused)
+	}
+	if plan.pledgeUSD != nil {
+		total := add(&e.pendingPledgeUSD, plan.pledgeUSD)
+		if err := CheckPledgeCap(r.Register.ActiveUSD, total, r.Register.OracleBondsUSD); err != nil {
+			return SplicePlan{}, err
+		}
+		e.pendingPledgeUSD.Set(total)
+	}
+	e.lastSpliceID++
+	plan.SpliceID = e.lastSpliceID
 	l.splice = &plan
 	return plan.clone(), nil
 }
 
-func (e *Engine) splicing(vaultID [32]byte) (*ledger, error) {
+func (e *Engine) finishSplice(vaultID [32]byte, spliceID uint64) (*ledger, *SplicePlan, error) {
 	l := e.vaults[vaultID]
 	if l == nil {
-		return nil, ErrVault
+		return nil, nil, ErrVault
 	}
-	if l.splice == nil {
-		return nil, ErrSplice
+	p := l.splice
+	if p == nil || p.SpliceID != spliceID {
+		return nil, nil, ErrSplice
 	}
-	return l, nil
+	if p.pledgeUSD != nil {
+		e.pendingPledgeUSD.Sub(&e.pendingPledgeUSD, p.pledgeUSD)
+	}
+	l.splice = nil
+	return l, p, nil
 }
 
 // CommitSplice moves the vault to its next epoch, or forgets it after a terminal
 // close. Call it once the splice transaction has confirmed: until then the old
 // epoch is the enforceable one.
-func (e *Engine) CommitSplice(vaultID [32]byte) error {
+func (e *Engine) CommitSplice(vaultID [32]byte, spliceID uint64) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	l, err := e.splicing(vaultID)
+	l, p, err := e.finishSplice(vaultID, spliceID)
 	if err != nil {
 		return err
 	}
-	if l.splice.Terminal {
+	if p.Terminal {
 		delete(e.vaults, vaultID)
 		e.inventory.set(vaultID, nil)
 		return nil
 	}
-	l.vault, l.state, l.splice = l.splice.Vault, l.splice.State, nil
+	l.vault, l.state = p.Vault, p.State
 	return nil
 }
 
 // AbortSplice resumes the current epoch. The splice transaction must no longer be
 // able to confirm.
-func (e *Engine) AbortSplice(vaultID [32]byte) error {
+func (e *Engine) AbortSplice(vaultID [32]byte, spliceID uint64) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	l, err := e.splicing(vaultID)
-	if err != nil {
-		return err
-	}
-	l.splice = nil
-	return nil
+	_, _, err := e.finishSplice(vaultID, spliceID)
+	return err
 }

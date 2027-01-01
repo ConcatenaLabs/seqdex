@@ -98,6 +98,15 @@ func TestSlack(t *testing.T) {
 	if got := ReserveSlack(i(1), perpmath.MaxMoney, 100).String(); got != "15999999999999999995" {
 		t.Fatal(got)
 	}
+	const scale = 1 << 62
+	if ReserveSlack(i(0), 1, scale).Cmp(mul(i(4), i(scale))) != 0 || BondSlack(i(0), 1, scale).Cmp(mul(i(10), i(scale))) != 0 {
+		t.Fatal("settlement scale overflow")
+	}
+	for _, scale := range []int64{0, -1} {
+		if ReserveSlack(i(0), 1, scale) != nil || BondSlack(i(0), 1, scale) != nil {
+			t.Fatalf("accepted settlement scale %d", scale)
+		}
+	}
 }
 
 func TestGrowth(t *testing.T) {
@@ -498,11 +507,11 @@ func TestBudget(t *testing.T) {
 	wantErr(t, err, ErrBudget)
 	// A reserve on its way out counts until the splice confirms, and one on its way
 	// in counts at once.
-	_, err = e.BeginSplice(key(1), SpliceRequest{Time: uint32(now0), ReserveFlow: -10 * int64(atoms)}, o, now0)
+	p, err := e.BeginSplice(key(1), SpliceRequest{Time: uint32(now0), ReserveFlow: -10 * int64(atoms)}, o, now0)
 	wantErr(t, err, nil)
 	_, err = e.BeginSplice(key(2), SpliceRequest{Time: uint32(now0), ReserveFlow: 1}, o, now0)
 	wantErr(t, err, ErrBudget)
-	wantErr(t, e.CommitSplice(key(1)), nil)
+	wantErr(t, e.CommitSplice(key(1), p.SpliceID), nil)
 	_, err = e.BeginSplice(key(2), SpliceRequest{Time: uint32(now0), ReserveFlow: 10 * int64(atoms)}, o, now0)
 	wantErr(t, err, nil)
 	equal(t, e.Deployed(), 150_000*usd)
@@ -529,10 +538,10 @@ func TestQuoteLifecycle(t *testing.T) {
 	// A third of it in flight, then back, then committed.
 	p, err := e.BeginFill(take(id, 1, usd/3), o, now0)
 	wantErr(t, err, nil)
-	if p.Reserved != 1_346_666 || p.Fee != 6_733 || p.ExpiresAt != now0+DefaultFillTTL || p.Next.Positions[0].Quantity != usd/3 {
+	if p.Reserved != 1_346_667 || p.Fee != 6_733 || p.ExpiresAt != now0+DefaultFillTTL || p.Next.Positions[0].Quantity != usd/3 {
 		t.Fatalf("%+v", p)
 	}
-	reserved(t, e, id, o, now0, margin)
+	reserved(t, e, id, o, now0, margin+1)
 	_, err = e.BeginFill(take(id, 1, 1), o, now0)
 	wantErr(t, err, ErrBusy)
 	_, err = e.BeginSplice(id, SpliceRequest{Time: uint32(now0)}, o, now0)
@@ -580,6 +589,34 @@ func TestQuoteLifecycle(t *testing.T) {
 	wantErr(t, err, nil)
 	reserved(t, e, id, o, now0, 0)
 	wantErr(t, e.CancelQuote(key(1)), ErrQuote)
+}
+
+func TestQuotedFillRounding(t *testing.T) {
+	e, id, o := withVault(t)
+	wantErr(t, e.PublishQuote(id, quote(1, 1, perprelay.Ask, 100*usd, 50), o, now0), nil)
+	reserved(t, e, id, o, now0, 2)
+
+	// Splitting the quote needs one extra atom. A failed split leaves it intact.
+	wantErr(t, e.PublishQuote(id, quote(2, 1, perprelay.Ask, 100*usd, 12_500*usd-50), o, now0), nil)
+	_, err := e.BeginFill(take(id, 1, 1), o, now0)
+	wantErr(t, err, ErrReserve)
+	wantErr(t, e.CancelQuote(key(2)), nil)
+	reserved(t, e, id, o, now0, 2)
+
+	p, err := e.BeginFill(take(id, 1, 1), o, now0)
+	wantErr(t, err, nil)
+	if p.Reserved != 1 {
+		t.Fatalf("one atom fill reserved %d", p.Reserved)
+	}
+	reserved(t, e, id, o, now0, 3)
+	wantErr(t, e.AbortFill(id, p.Digest), nil)
+	reserved(t, e, id, o, now0, 2)
+	p, err = e.BeginFill(take(id, 1, 1), o, now0)
+	wantErr(t, err, nil)
+	wantErr(t, e.CancelQuote(key(1)), nil)
+	reserved(t, e, id, o, now0, 1)
+	wantErr(t, e.AbortFill(id, p.Digest), nil)
+	reserved(t, e, id, o, now0, 0)
 }
 
 func TestQuoteRefusals(t *testing.T) {
@@ -706,6 +743,77 @@ func TestCrossThroughEngine(t *testing.T) {
 	}
 	_, err = e.CommitFill(id, p.Digest, yes, signer, now0)
 	wantErr(t, err, nil)
+}
+
+func TestProposedProfitLimitsReservations(t *testing.T) {
+	e, id, o := withVault(t)
+	// The entry needs $4 of margin and gives the trader $1 of marked profit.
+	big := quote(1, 1, perprelay.Ask, 100*usd, 12_499*usd)
+	wantErr(t, e.PublishQuote(id, big, o, now0), nil)
+	_, err := e.BeginFill(FillRequest{VaultID: id, Step: one(1, usd, 99*usd, perpmath.Maker)}, o, now0)
+	wantErr(t, err, ErrReserve)
+	wantErr(t, e.PublishQuote(id, quote(2, 1, perprelay.Ask, 99*usd, usd), o, now0), nil)
+	_, err = e.BeginFill(take(id, 2, usd), o, now0)
+	wantErr(t, err, ErrReserve)
+	wantErr(t, e.CancelQuote(key(1)), nil)
+	p, err := e.BeginFill(take(id, 2, usd), o, now0)
+	wantErr(t, err, nil)
+	_, free, err := e.Reserved(id, o, now0)
+	wantErr(t, err, nil)
+	equal(t, free, 49_995*int64(atoms))
+	wantErr(t, e.PublishQuote(id, big, o, now0), ErrReserve)
+	wantErr(t, e.AbortFill(id, p.Digest), nil)
+	wantErr(t, e.PublishQuote(id, big, o, now0), nil)
+}
+
+func TestQuotedCloseProtectsRollback(t *testing.T) {
+	e := newEngine(t)
+	v, s, o := fixture(1)
+	id := v.Domain.VaultID
+	hold(&s, 1, usd, 99*usd)
+	wantErr(t, e.OpenVault(v, s), nil)
+	wantErr(t, e.PublishQuote(id, quote(1, 1, perprelay.Bid, 99*usd, usd), o, now0), nil)
+	p, err := e.BeginFill(take(id, 1, usd), o, now0)
+	wantErr(t, err, nil)
+	// Abort would restore both the $4 quote and $1 of marked profit.
+	q := quote(2, 1, perprelay.Ask, 100*usd, 12_499*usd)
+	wantErr(t, e.PublishQuote(id, q, o, now0), ErrReserve)
+	q.SizeAtoms -= usd / 4
+	wantErr(t, e.PublishQuote(id, q, o, now0), nil)
+	wantErr(t, e.AbortFill(id, p.Digest), nil)
+	reserved(t, e, id, o, now0, 49_999*atoms)
+}
+
+func TestProfitableCloseWithFullyReservedQuotes(t *testing.T) {
+	e := newEngine(t)
+	v, s, o := fixture(1)
+	id := v.Domain.VaultID
+	hold(&s, 1, usd, 100*usd)
+	wantErr(t, e.OpenVault(v, s), nil)
+	wantErr(t, e.PublishQuote(id, quote(1, 1, perprelay.Ask, 100*usd, 12_499*usd), o, now0), nil)
+	wantErr(t, e.PublishQuote(id, quote(2, 1, perprelay.Ask, 100*usd, usd), o, now0), nil)
+	reserved(t, e, id, o, now0, s.Reserve)
+	r := FillRequest{VaultID: id, Step: one(1, -usd, 101*usd, perpmath.Taker)}
+	p, err := e.BeginFill(r, o, now0)
+	wantErr(t, err, nil)
+	if p.Next.RealizedPnL != usd || p.Reserved != 0 {
+		t.Fatalf("profit %d, reserved %d", p.Next.RealizedPnL, p.Reserved)
+	}
+	_, free, err := e.Reserved(id, o, now0)
+	wantErr(t, err, nil)
+	equal(t, free, -int64(atoms))
+	wantErr(t, e.AbortFill(id, p.Digest), nil)
+	reserved(t, e, id, o, now0, s.Reserve)
+	p, err = e.BeginFill(r, o, now0)
+	wantErr(t, err, nil)
+	_, err = e.CommitFill(id, p.Digest, yes, signer, now0)
+	wantErr(t, err, nil)
+	held, free, err := e.Reserved(id, o, now0)
+	wantErr(t, err, nil)
+	if held != 49_996*atoms {
+		t.Fatalf("held %d, free %s", held, free)
+	}
+	equal(t, free, 3*int64(atoms))
 }
 
 func TestCloseNeedsNoReserve(t *testing.T) {
@@ -1065,6 +1173,8 @@ func TestPledgeSplices(t *testing.T) {
 
 	// From here the pledge is active.
 	v, s = p.Vault, p.State
+	_, err = PlanSplice(v, s, SpliceRequest{Terminal: true, PledgeStatus: PledgeActive}, o)
+	wantErr(t, err, ErrPledge)
 	_, err = register(func(*Registration) {})
 	wantErr(t, err, ErrPledge)
 	_, err = PlanSplice(v, s, roll(), o)
@@ -1104,6 +1214,49 @@ func TestPledgeSplices(t *testing.T) {
 			t.Fatalf("%+v", p)
 		}
 	}
+}
+
+func TestPendingPledgeCap(t *testing.T) {
+	e, id, o := withVault(t)
+	v, s, _ := fixture(2)
+	wantErr(t, e.OpenVault(v, s), nil)
+	r := roll()
+	r.ReleaseBondFlow = 5_000 * int64(atoms)
+	r.Register = &Registration{Pledge: pledge(), InitialPrice: 50_000 * usd, ActiveUSD: i(50_000 * usd)}
+	for j := range r.Register.OracleBondsUSD {
+		r.Register.OracleBondsUSD[j] = uint64(50_000 * usd)
+	}
+
+	// Either registration fits the $100,000 cap alone. Only one can be pending.
+	type result struct {
+		vault [32]byte
+		plan  SplicePlan
+		err   error
+	}
+	results := make(chan result, 2)
+	for _, vault := range [][32]byte{id, v.Domain.VaultID} {
+		go func(vault [32]byte) {
+			p, err := e.BeginSplice(vault, r, o, now0)
+			results <- result{vault, p, err}
+		}(vault)
+	}
+	a, b := <-results, <-results
+	if a.err != nil {
+		a, b = b, a
+	}
+	wantErr(t, a.err, nil)
+	wantErr(t, b.err, ErrPledgeCap)
+	wantErr(t, e.AbortSplice(a.vault, a.plan.SpliceID), nil)
+	p, err := e.BeginSplice(b.vault, r, o, now0)
+	wantErr(t, err, nil)
+	wantErr(t, e.CommitSplice(b.vault, p.SpliceID), nil)
+	// The committed pledge now counts in the caller's snapshot only.
+	r.Register.ActiveUSD = i(100_000 * usd)
+	_, err = e.BeginSplice(a.vault, r, o, now0)
+	wantErr(t, err, ErrPledgeCap)
+	r.Register.ActiveUSD = i(50_000 * usd)
+	_, err = e.BeginSplice(a.vault, r, o, now0)
+	wantErr(t, err, nil)
 }
 
 func TestTerminalClose(t *testing.T) {
@@ -1149,9 +1302,9 @@ func TestSpliceThroughEngine(t *testing.T) {
 	e, id, o := withVault(t)
 	_, err := e.BeginSplice(key(9), roll(), o, now0)
 	wantErr(t, err, ErrVault)
-	wantErr(t, e.CommitSplice(key(9)), ErrVault)
-	wantErr(t, e.CommitSplice(id), ErrSplice)
-	wantErr(t, e.AbortSplice(id), ErrSplice)
+	wantErr(t, e.CommitSplice(key(9), 1), ErrVault)
+	wantErr(t, e.CommitSplice(id, 1), ErrSplice)
+	wantErr(t, e.AbortSplice(id, 1), ErrSplice)
 	_, _, err = e.Vault(key(9))
 	wantErr(t, err, ErrVault)
 	_, _, err = e.Reserved(key(9), o, now0)
@@ -1175,15 +1328,20 @@ func TestSpliceThroughEngine(t *testing.T) {
 	_, err = e.BeginFill(take(id, 1, usd), o, now0)
 	wantErr(t, err, ErrBusy)
 	wantErr(t, e.PublishQuote(id, quote(2, 1, perprelay.Ask, 100*usd, 1), o, now0), ErrBusy)
-	wantErr(t, e.AbortSplice(id), nil)
+	wantErr(t, e.AbortSplice(id, p.SpliceID), nil)
 	_, s, err := e.Vault(id)
 	wantErr(t, err, nil)
 	if s.Reserve != 50_000*atoms {
 		t.Fatal("aborted splice took effect")
 	}
-	_, err = e.BeginSplice(id, r, o, now0)
+	retry, err := e.BeginSplice(id, r, o, now0)
 	wantErr(t, err, nil)
-	wantErr(t, e.CommitSplice(id), nil)
+	if p.SpliceID == 0 || retry.SpliceID <= p.SpliceID {
+		t.Fatalf("splice IDs %d then %d", p.SpliceID, retry.SpliceID)
+	}
+	wantErr(t, e.CommitSplice(id, p.SpliceID), ErrSplice)
+	wantErr(t, e.AbortSplice(id, p.SpliceID), ErrSplice)
+	wantErr(t, e.CommitSplice(id, retry.SpliceID), nil)
 	v, s, err := e.Vault(id)
 	wantErr(t, err, nil)
 	if v.Domain.Epoch != 1 || !reflect.DeepEqual(s, p.State) {
@@ -1206,8 +1364,8 @@ func TestSpliceThroughEngine(t *testing.T) {
 	if p.FlushAtoms != 40_000 {
 		t.Fatalf("%+v", p)
 	}
-	wantErr(t, e.CommitSplice(id), nil)
-	wantErr(t, e.CommitSplice(id), ErrVault)
+	wantErr(t, e.CommitSplice(id, p.SpliceID), nil)
+	wantErr(t, e.CommitSplice(id, p.SpliceID), ErrVault)
 	if e.Deployed().Sign() != 0 || len(e.Inventory().vaults) != 0 {
 		t.Fatal("closed vault left behind")
 	}
