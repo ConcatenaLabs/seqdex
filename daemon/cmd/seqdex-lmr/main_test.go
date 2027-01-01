@@ -193,7 +193,9 @@ func TestMerkle(t *testing.T) {
 
 	malformed(t, merkleJSON, "epoch", "merkle")
 	refuse(t, "proof index 2", merkleJSON, "merkle", "-proof-index", "2")
-	refuse(t, "proof-index", merkleJSON, "merkle", "-proof-index", "-1")
+	for _, bad := range []string{"-1", "+1", "01", "010", "0x1", "0b1", "1_0", "1.0", "", "18446744073709551616"} {
+		refuse(t, "proof-index", merkleJSON, "merkle", "-proof-index", bad)
+	}
 	for _, c := range []struct{ old, new, cause string }{
 		{`"epoch":3`, `"epoch":0`, "invalid vault"},
 		{makerA, makerB, "duplicate maker"},
@@ -209,6 +211,34 @@ func TestMerkle(t *testing.T) {
 	} {
 		refuse(t, c.cause, swap(t, merkleJSON, c.old, c.new), "merkle")
 	}
+}
+
+// Eleven leaves tell decimal 10 from octal 8, and indices are strings in every
+// output while verify-proof takes both integer encodings.
+func TestIndexEncoding(t *testing.T) {
+	input := merkleInput{Epoch: 3}
+	for i := 1; i <= 11; i++ {
+		input.Awards = append(input.Awards, award{parseHash(t, key(i)), amount(i)})
+	}
+	var m merkleOutput
+	stdout := pass(t, &m, encode(t, input), "merkle", "-proof-index", "10")
+	if m.Proof.Index != 10 || *m.Award != input.Awards[10] {
+		t.Fatalf("got %s", stdout)
+	}
+	// Once in the last leaf and once in the proof.
+	if strings.Count(stdout, `"index": "10"`) != 2 || strings.Count(stdout, `"index": "`) != 12 {
+		t.Fatalf("indices are not decimal strings in %s", stdout)
+	}
+	refuse(t, "proof-index", encode(t, input), "merkle", "-proof-index", "010")
+
+	quoted := encode(t, verifyInput{m.Root, m.Epoch, *m.Award, *m.Proof})
+	for _, in := range []string{quoted, swap(t, quoted, `"index":"10"`, `"index":10`)} {
+		var v verifyOutput
+		if stdout := pass(t, &v, in, "verify-proof"); !v.Valid || !strings.Contains(stdout, `"index": "10"`) {
+			t.Fatalf("got %s", stdout)
+		}
+	}
+	refuse(t, "unsigned decimal", swap(t, quoted, `"index":"10"`, `"index":"010"`), "verify-proof")
 }
 
 func verdict(t *testing.T, input string) bool {
@@ -228,7 +258,7 @@ func TestVerifyProof(t *testing.T) {
 	for index := 0; index < 2; index++ {
 		var m merkleOutput
 		pass(t, &m, merkleJSON, "merkle", "-proof-index", fmt.Sprint(index))
-		if !m.Verified || *m.Award != m.Leaves[index].award || m.Proof.Index != uint64(index) || len(m.Proof.Siblings) != 16 {
+		if !m.Verified || *m.Award != m.Leaves[index].award || m.Proof.Index != amount(index) || len(m.Proof.Siblings) != 16 {
 			t.Fatalf("got %+v", m)
 		}
 		valid := func() verifyInput {
@@ -421,7 +451,8 @@ func TestScoreEligibility(t *testing.T) {
 	} {
 		var got scoreOutput
 		stdout := pass(t, &got, input, "score")
-		if got.Ineligible != 4 || got.Total != 0 || len(got.Awards) != 0 || !strings.Contains(stdout, `"awards": []`) {
+		if got.Ineligible != 4 || got.Total != 0 || len(got.Awards) != 0 ||
+			!strings.Contains(stdout, `"awards": []`) || !strings.Contains(stdout, `"ineligible": "4"`) {
 			t.Errorf("%s: got %s", name, stdout)
 		}
 	}

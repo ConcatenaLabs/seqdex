@@ -338,7 +338,7 @@ func (a award) lib() lmrv2.Award {
 // proof lists exactly depth siblings, from the leaf up.
 type proof struct {
 	Depth    uint8  `json:"depth"`
-	Index    uint64 `json:"index"`
+	Index    amount `json:"index"`
 	Siblings []hash `json:"siblings"`
 }
 
@@ -348,7 +348,7 @@ type merkleInput struct {
 }
 
 type leaf struct {
-	Index uint64 `json:"index"`
+	Index amount `json:"index"`
 	award
 	Hash hash `json:"hash"`
 }
@@ -365,12 +365,19 @@ type merkleOutput struct {
 
 func runMerkle(args []string, stdin io.Reader, stdout io.Writer) error {
 	fs, in := newFlags("merkle")
-	index := fs.Uint64("proof-index", 0, "")
+	var index uint64
+	prove := false
+	fs.Func("proof-index", "", func(s string) error {
+		if err := checkDecimal(s); err != nil {
+			return err
+		}
+		n, err := strconv.ParseUint(s, 10, 64)
+		index, prove = n, true
+		return err
+	})
 	if err := parse(fs, args); err != nil {
 		return err
 	}
-	prove := false
-	fs.Visit(func(f *flag.Flag) { prove = prove || f.Name == "proof-index" })
 	var input merkleInput
 	if err := read(*in, stdin, &input); err != nil {
 		return err
@@ -382,7 +389,7 @@ func runMerkle(args []string, stdin io.Reader, stdout io.Writer) error {
 	out := merkleOutput{Epoch: input.Epoch, Leaves: make([]leaf, len(awards))}
 	for i, a := range awards {
 		list[i] = a.lib()
-		out.Leaves[i] = leaf{uint64(i), a, hash(lmrv2.LeafHash(input.Epoch, list[i]))}
+		out.Leaves[i] = leaf{amount(i), a, hash(lmrv2.LeafHash(input.Epoch, list[i]))}
 	}
 	tree, err := lmrv2.NewTree(input.Epoch, list)
 	if err != nil {
@@ -390,15 +397,15 @@ func runMerkle(args []string, stdin io.Reader, stdout io.Writer) error {
 	}
 	out.Depth, out.Root = tree.Depth(), hash(tree.Root())
 	if prove {
-		p, err := tree.Proof(*index)
+		p, err := tree.Proof(index)
 		if err != nil {
-			return fmt.Errorf("proof index %d: %w", *index, err)
+			return fmt.Errorf("proof index %d: %w", index, err)
 		}
-		if !p.Verify(tree.Root(), input.Epoch, list[*index]) {
-			return fmt.Errorf("proof index %d does not open the root", *index)
+		if !p.Verify(tree.Root(), input.Epoch, list[index]) {
+			return fmt.Errorf("proof index %d does not open the root", index)
 		}
-		out.Award, out.Verified = &awards[*index], true
-		out.Proof = &proof{Depth: p.Depth, Index: p.Index}
+		out.Award, out.Verified = &awards[index], true
+		out.Proof = &proof{Depth: p.Depth, Index: amount(p.Index)}
 		for _, s := range p.Siblings[:p.Depth] {
 			out.Proof.Siblings = append(out.Proof.Siblings, hash(s))
 		}
@@ -418,7 +425,7 @@ type verifyInput struct {
 type verifyOutput struct {
 	Valid bool   `json:"valid"`
 	Depth uint8  `json:"depth"`
-	Index uint64 `json:"index"`
+	Index amount `json:"index"`
 }
 
 func runVerifyProof(args []string, stdin io.Reader, stdout io.Writer) error {
@@ -430,7 +437,7 @@ func runVerifyProof(args []string, stdin io.Reader, stdout io.Writer) error {
 	if err := read(*in, stdin, &input); err != nil {
 		return err
 	}
-	p := lmrv2.Proof{Depth: input.Proof.Depth, Index: input.Proof.Index}
+	p := lmrv2.Proof{Depth: input.Proof.Depth, Index: uint64(input.Proof.Index)}
 	if p.Depth < lmrv2.MinDepth || p.Depth > lmrv2.MaxDepth {
 		return fmt.Errorf("proof depth %d outside [%d, %d]", p.Depth, lmrv2.MinDepth, lmrv2.MaxDepth)
 	}
@@ -441,7 +448,7 @@ func runVerifyProof(args []string, stdin io.Reader, stdout io.Writer) error {
 		p.Siblings[i] = lmrv2.Hash(s)
 	}
 	valid := p.Verify(lmrv2.Hash(input.Root), input.Epoch, input.Award.lib())
-	if err := write(stdout, verifyOutput{valid, p.Depth, p.Index}); err != nil {
+	if err := write(stdout, verifyOutput{valid, p.Depth, amount(p.Index)}); err != nil {
 		return err
 	}
 	if !valid {
@@ -616,7 +623,7 @@ type scoreOutput struct {
 	Depth      uint8      `json:"depth"`
 	Root       hash       `json:"root"`
 	Benchmarks benchmarks `json:"benchmarks_q64"`
-	Ineligible uint64     `json:"ineligible"`
+	Ineligible amount     `json:"ineligible"`
 }
 
 func runScore(args []string, stdin io.Reader, stdout io.Writer) error {
