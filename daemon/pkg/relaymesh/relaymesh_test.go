@@ -1527,3 +1527,64 @@ func TestReconcileHostile(t *testing.T) {
 		}
 	}
 }
+
+type countLimiter struct {
+	allow bool
+	calls int
+}
+
+func (l *countLimiter) Allow(_ [32]byte, _ uint64) bool {
+	l.calls++
+	return l.allow
+}
+
+func TestReviewFixRegressions(t *testing.T) {
+	// Stale concurrent now: after Prune or accepted Put at testNow+600,
+	// a Put with now=testNow and ExpiresAtUnix=testNow+500 returns ErrExpired.
+	s := newTestStore(t, nil)
+	s.Prune(testNow + 600)
+	stale := testEnvelope(KindOffer, 1, 1, 1) // ExpiresAtUnix = testNow+500
+	put(t, s, stale, testNow, ErrExpired)
+
+	s = newTestStore(t, nil)
+	later := testEnvelope(KindOffer, 2, 1, 1)
+	later.Timestamp, later.ExpiresAtUnix = testNow+600, testNow+1100
+	put(t, s, testSign(later), testNow+600, nil)
+	put(t, s, stale, testNow, ErrExpired)
+
+	// Refused stale-nonce and rate-limited Puts do not prune expired entries,
+	// and cancelling an already-expired live offer charges the limiter.
+	lim := &countLimiter{allow: false}
+	s = newTestStore(t, func(c *StoreConfig) { c.Limiter = lim })
+	// Temporarily allow first insert.
+	lim.allow = true
+	exp := testEnvelope(KindOffer, 1, 1, 2)
+	exp.ExpiresAtUnix = testNow + 10
+	put(t, s, testSign(exp), testNow, nil)
+	// Stale nonce at testNow+10 must not prune exp.
+	put(t, s, testEnvelope(KindOffer, 1, 1, 1), testNow+10, ErrStaleNonce)
+	// Rate-limited cancel of the already-expired live offer charges lim and is refused without pruning.
+	lim.allow = false
+	before := lim.calls
+	cancelExp := testEnvelope(KindOfferCancel, 1, 1, 3)
+	cancelExp.Timestamp, cancelExp.ExpiresAtUnix = testNow+10, testNow+500
+	put(t, s, testSign(cancelExp), testNow+10, ErrRateLimited)
+	if lim.calls != before+1 {
+		t.Fatalf("expected limiter charge on expired live cancel, got %d vs %d", lim.calls, before+1)
+	}
+	if n := s.Prune(testNow + 10); n != 1 {
+		t.Fatalf("expected refused puts to leave 1 expired entry for Prune, got %d", n)
+	}
+
+	// NewIndex rejects duplicate record IDs across different timestamps.
+	dupID := id32(77)
+	_, err := NewIndex([]RecordKey{{Timestamp: 1, ID: dupID}, {Timestamp: 2, ID: dupID}})
+	if !errors.Is(err, ErrRecord) {
+		t.Fatalf("expected ErrRecord for duplicate ID across timestamps, got %v", err)
+	}
+
+	// NewReconciler rejects a zero-value Index instead of panicking.
+	if _, err := NewReconciler(&Index{}, ReconcilerConfig{}); !errors.Is(err, ErrConfig) {
+		t.Fatalf("expected ErrConfig for zero-value Index, got %v", err)
+	}
+}

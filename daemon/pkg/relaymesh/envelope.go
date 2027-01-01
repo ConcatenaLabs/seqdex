@@ -308,16 +308,20 @@ type StoreConfig struct {
 // Store is the bounded soft state of a relay. It is safe for concurrent use.
 // Successive calls should pass times that do not go backwards.
 //
-// Each slot (topic, maker, OfferID) remembers the highest nonce it accepted until
-// every envelope the maker could have signed before has expired. A cancelled slot
-// is never dropped earlier, whatever the pressure. When cancelled slots use up a
-// topic's room, new slots are refused instead, and a live offer can always be
-// cancelled because it already has its slot.
+// Each cancelled slot (topic, maker, OfferID) remembers the highest nonce it
+// accepted until every envelope the maker could have signed before has expired,
+// and is never dropped earlier, whatever the pressure. When cancelled slots use
+// up a topic's room, new slots are refused instead, and a live offer can always
+// be cancelled because it already has its slot. Non-cancelled evicted offer
+// slots keep their highest nonce in a spare LRU up to the combined
+// MaxRecordsPerTopic + MaxTombstonesPerTopic slot cap; under pressure past that
+// cap the oldest spare slot yields so offer churn cannot freeze a topic.
 type Store struct {
 	cfg StoreConfig
 
-	mu    sync.RWMutex
-	books map[Topic]*book
+	mu      sync.RWMutex
+	lastNow uint64
+	books   map[Topic]*book
 }
 
 // NewStore returns an empty store.
@@ -345,7 +349,8 @@ func NewStore(cfg StoreConfig) (*Store, error) {
 }
 
 // Put validates an envelope at unix time now and stores a copy. A refused
-// envelope changes nothing a caller can observe.
+// envelope leaves live entries and rate-limit state unchanged; capacity checks
+// may prune already-expired entries.
 //
 // The maker's rate limit is charged last, so that neither a forgery nor a replay
 // can use it up. Cancelling a live offer is free: the offer was already charged.
@@ -370,7 +375,18 @@ func (s *Store) Put(e *Envelope, now uint64) (RecordKey, error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if now < s.lastNow {
+		now = s.lastNow
+	}
+	if e.ExpiresAtUnix <= now {
+		return RecordKey{}, ErrExpired
+	}
 	b := s.books[e.Topic]
+	if b != nil {
+		if err := b.checkNonce(e, key, now); err != nil {
+			return RecordKey{}, err
+		}
+	}
 	if b == nil {
 		if len(s.books) >= s.cfg.MaxTopics {
 			s.prune(now)
@@ -380,16 +396,16 @@ func (s *Store) Put(e *Envelope, now uint64) (RecordKey, error) {
 		}
 		b = newBook(s.cfg.MaxRecordsPerTopic, s.cfg.MaxTombstonesPerTopic)
 	}
-	b.prune(now)
-	if err := b.checkNonce(e, key, now); err != nil {
-		return RecordKey{}, err
+	if !b.hasRoom(e) {
+		b.prune(now)
 	}
 	if !b.hasRoom(e) {
 		return RecordKey{}, ErrTopicFull
 	}
-	if s.cfg.Limiter != nil && !b.cancelsLive(e) && !s.cfg.Limiter.Allow(e.MakerPubkey, now) {
+	if s.cfg.Limiter != nil && !b.cancelsLive(e, now) && !s.cfg.Limiter.Allow(e.MakerPubkey, now) {
 		return RecordKey{}, ErrRateLimited
 	}
+	b.prune(now)
 	// Everything the maker created up to now expires by then, by checkFields.
 	hold := now
 	if e.Timestamp > hold {
@@ -400,6 +416,9 @@ func (s *Store) Put(e *Envelope, now uint64) (RecordKey, error) {
 	}
 	b.insert(e, key, hold)
 	s.books[e.Topic] = b
+	if now > s.lastNow {
+		s.lastNow = now
+	}
 	return key, nil
 }
 
@@ -451,6 +470,9 @@ func (s *Store) Keys(t Topic, now uint64) []RecordKey {
 func (s *Store) Prune(now uint64) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if now > s.lastNow {
+		s.lastNow = now
+	}
 	return s.prune(now)
 }
 
@@ -537,9 +559,9 @@ func (b *book) checkNonce(e *Envelope, key RecordKey, now uint64) error {
 	return nil
 }
 
-func (b *book) cancelsLive(e *Envelope) bool {
+func (b *book) cancelsLive(e *Envelope, now uint64) bool {
 	s := b.find(e)
-	return e.Kind == KindOfferCancel && s != nil && s.in == b.live
+	return e.Kind == KindOfferCancel && s != nil && s.in == b.live && s.env != nil && s.env.ExpiresAtUnix > now
 }
 
 // hasRoom reports whether insert can keep the bounds without dropping a cancelled

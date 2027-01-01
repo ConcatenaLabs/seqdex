@@ -384,13 +384,15 @@ func NewIndex(keys []RecordKey) (*Index, error) {
 		prefix: make([]Accumulator, len(keys)+1),
 	}
 	sort.Slice(x.keys, func(i, j int) bool { return x.keys[i].Compare(x.keys[j]) < 0 })
+	seen := make(map[[32]byte]struct{}, len(x.keys))
 	for i, k := range x.keys {
 		if k.Timestamp == InfiniteTimestamp {
 			return nil, fmt.Errorf("%w: %x has the reserved timestamp", ErrRecord, k.ID)
 		}
-		if i > 0 && k == x.keys[i-1] {
+		if _, dup := seen[k.ID]; dup {
 			return nil, fmt.Errorf("%w: %x is there twice", ErrRecord, k.ID)
 		}
+		seen[k.ID] = struct{}{}
 		x.prefix[i+1] = x.prefix[i]
 		x.prefix[i+1].Add(k.ID)
 	}
@@ -441,7 +443,7 @@ type Reconciler struct {
 
 // NewReconciler starts a session over index.
 func NewReconciler(index *Index, cfg ReconcilerConfig) (*Reconciler, error) {
-	if index == nil {
+	if index == nil || len(index.prefix) != len(index.keys)+1 {
 		return nil, fmt.Errorf("%w: no index", ErrConfig)
 	}
 	if cfg.MaxMessageBytes == 0 {
