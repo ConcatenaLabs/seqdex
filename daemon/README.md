@@ -451,6 +451,29 @@ one; the relay grants makers no special standing. Its settlement modes:
   see `-help` (or `seqob-cli <subcommand> -help`) for each binary's full
   defaults.
 
+  With `-pay-lock-bin` (SWK's `paylock` command) and `-pay-lock-service` (its
+  completion service, `paylock serve`; `-pay-lock-service-token-file` when it
+  asks for a token), a taker that asks for it settles with the payment lock
+  instead of hash locks: the seller locks the asset, the buyer makes an ordinary
+  bitcoin payment, and the asset opens on a proof of it, so a Bitcoin
+  reorganization that drops the payment drops the claim for good. The Sequentia
+  node must run with `-txindex` and `-validateanchor=1`, and block producers must
+  accept a fee in the asset; otherwise, and for every other taker, the hash lock
+  serves. The seller locks first: if the buyer never pays, the asset comes home 60
+  Sequentia blocks after the first one anchored at the deadline
+  (`-pay-lock-margin`, default 6 Bitcoin blocks). Records are under
+  `-xstate-dir/paylock`, and `-resume` with the same flags finishes them. A sale
+  counts at the payment's first confirmation; the maker, the next one started with the
+  same `-xstate-dir`, or `-resume` follows it for six blocks, and takes the asset home if
+  Bitcoin drops the payment.
+
+  Any number of takers trade against one offer at the same time, each on its own slice.
+  The offer is posted again at what is left as soon as a slice is reserved, which is also
+  what lets the relay open the next lift, so relay and makers must both be at this version.
+  A wallet serves as many takers at once as it has coins: `-pay-lock-coins` (default 8)
+  splits what the offer gives into that many, and `0` leaves the wallet as it is.
+  `test/paylock/paylock_seqdex.py` proves it on real nodes.
+
   Every Bitcoin payment of a swap (the HTLC funding, its claim, its refund)
   pays the going rate of the live mempool: the most of the chain's floor
   (30 sat/vB on testnet4, 1 elsewhere), `-btc-fee-rate` when it is higher, the
@@ -529,6 +552,8 @@ seqob-cli taker-key    make a taker key file (mode 600) and print the
 seqob-cli xlift        buy an asset with on-chain BTC (forward cross-chain)
 seqob-cli rlift        buy or sell a restricted asset quoted by a maker (member 29), for an asset or for BTC
 seqob-cli xsell        sell an asset for on-chain BTC (reverse cross-chain)
+seqob-cli xpay         buy or sell an asset for on-chain BTC with the payment lock
+                       (-side buy|sell; -resume finishes a recorded swap)
 seqob-cli xrefund      recover the BTC leg of an aborted xlift after T_btc
 seqob-cli xrefund-seq  recover the asset leg of an aborted xsell after T_seq
 seqob-cli xsublift     sell an asset for BTC over Lightning (normal submarine)

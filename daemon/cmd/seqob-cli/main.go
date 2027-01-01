@@ -52,6 +52,8 @@ func main() {
 		cmdCovFill(os.Args[2:])
 	case "xlift":
 		cmdXLift(os.Args[2:])
+	case "xpay":
+		cmdXPay(os.Args[2:])
 	case "rlift":
 		cmdRLift(os.Args[2:])
 	case "xrefund":

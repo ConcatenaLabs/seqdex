@@ -44,6 +44,7 @@ import (
 	oceanwallet "github.com/aejkcs50/seqdex/daemon/internal/infrastructure/ocean-wallet"
 	"github.com/aejkcs50/seqdex/daemon/internal/seqob/client"
 	"github.com/aejkcs50/seqdex/daemon/internal/seqob/offer"
+	"github.com/aejkcs50/seqdex/daemon/pkg/paylock"
 	"github.com/aejkcs50/seqdex/daemon/pkg/seqnet"
 	"github.com/aejkcs50/seqdex/daemon/pkg/swap"
 	"github.com/aejkcs50/seqdex/daemon/pkg/xchain"
@@ -202,6 +203,11 @@ func main() {
 	allowZeroConf := flag.Bool("allow-zero-conf", false, "cross only: allow -min-btc-conf 0, accepting the counterparty BTC leg from the mempool. Set only for a trusted, configured LSP that already holds the other leg.")
 	spendFee := flag.Uint64("spend-fee", 1000, "cross: HTLC spend fee target in native sats (converted per-asset via the fee market)")
 	btcFeeRate := flag.Float64("btc-fee-rate", 0, "cross: the least sat/vB a BTC HTLC funding, claim or refund pays; it pays the live going rate, never under this (0: the chain's floor)")
+	payLockBin := flag.String("pay-lock-bin", "", "cross: SWK's paylock command; with -pay-lock-service, takers that ask for it settle with the payment lock instead of hash locks")
+	payLockService := flag.String("pay-lock-service", "", "cross: URL of the completion service that finishes a paid swap (paylock serve)")
+	payLockTokenFile := flag.String("pay-lock-service-token-file", "", "cross: file with the completion service's token")
+	payLockCoins := flag.Int("pay-lock-coins", 8, "cross: keep the funds an offer gives in at least this many coins of the wallet, so as many takers can be served at once (0: leave the coins as they are)")
+	payLockMargin := flag.Uint("pay-lock-margin", 0, "cross: Bitcoin blocks a payment-lock buyer has to confirm its payment (0: paylock's default, 6)")
 	xstateDir := flag.String("xstate-dir", "xmaker-sessions", "cross: directory for per-lift session state (keys/legs; the recovery material)")
 	resume := flag.Bool("resume", false, "instead of serving, finish every non-terminal session in -xstate-dir (post-restart on-chain claim/refund: cross, submarine, submarine-reverse, subasset, subasset-sell, gated) and exit; pass -maker-priv for sub-asset BUY claims. With -mode restricted, finish saved restricted swaps and DvP trades (with -quote-asset, resume DvP trades without -btc-rpc): claim BTC/assets, refund expired locks, or respend unmined DvP paying coins after their wait; exits non-zero while something is still owed")
 	lnSocket := flag.String("ln-socket", "", "lightning/pureln: the maker's SeqLN-on-Bitcoin lightning-rpc unix socket (BTC leg; required for -mode lightning and -mode pureln)")
@@ -249,6 +255,14 @@ func main() {
 		// per session. Only a key given explicitly is used here, never a generated one.
 		if *makerPriv != "" {
 			resumeIdentity = loadOrGenKey(*makerPriv)
+		}
+		if plc := (payLockConfig{bin: *payLockBin, service: *payLockService, tokenFile: *payLockTokenFile}); plc.enabled() {
+			payLocks := make(chan struct{})
+			go func() {
+				defer close(payLocks)
+				resumePayLocksFromFlags(plc, *xstateDir, *btcRPCURL, *btcWallet, *btcChainName, *xseqRPCURL, *xseqWallet, *spendFee, *btcFeeRate)
+			}()
+			defer func() { <-payLocks }()
 		}
 		resumeCrossSessions(*xstateDir, *btcRPCURL, *btcWallet, *btcChainName, *xseqRPCURL, *xseqWallet, *spendFee, *btcFeeRate, *lnSocket)
 		return
@@ -427,6 +441,8 @@ func main() {
 			minBTCConf: *minBTCConf, allowZeroConf: *allowZeroConf, spendFee: *spendFee, stateDir: *xstateDir,
 			btcFeeRate: *btcFeeRate,
 			requote:    *requote,
+			payLock: payLockConfig{bin: *payLockBin, service: *payLockService, tokenFile: *payLockTokenFile,
+				margin: uint32(*payLockMargin), coins: *payLockCoins},
 		})
 		return
 	}
@@ -1049,26 +1065,6 @@ func buildCrossOffer(asset, side string, assetAmt, btcAmt, spendFee uint64, feeA
 	return o
 }
 
-// crossReRestRemainder decides how a settled cross fill re-rests, enforcing the
-// minimum-slice floor on the REMAINDER (the covenant CLOB's 'remainder == 0 OR
-// remainder >= min_fill'). Given the offer's base_amount, the base atoms actually
-// filled, and the offer's min_fill, it returns the remainder to re-rest and
-// whether to re-rest at all. reRest is false for a whole fill (nothing left) OR a
-// fill that would leave a sub-min_fill dust remainder — in both cases the caller
-// drops to a full fill (retire / -requote) rather than re-resting an order whose
-// only fills would strand sub-dust HTLC legs. A min_fill of 0 (unset) imposes no
-// remainder floor: any non-empty remainder re-rests.
-func crossReRestRemainder(base, filledSeq, minFill uint64) (remainder uint64, reRest bool) {
-	if filledSeq == 0 || filledSeq >= base {
-		return 0, false // whole fill (or nonsensical over-fill): nothing to re-rest
-	}
-	remainder = base - filledSeq
-	if minFill > 0 && remainder < minFill {
-		return remainder, false // sub-min_fill dust remainder: drop to a full fill
-	}
-	return remainder, true
-}
-
 // resumeCrossSessions finishes every non-terminal cross session persisted in
 // dir after a restart: it reconstructs the legs/keys from each <sid>.json and
 // re-enters the on-chain settle loop (claim on the taker's reveal, or refund
@@ -1559,6 +1555,7 @@ type crossMakerConfig struct {
 	stateDir      string
 	btcFeeRate    float64
 	requote       bool
+	payLock       payLockConfig
 }
 
 // runCrossMaker posts a cross-chain offer and serves forward lifts with the
@@ -1650,7 +1647,13 @@ func runCrossMaker(cfg crossMakerConfig) {
 		cfg.assetAmt, cfg.asset, cfg.btcAmt, cfg.btcDelta, cfg.seqDelta, cfg.minBTCConf)
 	fmt.Printf("  taker lifts with: seqob-cli xlift -offer-id %s -maker-pubkey %s\n", o.GetOfferId(), cfg.makerPubHex)
 
-	serveCross(ws, wsURL, o, cfg, btcChain, seqChain)
+	var payLock *paylock.Wallet
+	if cfg.payLock.enabled() {
+		if payLock, err = cfg.payLock.wallet(cfg.btcRPCURL, cfg.seqRPCURL, btcChain, seqChain, cfg.spendFee); err != nil {
+			fatal("payment lock: %v", err)
+		}
+	}
+	serveCross(ws, wsURL, o, cfg, btcChain, seqChain, payLock)
 }
 
 // crossWS holds the (re)dialable relay connection: cross sessions run for many
@@ -1709,18 +1712,18 @@ func (w *crossWS) redialLoop(wsURL string, o *seqobv1.Offer) {
 	}
 }
 
-// serveCross is the cross-mode event loop: each lift gets its own goroutine
-// running RunMakerForward; the loop routes sealed courier frames to the
-// session's inbox. Whole-HTLC discipline: ONE lift in flight at a time, and
-// the offer is cancelled after its first settlement (no fill accounting exists
-// for cross offers, so serving further lifts would oversell the signed size at
-// a stale price; restart the maker to re-quote).
+// serveCross is the cross-mode event loop: each lift gets its own goroutine, and the loop
+// routes sealed courier frames to the session's inbox. crossBook keeps what the offer still
+// holds. Any number of payment-lock lifts run at once, each on its own slice; hash-lock
+// lifts run one at a time, and the relay holds the offer for the one in flight.
 func serveCross(ws *crossWS, wsURL string, o *seqobv1.Offer, cfg crossMakerConfig,
-	btcChain *xchain.BitcoinChain, seqChain *xchain.Chain) {
+	btcChain *xchain.BitcoinChain, seqChain *xchain.Chain, payLock *paylock.Wallet) {
 	var mu sync.Mutex
 	inboxes := make(map[string]chan []byte)
-	inFlight := 0
+	inFlight := 0 // lifts that still need this process: a restart would end them badly
+	hashBusy := false
 	filled := false
+	book := newCrossBook(o, cfg, ws)
 	idle := func() bool { mu.Lock(); defer mu.Unlock(); return inFlight == 0 }
 	// The shutdown drain asks the loop that owns the value, not the log.
 	setBusyFn(func() int { mu.Lock(); defer mu.Unlock(); return inFlight })
@@ -1733,35 +1736,53 @@ func serveCross(ws *crossWS, wsURL string, o *seqobv1.Offer, cfg crossMakerConfi
 		}
 	}
 
+	// changed follows a trade that ended: with everything sold, the maker quotes the whole
+	// size again (-requote) or ends for its supervisor to quote afresh.
+	changed := func() {
+		if !book.done() {
+			return
+		}
+		if cfg.requote {
+			if _, err := btcChain.BlockCount(); err != nil {
+				fmt.Printf("requote: bitcoind unreachable before re-quote: %v\n", err)
+			}
+			if _, err := seqChain.BlockCount(); err != nil {
+				fmt.Printf("requote: sequentia node unreachable before re-quote: %v\n", err)
+			}
+			book.refill()
+			return
+		}
+		mu.Lock()
+		first := !filled
+		filled = true
+		mu.Unlock()
+		if first {
+			exitAfterFill(idle)
+		}
+	}
+
+	var payLocks *payLockServer
+	if payLock != nil {
+		payLocks = &payLockServer{w: payLock, dir: cfg.stateDir, book: book, changed: changed}
+		go payLocks.adopt(cfg.payLock.coins)
+	}
+
 	for {
 		conn := ws.current()
 		_, data, err := conn.ReadMessage()
 		if err != nil {
 			mu.Lock()
 			done := filled && inFlight == 0
-			resubmit := o
-			if filled {
-				resubmit = nil // never re-advertise a filled offer
-			}
 			mu.Unlock()
 			if done {
 				fmt.Println("offer filled and no lift in flight; exiting (restart to re-quote)")
 				return
 			}
-			// The relay EVICTS a maker's offers when its WS drops (an offline maker can't
-			// co-sign — ws.go closeConn -> RemoveByMaker), so on reconnect we must re-post.
-			// Refresh the offer's created/expiry window + re-sign FIRST: otherwise the relay
-			// rejects the stale copy as "invalid offer: offer already expired" and the offer
-			// never comes back — the cross book stays empty until a manual fleet restart (the
-			// fragility a relay restart exposes). Refreshing revives an expired offer and is a
-			// harmless expiry-extension for a still-valid one.
-			if resubmit != nil {
-				if e := refreshOfferForRequote(resubmit, cfg.expiry, cfg.makerKey); e != nil {
-					fmt.Printf("reconnect: re-sign offer failed: %v (relay may reject re-post)\n", e)
-				}
-			}
 			fmt.Printf("ws read error: %v; reconnecting (in-flight settlements continue on-chain)\n", err)
-			ws.redialLoop(wsURL, resubmit)
+			ws.redialLoop(wsURL, nil)
+			// The relay EVICTS a maker's offers when its WS drops, and refuses a copy whose
+			// expiry passed meanwhile: what is left is signed again and posted.
+			book.again()
 
 			// RE-ATTACH EVERY IN-FLIGHT SESSION, or the courier goes silent forever.
 			//
@@ -1809,10 +1830,13 @@ func serveCross(ws *crossWS, wsURL string, o *seqobv1.Offer, cfg crossMakerConfi
 				continue
 			}
 			mu.Lock()
-			busy, done := inFlight > 0, filled
+			busy, done := payLocks == nil && hashBusy, filled
 			var in chan []byte
 			if !busy && !done {
 				inFlight++
+				if payLocks == nil {
+					hashBusy = true
+				}
 				in = make(chan []byte, 8)
 				inboxes[sid] = in
 			}
@@ -1825,230 +1849,87 @@ func serveCross(ws *crossWS, wsURL string, o *seqobv1.Offer, cfg crossMakerConfi
 				refuse(sid, cr, "busy", "another lift is in flight (whole-HTLC, one at a time)")
 				continue
 			}
-			if isDraining() {
+			var once sync.Once
+			release := func() { // this lift no longer needs the process
+				once.Do(func() {
+					mu.Lock()
+					inFlight--
+					delete(inboxes, sid)
+					mu.Unlock()
+					requoteExitIfPending(idle)
+				})
+			}
+			freeHash := func() { mu.Lock(); hashBusy = false; mu.Unlock() }
+			if refuseIfDraining(sid, cr, refuse) {
 				// Shutting down: take no NEW value, so the swaps we already hold can drain.
-				// An explicit refusal is retryable against another maker; silence is not.
-				refuse(sid, cr, "draining", "this maker is shutting down for a re-quote; retry on another offer")
-				mu.Lock()
-				inFlight--
-				delete(inboxes, sid)
-				mu.Unlock()
+				if payLocks == nil {
+					freeHash()
+				}
+				release()
 				continue
 			}
-			if lr.GetTakeAmount() > o.GetBaseAmount() {
-				fmt.Printf("lift %s: take %d > offer %d; the driver will reject the over-ask\n",
-					sid, lr.GetTakeAmount(), o.GetBaseAmount())
-			}
-			fmt.Printf("cross lift requested: session %s offer %s (take %d of %d)\n",
-				sid, lr.GetOfferId(), lr.GetTakeAmount(), o.GetBaseAmount())
-
-			// QUOTE THE SLICE THE TAKER ASKED FOR, not the whole offer.
-			//
-			// This offer advertises allow_partial with a min_fill, the relay forwards
-			// take_amount, and the post-fill path below already re-rests the remainder via
-			// ProportionalBtc/MinFillBase — but the HANDSHAKE still quoted the offer's whole
-			// OfferAmount/WantAmount. So a taker asking for 8% of a resting offer was told the
-			// price of 100% of it, and the bridge's bind check ("maker wants N sats, above the
-			// offered M — refuse") correctly killed the trade instantly. Partial support was
-			// built everywhere except the one place that names the price.
-			//
-			// Rounding is the maker's favour on both sides, matching the taker's mirrored
-			// arithmetic bit-for-bit (xswap.js proportionalBtcCeil / the Go helpers): CEIL when
-			// the TAKER pays the BTC (forward), FLOOR when the MAKER pays it (reverse). Both
-			// helpers return the whole amount exactly when take >= whole, so a whole-offer lift
-			// is byte-identical to before this change.
-			takeBase := lr.GetTakeAmount()
-			if takeBase == 0 || takeBase > o.GetBaseAmount() {
-				takeBase = o.GetBaseAmount()
-			}
-			if mf := o.GetMinFill(); mf > 0 && takeBase < mf {
-				// Below our own advertised minimum. Say so rather than quoting a slice we do not
-				// offer — a sub-min slice prices to a leg that cannot economically settle.
-				refuse(sid, cr, "below_min_fill",
-					fmt.Sprintf("take %d is below this offer's min_fill %d", takeBase, mf))
-				mu.Lock()
-				inFlight--
-				delete(inboxes, sid)
-				mu.Unlock()
-				continue
-			}
-			// SELL (forward): OfferAmount=asset given, WantAmount=BTC wanted, Base=asset.
-			// BUY (reverse):  OfferAmount=BTC given,   WantAmount=asset wanted, Base=asset.
-			// The SAME predicate the handshake below branches on (`reverse`), deliberately —
-			// deciding the rounding direction from a different field than the one that picks
-			// the handshake is how the two silently drift into disagreeing.
-			sliceReverse := o.GetCrossChain().GetDirection() == offer.DirAssetToBTC
-			sliceSeq := takeBase
-			var sliceBtc uint64
-			if sliceReverse {
-				sliceBtc = client.ProportionalBtcFloor(o.GetOfferAmount(), takeBase, o.GetBaseAmount())
-			} else {
-				sliceBtc = client.ProportionalBtc(o.GetWantAmount(), takeBase, o.GetBaseAmount())
-			}
-			if takeBase < o.GetBaseAmount() {
-				fmt.Printf("session %s: PARTIAL quote %d of %d atoms for %d sats (whole offer %d/%d)\n",
-					sid, takeBase, o.GetBaseAmount(), sliceBtc, o.GetOfferAmount(), o.GetWantAmount())
-			}
+			fmt.Printf("cross lift requested: session %s offer %s (take %d; %s)\n", sid, lr.GetOfferId(), lr.GetTakeAmount(), book)
 
 			send := func(sealed []byte) error {
 				return ws.write(&seqobv1.To{Msg: &seqobv1.To_SwapMsg{SwapMsg: &seqobv1.SwapMsg{SessionId: sid, Ciphertext: sealed}}})
 			}
 			logf := func(format string, args ...interface{}) { fmt.Printf("session "+sid+": "+format+"\n", args...) }
-			newOpsFromHash := func(hashH []byte) (client.XcOps, error) {
-				swp := xchain.NewSwapBitcoin(btcChain, seqChain, xchain.NewHashLockFromHash(hashH))
-				return &client.LiveXcOps{Swap: swp, BTC: btcChain, SEQ: seqChain}, nil
-			}
-			reverse := sliceReverse
 
-			go func(sid string, in chan []byte, reverse bool) {
-				settled := false
-				var settleTxid string
-				var filledSeq, filledBtc uint64
-				defer func() {
-					// Record the executed fill FIRST, before the partial-remainder re-rest or the
-					// requote/cancel mutate/remove the still-resting offer: the relay records the
-					// trade (price/size for the BTC pair's last_price + chart) at the ORIGINAL price
-					// and decrements by exactly filledSeq (the base atoms actually taken; a cross lift
-					// may be partial). Maker-signed + offer-keyed, so it lands with the session gone.
-					if settled {
-						reportSettledTrade(ws, o, cfg.makerKey, filledSeq, settleTxid)
-					}
-					// Cross legs are on-chain (no LN channel peers), so the pre-quote "reconnect" is a
-					// reachability ping of both backends.
-					reconnect := func() {
-						if _, err := btcChain.BlockCount(); err != nil {
-							fmt.Printf("requote: bitcoind unreachable before re-quote: %v\n", err)
-						}
-						if _, err := seqChain.BlockCount(); err != nil {
-							fmt.Printf("requote: sequentia node unreachable before re-quote: %v\n", err)
-						}
-					}
-					// Partial fill: the taker took only a slice, so reduce the offer to the remainder
-					// and re-quote (there is more to trade, regardless of -requote); requoteAfterFill
-					// re-signs + re-posts the shrunk offer. A whole fill keeps the old behaviour
-					// (-requote re-posts the whole; otherwise the offer is retired). The remainder is
-					// priced so the maker NEVER over-commits its offer's capital across a full sweep:
-					//   - forward (SELL, maker receives BTC): re-quote WantAmount at the offer's own
-					//     rate (ProportionalBtc, ceil) — the maker asks >= its rate on the remainder,
-					//     total received >= the offer, capped by the asset it actually gives.
-					//   - reverse (BUY, maker gives BTC): SUBTRACT the exact filled sats, so the sum of
-					//     partials commits at most the offer's original BTC (a proportional re-quote
-					//     would round each partial up and over-commit).
-					// Minimum-slice floor on the REMAINDER: mirror the covenant CLOB's
-					// 'remainder == 0 OR remainder >= min_fill'. crossReRestRemainder returns
-					// reRest=false for a whole fill OR a fill that would leave a sub-min_fill dust
-					// remainder — re-resting such a remainder would advertise an order only sub-dust
-					// partials could fill, so drop to a full fill (retire / -requote) instead.
-					remainAsset, canReRest := crossReRestRemainder(o.GetBaseAmount(), filledSeq, o.GetMinFill())
-					partial := settled && canReRest
-					if partial && reverse && filledBtc >= o.GetOfferAmount() {
-						// Defensive: a partial that somehow consumed the whole BTC budget leaves no
-						// capital to re-rest; treat it as a full fill (retire/-requote) rather than
-						// re-posting a 0-BTC offer.
-						partial = false
-					}
-					if partial {
-						mu.Lock()
-						if reverse {
-							// BUY offer: OfferAmount=BTC (given), WantAmount=asset (wanted), Base=asset.
-							o.OfferAmount = o.GetOfferAmount() - filledBtc
-							o.BaseAmount = remainAsset
-							o.WantAmount = remainAsset
-							// Re-derive min_fill for the shrunk BUY offer (price is ~unchanged, so this
-							// stays consistent and never exceeds the new base_amount).
-							o.MinFill = client.MinFillBase(o.GetOfferAmount(), remainAsset, cfg.spendFee)
-						} else {
-							// SELL offer: OfferAmount=asset (given), WantAmount=BTC (wanted), Base=asset.
-							// Price the remainder at the offer's OWN rate (ceil), not by subtracting the
-							// rounded filledBtc — that subtraction drifts and can zero the want on a
-							// low-priced offer. ProportionalBtc rounds up, so remainAsset>0 => want>=1.
-							o.WantAmount = client.ProportionalBtc(o.GetWantAmount(), remainAsset, o.GetBaseAmount())
-							o.BaseAmount = remainAsset
-							o.OfferAmount = remainAsset
-							// Re-derive min_fill for the shrunk SELL offer against its new BTC want.
-							o.MinFill = client.MinFillBase(o.GetWantAmount(), remainAsset, cfg.spendFee)
-						}
-						mu.Unlock()
-						fmt.Printf("session %s: PARTIAL fill (%d %s, %d sats); re-resting the remainder %d %s (offer %d, want %d)\n",
-							sid, filledSeq, o.GetPair().GetBaseAsset(), filledBtc, remainAsset,
-							o.GetPair().GetBaseAsset(), o.GetOfferAmount(), o.GetWantAmount())
-						requoteAfterFill(ws, wsURL, o, cfg.relay, cfg.makerKey, cfg.expiry, reconnect)
-					} else if settled && cfg.requote {
-						// -requote: re-post a fresh quote WHILE still holding the in-flight slot, so the
-						// serve loop refuses any racing lift as "busy" until the new offer is live.
-						requoteAfterFill(ws, wsURL, o, cfg.relay, cfg.makerKey, cfg.expiry, reconnect)
-					}
-					mu.Lock()
-					inFlight--
-					delete(inboxes, sid)
-					if settled && !partial && !cfg.requote {
-						filled = true
-					}
-					mu.Unlock()
-					if settled && !partial && !cfg.requote {
-						cancelOffer(cfg.relay, o, cfg.makerKey)
-						exitAfterFill(idle)
-					}
-					requoteExitIfPending(idle)
-				}()
-				if reverse {
-					// BUY: the maker holds the secret and funds the BTC leg first.
-					p := client.MakerReverseParams{
-						NewOps: func(secret []byte) (client.XcOps, error) {
-							swp := xchain.NewSwapBitcoin(btcChain, seqChain, xchain.NewHashLock(secret))
-							return &client.LiveXcOps{Swap: swp, BTC: btcChain, SEQ: seqChain}, nil
-						},
-						Crypter: cr, BtcTip: btcChain.BlockCount, SeqTip: seqChain.BlockCount,
-						AssetHex: o.GetPair().GetBaseAsset(), SeqAmount: sliceSeq, BtcAmount: sliceBtc,
-						BtcLocktimeDelta: cfg.btcDelta, SeqLocktimeDelta: cfg.seqDelta,
-						MinBTCConf: cfg.minBTCConf, AllowZeroConf: cfg.allowZeroConf, SpendFeeSats: cfg.spendFee, Log: logf,
-						OnUpdate: func(r *client.MakerReverseResult) { persistXSessionReverse(cfg.stateDir, sid, o.GetOfferId(), r) },
-					}
-					res, err := client.RunMakerReverse(p, in, send)
+			// THE SLICE THE TAKER ASKED FOR is what is quoted, reserved and settled, never the
+			// whole offer. 0 asks for all of it.
+			go func(take uint64) {
+				defer release()
+				if take == 0 {
+					take = book.remaining()
+				}
+				var courier <-chan []byte = in
+				if payLocks != nil {
+					first, req, err := client.ReadTermsRequest(cr, in, 25*time.Second)
 					if err != nil {
-						fmt.Printf("session %s: reverse cross lift ended: %v\n", sid, err)
-						if res != nil && res.BtcRefundTx != "" {
-							fmt.Printf("session %s: BTC leg refunded in %s\n", sid, res.BtcRefundTx)
-						}
+						logf("no terms request: %v", err)
+						book.rest()
 						return
 					}
-					settled = true
-					settleTxid = res.SeqClaimTxid
-					filledSeq, filledBtc = res.FilledSeq, res.FilledBtc
-					fmt.Printf("session %s: REVERSE CROSS SWAP SETTLED: bought %d %s for %d sats, claimed the asset in %s\n",
-						sid, res.FilledSeq, o.GetPair().GetBaseAsset(), res.FilledBtc, res.SeqClaimTxid)
-					return
-				}
-				// SELL (forward): the taker pays BTC and holds the secret.
-				p := client.MakerForwardParams{
-					NewOps: newOpsFromHash, Crypter: cr,
-					BtcTip: btcChain.BlockCount, SeqTip: seqChain.BlockCount,
-					AssetHex: o.GetPair().GetBaseAsset(), SeqAmount: sliceSeq, BtcAmount: sliceBtc,
-					BtcLocktimeDelta: cfg.btcDelta, SeqLocktimeDelta: cfg.seqDelta,
-					MinBTCConf: cfg.minBTCConf, AllowZeroConf: cfg.allowZeroConf, SpendFeeSats: cfg.spendFee, Log: logf,
-					OnUpdate: func(r *client.MakerForwardResult) { persistXSession(cfg.stateDir, sid, o.GetOfferId(), r) },
-				}
-				res, err := client.RunMakerForward(p, in, send)
-				if err != nil {
-					fmt.Printf("session %s: cross lift ended: %v\n", sid, err)
-					if res != nil && res.SeqRefundTx != "" {
-						fmt.Printf("session %s: SEQ leg refunded in %s\n", sid, res.SeqRefundTx)
+					if req.PayLock != nil {
+						handled, err := payLocks.serve(sid, take, client.PayLockParams{Crypter: cr, Asset: o.GetPair().GetBaseAsset(),
+							BtcTip: btcChain.BlockCount, Log: logf}, req, in, send,
+							func(code, msg string) { refuse(sid, cr, code, msg) }, release)
+						if err != nil {
+							logf("payment-lock lift ended: %v", err)
+						}
+						if handled {
+							return
+						}
+						logf("serving the hash lock")
 					}
+					mu.Lock()
+					taken := hashBusy
+					hashBusy = true
+					mu.Unlock()
+					if taken {
+						refuse(sid, cr, "busy", "another lift is in flight (whole-HTLC, one at a time)")
+						return
+					}
+					courier = client.Replay(first, in)
+				}
+				defer freeHash()
+				if err := book.take(take); err != nil {
+					code, msg := refusal(err)
+					logf("refused: %s", msg)
+					refuse(sid, cr, code, msg)
+					book.rest()
 					return
 				}
-				settled = true
-				settleTxid = res.BtcClaimTxid
-				filledSeq, filledBtc = res.FilledSeq, res.FilledBtc
-				fmt.Printf("session %s: CROSS SWAP SETTLED: sold %d %s for %d sats, taker claimed the asset, BTC claimed in %s\n",
-					sid, res.FilledSeq, o.GetPair().GetBaseAsset(), res.FilledBtc, res.BtcClaimTxid)
-			}(sid, in, reverse)
+				serveHashLock(sid, take, cfg, book, cr, courier, send, logf, btcChain, seqChain)
+				changed()
+			}(lr.GetTakeAmount())
 
 		case from.GetSwapMsg() != nil:
 			sm := from.GetSwapMsg()
 			mu.Lock()
 			in := inboxes[sm.GetSessionId()]
-			mu.Unlock()
 			if in == nil {
+				mu.Unlock()
 				fmt.Printf("session %s: swap_msg without a live cross session; ignoring\n", sm.GetSessionId())
 				continue
 			}
@@ -2057,6 +1938,7 @@ func serveCross(ws *crossWS, wsURL string, o *seqobv1.Offer, cfg crossMakerConfi
 			default:
 				fmt.Printf("session %s: inbox full; dropping frame\n", sm.GetSessionId())
 			}
+			mu.Unlock()
 
 		case from.GetOrderStatus() != nil:
 			st := from.GetOrderStatus()
@@ -2068,23 +1950,79 @@ func serveCross(ws *crossWS, wsURL string, o *seqobv1.Offer, cfg crossMakerConfi
 			fmt.Printf("relay error %d: %s\n", e.GetCode(), e.GetMessage())
 			// THE TAKER IS GONE — FREE THE SLOT NOW, DON'T WAIT OUT THE DEADLINE.
 			//
-			// This maker serves ONE lift at a time and holds that slot for the whole driver run. When a
-			// taker abandons a lift (the wallet gives up on terms after 30s; this driver's own
-			// TermsRequest deadline is 2 minutes) the relay answers our next frame with 409 "the taker
-			// is not attached to session <id>" — and we used to print it and keep waiting, refusing
-			// every other taker with "busy" for the remainder. A handful of abandoned takes wedged the
-			// whole fleet that way, which is exactly how it looked from the wallet: every offer
-			// answering "busy — another lift is in flight".
-			//
-			// Closing that session's inbox makes the driver's next receive return "session closed", so
-			// it unwinds through its normal error path and the deferred accounting frees the slot. No
-			// value is at risk: an abandoned lift is pre-lock by construction — the taker never funded.
+			// When a taker abandons a lift the relay answers our next frame with 409 "the taker
+			// is not attached to session <id>". Closing that session's inbox makes the driver's
+			// next receive return "session closed", so it unwinds through its normal error path
+			// and its slice is offered again. No value is at risk: an abandoned lift is pre-lock
+			// by construction, and a payment lock already sent needs no courier.
 			releaseDetachedSession(e, &mu, inboxes)
+			if strings.Contains(e.GetMessage(), "rate limit") {
+				time.AfterFunc(15*time.Second, book.rest) // the relay still shows the size before
+			}
 			if offerRejected(e.GetCode(), e.GetMessage()) {
 				requoteExitIfIdle("relay rejected our offer ("+e.GetMessage()+")", idle)
 			}
 		}
 	}
+}
+
+// serveHashLock runs one hash-locked lift on a slice already reserved, and settles the book.
+func serveHashLock(sid string, take uint64, cfg crossMakerConfig, book *crossBook, cr *client.Crypter, courier <-chan []byte,
+	send client.XcSend, logf func(string, ...interface{}), btcChain *xchain.BitcoinChain, seqChain *xchain.Chain) {
+	offerID, asset := book.o.GetOfferId(), book.o.GetPair().GetBaseAsset()
+	// Rounding is the maker's favour on both sides, matching the taker's mirrored arithmetic
+	// bit-for-bit (xswap.js proportionalBtcCeil / the Go helpers) against the offer that rests:
+	// CEIL when the TAKER pays the BTC (forward), FLOOR when the MAKER pays it (reverse).
+	sats := book.restingPrice(take)
+	if book.reverse {
+		// BUY: the maker holds the secret and funds the BTC leg first.
+		res, err := client.RunMakerReverse(client.MakerReverseParams{
+			NewOps: func(secret []byte) (client.XcOps, error) {
+				swp := xchain.NewSwapBitcoin(btcChain, seqChain, xchain.NewHashLock(secret))
+				return &client.LiveXcOps{Swap: swp, BTC: btcChain, SEQ: seqChain}, nil
+			},
+			Crypter: cr, BtcTip: btcChain.BlockCount, SeqTip: seqChain.BlockCount,
+			AssetHex: asset, SeqAmount: take, BtcAmount: sats,
+			BtcLocktimeDelta: cfg.btcDelta, SeqLocktimeDelta: cfg.seqDelta,
+			MinBTCConf: cfg.minBTCConf, AllowZeroConf: cfg.allowZeroConf, SpendFeeSats: cfg.spendFee, Log: logf,
+			OnUpdate: func(r *client.MakerReverseResult) { persistXSessionReverse(cfg.stateDir, sid, offerID, r) },
+		}, courier, send)
+		if err != nil {
+			logf("reverse cross lift ended: %v", err)
+			if res != nil && res.BtcRefundTx != "" {
+				logf("BTC leg refunded in %s", res.BtcRefundTx)
+			}
+			book.giveBack(take)
+			return
+		}
+		book.sell(take, res.FilledSeq, res.FilledBtc, res.SeqClaimTxid)
+		logf("REVERSE CROSS SWAP SETTLED: bought %d %s for %d sats, claimed the asset in %s; offer: %s",
+			res.FilledSeq, asset, res.FilledBtc, res.SeqClaimTxid, book)
+		return
+	}
+	// SELL (forward): the taker pays BTC and holds the secret.
+	res, err := client.RunMakerForward(client.MakerForwardParams{
+		NewOps: func(hashH []byte) (client.XcOps, error) {
+			swp := xchain.NewSwapBitcoin(btcChain, seqChain, xchain.NewHashLockFromHash(hashH))
+			return &client.LiveXcOps{Swap: swp, BTC: btcChain, SEQ: seqChain}, nil
+		},
+		Crypter: cr, BtcTip: btcChain.BlockCount, SeqTip: seqChain.BlockCount,
+		AssetHex: asset, SeqAmount: take, BtcAmount: sats,
+		BtcLocktimeDelta: cfg.btcDelta, SeqLocktimeDelta: cfg.seqDelta,
+		MinBTCConf: cfg.minBTCConf, AllowZeroConf: cfg.allowZeroConf, SpendFeeSats: cfg.spendFee, Log: logf,
+		OnUpdate: func(r *client.MakerForwardResult) { persistXSession(cfg.stateDir, sid, offerID, r) },
+	}, courier, send)
+	if err != nil {
+		logf("cross lift ended: %v", err)
+		if res != nil && res.SeqRefundTx != "" {
+			logf("SEQ leg refunded in %s", res.SeqRefundTx)
+		}
+		book.giveBack(take)
+		return
+	}
+	book.sell(take, res.FilledSeq, res.FilledBtc, res.BtcClaimTxid)
+	logf("CROSS SWAP SETTLED: sold %d %s for %d sats, taker claimed the asset, BTC claimed in %s; offer: %s",
+		res.FilledSeq, asset, res.FilledBtc, res.BtcClaimTxid, book)
 }
 
 // reattachSessions re-binds every in-flight courier session to a freshly dialled
@@ -2679,7 +2617,7 @@ func mustHexOrNil(h string) []byte {
 // this settled state after its swap-level confirmation gates hold), so a min_anchor_depth>0 offer
 // reaches FILLED; a later anchor orphan re-opens it (handled separately). Pure-LN offers carry
 // min_anchor_depth 0, so their fills finalize immediately. Best-effort: a send failure is logged.
-func reportSettledTrade(ws *crossWS, o *seqobv1.Offer, key *btcec.PrivateKey, fillBase uint64, settleTxid string) {
+func reportSettledTrade(ws relayWriter, o *seqobv1.Offer, key *btcec.PrivateKey, fillBase uint64, settleTxid string) {
 	if fillBase == 0 {
 		return
 	}

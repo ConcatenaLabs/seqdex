@@ -118,6 +118,9 @@ type XcMsg struct {
 	ExpiresAt int64                 `json:"expires_at,omitempty"` // dvp_signed: when the policy server stops accepting the trade
 	ExpirySig string                `json:"expiry_sig,omitempty"` // dvp_signed: the seller's signature of that expiry
 
+	// PayLock carries the payment-lock swap; see xdriver_paylock.go.
+	PayLock *XcPayLock `json:"pay_lock,omitempty"`
+
 	Preimage string `json:"preimage,omitempty"` // XcSecretRevealed
 	Code     string `json:"code,omitempty"`     // XcFail
 	Message  string `json:"message,omitempty"`  // XcFail
