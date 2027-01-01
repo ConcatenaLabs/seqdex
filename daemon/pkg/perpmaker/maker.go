@@ -540,6 +540,9 @@ func (l *ledger) free(o perpmath.Oracle) (*big.Int, error) {
 		if after.Cmp(before) < 0 {
 			before = after
 		}
+		if commitCap := add(u(f.quoteLimit), u(f.proposal.Reserved)); commitCap.Cmp(before) < 0 {
+			before = commitCap
+		}
 	}
 	return sub(before, u(l.reserved)), nil
 }
