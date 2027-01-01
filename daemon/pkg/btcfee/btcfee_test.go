@@ -216,6 +216,7 @@ func TestAdmissibilityBounds(t *testing.T) {
 		{"index overflow", func(tx *BatchTx) { tx.TxIndex = 1 << 24 }},
 		{"zero depth", func(tx *BatchTx) { tx.MerkleDepth = 0 }},
 		{"depth overflow", func(tx *BatchTx) { tx.MerkleDepth = 25 }},
+		{"index exceeds depth", func(tx *BatchTx) { tx.MerkleDepth = 1; tx.TxIndex = 2 }},
 		{"coinbase", func(tx *BatchTx) { tx.IsCoinbase = true }},
 		{"zero bytes", func(tx *BatchTx) { tx.StrippedBytes = 0 }},
 		{"forbidden bytes", func(tx *BatchTx) { tx.StrippedBytes = 64 }},

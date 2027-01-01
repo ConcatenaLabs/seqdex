@@ -58,6 +58,7 @@ func (l *Ledger) validate(tx BatchTx) (Decision, error) {
 	}
 	if tx.TxIndex == 0 || tx.TxIndex > MaxSPVTxIndex || tx.IsCoinbase ||
 		tx.MerkleDepth == 0 || tx.MerkleDepth > MaxSPVMerkleDepth ||
+		tx.TxIndex>>tx.MerkleDepth != 0 ||
 		tx.StrippedBytes == 0 || tx.StrippedBytes == ForbiddenSPVTxBytes || tx.StrippedBytes > MaxSPVTxBytes {
 		return Decision{}, errors.New("invalid SPV metadata")
 	}
