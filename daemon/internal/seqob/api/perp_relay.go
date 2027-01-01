@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"reflect"
 	"sort"
 	"strconv"
@@ -51,18 +52,75 @@ type relayBucket struct {
 }
 
 type relayLimiter struct {
-	mu      sync.Mutex
-	rate    float64
-	burst   float64
-	maxKeys int
-	clients map[string]relayBucket
+	mu        sync.Mutex
+	rate      float64
+	burst     float64
+	maxKeys   int
+	lastSweep time.Time
+	overflow  relayBucket
+	clients   map[string]relayBucket
 }
 
-func (l *relayLimiter) allow(addr string, now time.Time) bool {
-	key := addr
-	if host, _, err := net.SplitHostPort(addr); err == nil && host != "" {
-		key = host
+func bucketKey(raw string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+	if err != nil {
+		return raw
 	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 64).Masked().String()
+	}
+	return addr.String()
+}
+
+// relayClientKey resolves the rate-limit key without trusting spoofed headers
+// from directly connected peers. X-Forwarded-For is consulted only when the
+// immediate peer is loopback (local reverse proxy), taking the rightmost
+// non-loopback address. IPv6 clients are collapsed to /64.
+func relayClientKey(r *http.Request) string {
+	host := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && h != "" {
+		host = h
+	}
+	peer, err := netip.ParseAddr(strings.TrimSpace(host))
+	if err != nil {
+		return host
+	}
+	peer = peer.Unmap()
+	if peer.IsLoopback() {
+		parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			cand, err := netip.ParseAddr(strings.TrimSpace(parts[i]))
+			if err != nil {
+				continue
+			}
+			cand = cand.Unmap()
+			if !cand.IsLoopback() {
+				return bucketKey(cand.String())
+			}
+		}
+	}
+	return bucketKey(peer.String())
+}
+
+func (l *relayLimiter) take(b relayBucket, now time.Time) (relayBucket, bool) {
+	if b.last.IsZero() {
+		b = relayBucket{tokens: l.burst, last: now}
+	} else if dt := now.Sub(b.last).Seconds(); dt > 0 {
+		b.tokens += dt * l.rate
+		if b.tokens > l.burst {
+			b.tokens = l.burst
+		}
+		b.last = now
+	}
+	if b.tokens < 1 {
+		return b, false
+	}
+	b.tokens--
+	return b, true
+}
+
+func (l *relayLimiter) allow(key string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.clients == nil {
@@ -71,33 +129,25 @@ func (l *relayLimiter) allow(addr string, now time.Time) bool {
 	b, ok := l.clients[key]
 	if !ok {
 		if len(l.clients) >= l.maxKeys {
-			cutoff := now.Add(-time.Duration(l.burst/l.rate+1) * time.Second)
-			for k, v := range l.clients {
-				if v.last.Before(cutoff) {
-					delete(l.clients, k)
+			if l.lastSweep.IsZero() || now.Sub(l.lastSweep) >= time.Second {
+				l.lastSweep = now
+				cutoff := now.Add(-time.Duration(l.burst/l.rate+1) * time.Second)
+				for k, v := range l.clients {
+					if v.last.Before(cutoff) {
+						delete(l.clients, k)
+					}
 				}
 			}
 			if len(l.clients) >= l.maxKeys {
-				return false
+				next, allowed := l.take(l.overflow, now)
+				l.overflow = next
+				return allowed
 			}
 		}
-		b = relayBucket{tokens: l.burst, last: now}
-	} else {
-		if dt := now.Sub(b.last).Seconds(); dt > 0 {
-			b.tokens += dt * l.rate
-			if b.tokens > l.burst {
-				b.tokens = l.burst
-			}
-		}
-		b.last = now
 	}
-	if b.tokens < 1 {
-		l.clients[key] = b
-		return false
-	}
-	b.tokens--
-	l.clients[key] = b
-	return true
+	next, allowed := l.take(b, now)
+	l.clients[key] = next
+	return allowed
 }
 
 // perpRelay stores validated offers, quotes, and lock notices in memory.
@@ -181,10 +231,6 @@ func (s *Server) SetRelayView(v RelayView) error {
 		return err
 	}
 	for out := range p.notices {
-		if ev, ok := evidence[out]; ok && !ev.Unspent {
-			delete(p.notices, out)
-			continue
-		}
 		if !p.locks.Open(out) {
 			delete(p.notices, out)
 		}
@@ -231,7 +277,7 @@ func (s *Server) relayPost(w http.ResponseWriter, r *http.Request, dst interface
 		httpErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return false
 	}
-	if !s.relay.limiter.allow(r.RemoteAddr, s.now()) {
+	if !s.relay.limiter.allow(relayClientKey(r), s.now()) {
 		httpErr(w, http.StatusTooManyRequests, "rate limit exceeded")
 		return false
 	}
@@ -508,7 +554,10 @@ func (p *perpRelay) openLocks(now uint64) ([]griefing.LockNotice, error) {
 		return nil, errViewUnavailable
 	}
 	out := make([]griefing.LockNotice, 0, len(p.notices))
-	for _, n := range p.notices {
+	for outpoint, n := range p.notices {
+		if ev, ok := p.evidence[outpoint]; ok && !ev.Unspent {
+			continue
+		}
 		out = append(out, n)
 	}
 	p.mu.RUnlock()

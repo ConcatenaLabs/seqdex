@@ -477,7 +477,8 @@ func TestRelayViewRequired(t *testing.T) {
 	s = relayServer(t, &v)
 	h = s.Handler()
 	relayHTTP(t, h, "POST", locksURL, n, 200, nil)
-	// Spent evidence removes the notice from GET /v1/locks while keeping LockBook intact.
+	// Spent evidence hides the notice from GET /v1/locks without dropping it from LockBook;
+	// if a reorg restores Unspent: true, the notice reappears cleanly.
 	spent := v
 	eSpent := e
 	eSpent.Unspent = false
@@ -489,6 +490,13 @@ func TestRelayViewRequired(t *testing.T) {
 	relayHTTP(t, h, "GET", locksURL, nil, 200, &gotLocks)
 	if len(gotLocks.Locks) != 0 {
 		t.Fatalf("spent notice still advertised: %+v", gotLocks.Locks)
+	}
+	if err := s.SetRelayView(v); err != nil {
+		t.Fatal(err)
+	}
+	relayHTTP(t, h, "GET", locksURL, nil, 200, &gotLocks)
+	if len(gotLocks.Locks) != 1 {
+		t.Fatalf("reorg-restored notice missing: %+v", gotLocks.Locks)
 	}
 	v.Genesis = strings.Repeat("0", 64)
 	if err := s.SetRelayView(v); err != relaymesh.ErrWrongGenesis {
@@ -505,20 +513,53 @@ func TestRelayViewRequired(t *testing.T) {
 }
 
 func TestRelayRateLimit(t *testing.T) {
-	v := relayView()
-	s := relayServer(t, &v)
-	s.relay.limiter = relayLimiter{rate: 1, burst: 2, maxKeys: 2}
-	h := s.Handler()
-	o := makerOffer(t, key(t))
-	for i := 0; i < 2; i++ {
-		relayHTTP(t, h, "POST", makersURL, o, func() int {
-			if i == 0 {
-				return 200
-			}
-			return 409
-		}(), nil)
+	now := time.Unix(relayTime, 0)
+	l := relayLimiter{rate: 1, burst: 2, maxKeys: 2}
+	if !l.allow("198.51.100.1", now) || !l.allow("198.51.100.1", now) || l.allow("198.51.100.1", now) {
+		t.Fatal("primary client bucket did not enforce burst 2")
 	}
-	relayHTTP(t, h, "POST", makersURL, o, 429, nil)
+	if !l.allow("198.51.100.1", now.Add(time.Second)) {
+		t.Fatal("refill did not restore a token after 1s")
+	}
+	if !l.allow("198.51.100.2", now) || !l.allow("198.51.100.2", now) {
+		t.Fatal("independent client was blocked by another client")
+	}
+	// Overflow bucket allows unseen clients up to overflow burst rather than locking everyone out.
+	if !l.allow("198.51.100.3", now) || !l.allow("198.51.100.4", now) || l.allow("198.51.100.5", now) {
+		t.Fatal("overflow bucket did not allow bounded unseen clients")
+	}
+	// Stale eviction clears expired entries after refill window.
+	if !l.allow("198.51.100.9", now.Add(10*time.Second)) {
+		t.Fatal("stale eviction did not reclaim space")
+	}
+	// Loopback reverse proxy honors rightmost non-loopback X-Forwarded-For; direct peer ignores it.
+	reqProxy := func(xff string) *http.Request {
+		req, _ := http.NewRequest("POST", makersURL, nil)
+		req.RemoteAddr = "127.0.0.1:4000"
+		req.Header.Set("X-Forwarded-For", xff)
+		return req
+	}
+	if got := relayClientKey(reqProxy("192.0.2.1, 198.51.100.10, 127.0.0.1")); got != "198.51.100.10" {
+		t.Fatalf("proxy rightmost client key: %q", got)
+	}
+	if got := relayClientKey(reqProxy("2001:db8:abcd:1234::1")); got != relayClientKey(reqProxy("2001:db8:abcd:1234::99")) {
+		t.Fatal("IPv6 /64 addresses did not collapse to one bucket")
+	}
+	direct, _ := http.NewRequest("POST", makersURL, nil)
+	direct.RemoteAddr = "203.0.113.5:9000"
+	direct.Header.Set("X-Forwarded-For", "198.51.100.77")
+	if got := relayClientKey(direct); got != "203.0.113.5" {
+		t.Fatalf("direct peer spoofed X-Forwarded-For: %q", got)
+	}
+	// Every POST route enforces 429 once its bucket is drained.
+	for _, path := range []string{makersURL, quotesURL, crossURL, locksURL, syncURL} {
+		v := relayView()
+		s := relayServer(t, &v)
+		s.relay.limiter = relayLimiter{rate: 1, burst: 1, maxKeys: 4}
+		h := s.Handler()
+		relayHTTP(t, h, "POST", path, []byte("{}"), 400, nil)
+		relayHTTP(t, h, "POST", path, []byte("{}"), 429, nil)
+	}
 }
 
 func TestRelaySync(t *testing.T) {
