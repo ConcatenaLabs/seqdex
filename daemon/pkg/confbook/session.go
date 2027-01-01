@@ -197,7 +197,9 @@ func NewSession(q Quote, r SwapRequest) (*Session, error) {
 		} else if p.Value == 0 || p.Taker && p.Asset == q.FeeCredit {
 			return nil, ErrOutputs
 		}
-		if balances[p.Asset] < p.Value {
+		// Even an empty output needs an input of its asset for a surjection proof.
+		avail, ok := balances[p.Asset]
+		if !ok || avail < p.Value {
 			return nil, ErrBalance
 		}
 		balances[p.Asset] -= p.Value

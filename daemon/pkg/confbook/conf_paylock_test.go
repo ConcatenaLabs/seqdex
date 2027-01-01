@@ -170,6 +170,27 @@ func TestPayLockReusedCarrierGenerator(t *testing.T) {
 	check(t, VerifyPayLockTerms(p), ErrCarrier)
 }
 
+func TestPayLockCarrierAsset(t *testing.T) {
+	for name, tc := range map[string]struct {
+		asset AssetID
+		want  error
+	}{
+		"lock":    {AssetID{3}, nil},
+		"credit":  {AssetID{4}, nil},
+		"funding": {AssetID{5}, nil},
+		"phantom": {AssetID{9}, ErrCarrier},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for i := 0; i < 3; i++ {
+				p := payLock(t)
+				e := &[][]LadderEntry{p.Claim, p.Refund, p.EmergencyRefund}[i][0]
+				e.Outputs[2].Coin = committed(t, Amount{Asset: tc.asset}, *e.CarrierOpening)
+				check(t, VerifyPayLockTerms(p), tc.want)
+			}
+		})
+	}
+}
+
 func TestFullWidthRate(t *testing.T) {
 	const max = ^uint64(0)
 	if !higherRate(max, max-1, max-1, max) || higherRate(max-1, max, max, max-1) || higherRate(max, max, max-1, max-1) {

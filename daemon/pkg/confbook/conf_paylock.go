@@ -137,6 +137,10 @@ func (t PayLockTerms) checkEntry(e LadderEntry, recipient, escrow []byte) (uint6
 		return 0, ErrCredit
 	}
 	carrier := out[2]
+	// Even at zero value, a surjection proof needs an input of the carrier's asset.
+	if carrier.Asset != t.Lock.Asset && carrier.Asset != credit.Asset && carrier.Asset != in[2].Asset {
+		return 0, ErrCarrier
+	}
 	// A surjection proof needs a fresh carrier generator even at zero value.
 	if carrier.Supervised || carrier.Value != 0 || !carrier.confidential() ||
 		carrier.AssetGenerator == t.Lock.AssetGenerator || !IsDataFreeBurn(carrier.Script, carrier.Nonce) {

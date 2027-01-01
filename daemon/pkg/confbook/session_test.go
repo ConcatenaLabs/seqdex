@@ -186,6 +186,7 @@ func TestRequestRejections(t *testing.T) {
 		"overspend":          {ErrBalance, func(q *Quote, r *SwapRequest) { r.Outputs[3].Value++ }},
 		"underpay":           {ErrBalance, func(q *Quote, r *SwapRequest) { r.Outputs[3].Value-- }},
 		"asset substitution": {ErrBalance, func(q *Quote, r *SwapRequest) { r.Outputs[3].Asset = q.QuoteAsset }},
+		"phantom carrier":    {ErrBalance, func(q *Quote, r *SwapRequest) { r.Outputs[4].Asset = AssetID{9} }},
 		"overflow": {ErrBalance, func(q *Quote, r *SwapRequest) {
 			i := r.Inputs[3]
 			i.Value = ^uint64(0)
