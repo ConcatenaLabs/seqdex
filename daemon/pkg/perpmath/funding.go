@@ -214,7 +214,7 @@ func (a Anchor) Step(id int, last Feed, now Minute) (Feed, int64, error) {
 	prev := clamp(a.Seconds, 0, RollSeconds)
 	freeze := func(halted bool) (Feed, int64, error) {
 		last.Open, last.Halted = now.Open, halted
-		last.Funding = new(big.Int).Set(last.Funding)
+		last.Funding = new(big.Int).Set(a.Funding)
 		return last, prev, nil
 	}
 	if !now.Open || now.Halted {
@@ -235,6 +235,9 @@ func (a Anchor) Step(id int, last Feed, now Minute) (Feed, int64, error) {
 		}
 		if s != prev {
 			roll, err = a.Futures.RollDelta(a.Premium, prev, s)
+			if err == ErrHalted {
+				return freeze(true)
+			}
 			if err != nil {
 				return Feed{}, 0, err
 			}

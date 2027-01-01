@@ -122,14 +122,16 @@ func (v Vault) ApplyFills(s VaultState, o Oracle, step Step) (VaultState, error)
 	if err != nil {
 		return VaultState{}, err
 	}
-	if increases && r.Available.Sign() < 0 {
-		return VaultState{}, errors.New("insufficient initial margin")
-	}
-	if r.RawCollateral.Cmp(mul(u(v.LiquidationBond), i(10*v.SettleScale))) > 0 {
-		return VaultState{}, errors.New("liquidation bond cap exceeded")
-	}
-	if mul(r.TotalPnL, i(5)).Cmp(mul(u(next.Reserve), i(4*v.SettleScale))) > 0 {
-		return VaultState{}, errors.New("clearing reserve cap exceeded")
+	if increases {
+		if r.Available.Sign() < 0 {
+			return VaultState{}, errors.New("insufficient initial margin")
+		}
+		if r.RawCollateral.Cmp(mul(u(v.LiquidationBond), i(10*v.SettleScale))) > 0 {
+			return VaultState{}, errors.New("liquidation bond cap exceeded")
+		}
+		if mul(r.TotalPnL, i(5)).Cmp(mul(u(next.Reserve), i(4*v.SettleScale))) > 0 {
+			return VaultState{}, errors.New("clearing reserve cap exceeded")
+		}
 	}
 	return next, nil
 }

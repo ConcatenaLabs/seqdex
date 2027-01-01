@@ -189,7 +189,9 @@ func match(base, btc []Level, scale int64, round func(*big.Int, *big.Int) *big.I
 			depth = b
 		}
 		price := round(mul(i(base[0].Price), i(USD)), i(btc[0].Price))
-		quotes = append(quotes, Quote{price, new(big.Rat).SetFrac(depth, i(USD))})
+		if price.Sign() > 0 {
+			quotes = append(quotes, Quote{price, new(big.Rat).SetFrac(depth, i(USD))})
+		}
 		a, b = sub(a, depth), sub(b, depth)
 		if a.Sign() == 0 {
 			base = base[1:]

@@ -63,7 +63,7 @@ func (v Vault) Validate(s VaultState) error {
 		if _, err := Lookup(a.MarketID); err != nil {
 			return err
 		}
-		if a.Balance != s.Aux[j].Balance || a.InitialBPS < 0 || a.InitialBPS > bps || a.MaintenanceBPS < 0 || a.MaintenanceBPS > bps {
+		if a.Balance != s.Aux[j].Balance || a.InitialBPS < 0 || a.InitialBPS > bps || a.MaintenanceBPS < 0 || a.MaintenanceBPS > bps || a.InitialBPS > a.MaintenanceBPS {
 			return errors.New("invalid collateral weights or balance")
 		}
 		total += a.Balance

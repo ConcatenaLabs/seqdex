@@ -240,8 +240,9 @@ func TestCertifiedStepAndFreeze(t *testing.T) {
 		if s != a.Seconds || got.Mark != last.Mark || got.TWAP != last.TWAP || got.Open != m.Open || got.Halted != m.Open {
 			t.Fatal(got, s)
 		}
-		equal(t, got.Funding, 1000)
+		equal(t, got.Funding, -123)
 		got.Funding.SetInt64(42)
+		equal(t, a.Funding, -123)
 		equal(t, last.Funding, 1000)
 	}
 	last.Open = false
@@ -896,5 +897,67 @@ func TestRandomAtomicIsolation(t *testing.T) {
 		if before != after {
 			t.Fatal(k, "input changed")
 		}
+	}
+}
+
+func TestReviewFixRegressions(t *testing.T) {
+	// M1: pure risk-reducing closes bypass liquidation-bond and clearing-reserve caps.
+	v, s, o := fixture()
+	s.Positions = []Position{{1, USD, 3000 * USD, i(0)}}
+	s.RealizedPnL = 8_000_000_000_000 + 1
+	_, err := v.ApplyFills(s, o, Step{s.Time, 0, []Fill{{1, -USD, 3000 * USD, Maker}}})
+	ok(t, err)
+	_, err = v.ApplyFills(s, o, Step{s.Time, 0, []Fill{{1, USD, 3000 * USD, Maker}}})
+	reject(t, err)
+
+	v, s, o = fixture()
+	s.Positions = []Position{{1, USD, 3000 * USD, i(0)}}
+	v.LiquidationBond--
+	_, err = v.ApplyFills(s, o, Step{s.Time, 0, []Fill{{1, -USD, 3000 * USD, Maker}}})
+	ok(t, err)
+	_, err = v.ApplyFills(s, o, Step{s.Time, 0, []Fill{{1, USD, 3000 * USD, Maker}}})
+	reject(t, err)
+
+	// RollDelta ErrHalted freezes at anchor funding/seconds instead of erroring.
+	haltedAnchor := Anchor{i(-123), Futures{FuturesFloor, 7200000525}, 1400000, 431940}
+	last := Feed{7300800481, 7300800400, i(1000), true, false}
+	now := Minute{Premium: 1400000, TWAP: 7300800500, Seconds: 432100, Futures: Futures{7199634005, 7200000525}, Open: true, Certified: true}
+	got, sec, err := haltedAnchor.Step(22, last, now)
+	ok(t, err)
+	if sec != 431940 || !got.Halted || got.Mark != last.Mark {
+		t.Fatal(got, sec)
+	}
+	equal(t, got.Funding, -123)
+
+	// L1: InitialBPS > MaintenanceBPS is rejected.
+	v, s, _ = fixture()
+	v.Aux = []Collateral{{3, 1, 5000, 4000}}
+	s.Aux = []Auxiliary{{1, USD}}
+	reject(t, v.Validate(s))
+
+	// L2: BIP-65 height-domain upper bound (< 500,000,000).
+	v, s, _ = fixture()
+	s.MinHeight = 500_000_000
+	reject(t, v.Validate(s))
+	s.MinHeight = 0
+	p := PledgeStatic{
+		Registered: true,
+		Satoshis:   50_000,
+		MinBond:    uint64(100 * USD / v.SettleScale),
+		FundHeight: 500_000_000 - 4320,
+		Longstop:   500_000_000,
+	}
+	s.Pledge, v.Pledge = p, p
+	s.ReleaseBond = p.MinBond
+	s.Trader -= p.MinBond
+	reject(t, v.Validate(s))
+
+	// L5: implied bids that floor to zero satoshis are omitted.
+	base := Book{Bids: []Level{{1, USD}}}
+	btc := Book{Asks: []Level{{2 * USD, USD}}}
+	cb, err := ImpliedBook(1, base, btc)
+	ok(t, err)
+	if len(cb.Bids) != 0 {
+		t.Fatalf("expected zero-sat bid dropped, got %+v", cb.Bids)
 	}
 }

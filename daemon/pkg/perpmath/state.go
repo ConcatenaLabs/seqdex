@@ -76,8 +76,8 @@ func (s VaultState) clone() VaultState {
 }
 
 func (s VaultState) validate() error {
-	if s.Time < 500_000_000 || s.RealizedPnL < -MaxRealized || s.RealizedPnL > MaxRealized {
-		return errors.New("invalid state time or realized PnL")
+	if s.Time < 500_000_000 || s.MinHeight >= 500_000_000 || s.RealizedPnL < -MaxRealized || s.RealizedPnL > MaxRealized {
+		return errors.New("invalid state time, height or realized PnL")
 	}
 	if len(s.Positions) > MaxPositions || len(s.Aux) > 2 {
 		return errors.New("too many positions or collateral assets")
@@ -104,6 +104,7 @@ func (s VaultState) validate() error {
 			return errors.New("unexpected pledge data")
 		}
 	} else if p.Satoshis < 50_000 || len(p.ClearingScript) > 34 || p.MinBond == 0 || s.ReleaseBond < p.MinBond ||
+		p.FundHeight >= 500_000_000 || p.Longstop >= 500_000_000 ||
 		p.Longstop < p.FundHeight || p.Longstop-p.FundHeight < 4320 || p.Longstop-p.FundHeight > 4608 {
 		return errors.New("invalid pledge")
 	}
