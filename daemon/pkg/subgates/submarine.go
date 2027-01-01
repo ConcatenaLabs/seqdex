@@ -45,6 +45,7 @@ const (
 	ErrHeightOverflow     Rejection = "block height exceeds uint32"
 	ErrIncomingTooShort   Rejection = "incoming expiry too early"
 	ErrRefundTooEarly     Rejection = "insufficient time before refund"
+	ErrRefundLockDomain   Rejection = "refund locktime is not a block height"
 )
 
 // FinalitySnapshot describes a single view of the transaction and both tips.
@@ -153,14 +154,14 @@ func ShouldSettleReverseBTCLate(s FinalitySnapshot, eIn uint32, p Params) bool {
 	return inSettlementWindow(s.BTCTip, eIn, p.BTCSettle, uint64(p.DAnchor)-depth)
 }
 
-// inSettlementWindow checks settle <= expiry - tip < settle + wait.
+// inSettlementWindow checks 0 <= expiry - tip < settle + wait so shallow
+// settlement stays enabled even if remaining margin drops below settle.
 // The callers bound wait by a uint32 block count.
 func inSettlementWindow(tip, expiry, settle uint32, wait uint64) bool {
 	if expiry < tip {
 		return false
 	}
-	remaining := uint64(expiry - tip)
-	return remaining >= uint64(settle) && remaining < uint64(settle)+wait
+	return uint64(expiry-tip) < uint64(settle)+wait
 }
 
 // NormalBTCRefundFloor computes the earliest acceptable 0xe7 refund floor.
@@ -203,11 +204,15 @@ func ShouldSettleReverseSeqLate(s FinalitySnapshot, eSeqIn uint32, p Params) boo
 
 // CanTakerClaimReverseSeq applies the operational cutoff before OP_CLTV.
 func CanTakerClaimReverseSeq(seqTip, lSeqRefund uint32) bool {
-	return uint64(seqTip)+TakerClaimCutoffSeq <= uint64(lSeqRefund)
+	return lSeqRefund < lockTimeThreshold &&
+		uint64(seqTip)+TakerClaimCutoffSeq <= uint64(lSeqRefund)
 }
 
 // CheckNormalSeqRefund reserves the full SeqLN route and claim budgets.
 func CheckNormalSeqRefund(hSeqPayTip, lSeqRefund uint32, p Params) error {
+	if lSeqRefund >= lockTimeThreshold {
+		return ErrRefundLockDomain
+	}
 	min, err := addBlocks(hSeqPayTip, p.SeqRouteMax, p.SeqClaim)
 	if err != nil {
 		return err

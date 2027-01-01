@@ -256,17 +256,23 @@ func ValidateCancelLadder(ladder []CancelEntry, floorFee uint64, deadlineD uint3
 			return ErrCancelSize
 		case entry.FeeSat < floorFee || entry.FeeSat/entry.VSize < MinCancelFeerateSatPerVB:
 			return ErrFeeFloor
-		case i > 0 && !entry.higherRate(ladder[i-1]):
+		case i > 0 && (!entry.higherRate(ladder[i-1]) || entry.FeeSat <= ladder[i-1].FeeSat):
 			return ErrFeeOrder
 		}
 	}
 	return nil
 }
 
-// EmergencyLongstopHeight computes D + 288. Lock intake must also ensure
-// that the resulting height is in Bitcoin's height-based locktime domain.
+// EmergencyLongstopHeight computes D + 288 in Bitcoin's height-based locktime domain.
 func EmergencyLongstopHeight(deadlineD uint32) (uint32, error) {
-	return addBlocks(deadlineD, EmergencyLongstopOffset)
+	longstop, err := addBlocks(deadlineD, EmergencyLongstopOffset)
+	if err != nil {
+		return 0, err
+	}
+	if longstop >= lockTimeThreshold {
+		return 0, ErrRefundLockDomain
+	}
+	return longstop, nil
 }
 
 // ValidateCompletionFanout counts distinct non-empty endpoint identifiers.

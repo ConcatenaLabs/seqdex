@@ -97,7 +97,6 @@ func TestSubmarineDeadlines(t *testing.T) {
 	}{
 		{"reverse BTC", CheckReverseBTCIncoming, 56, 63, ErrIncomingTooShort},
 		{"reverse Seq", CheckReverseSeqIncoming, 360, 369, ErrIncomingTooShort},
-		{"normal Seq", CheckNormalSeqRefund, 1560, 1621, ErrRefundTooEarly},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, c := range []struct {
@@ -112,6 +111,20 @@ func TestSubmarineDeadlines(t *testing.T) {
 			}
 		})
 	}
+	t.Run("normal Seq", func(t *testing.T) {
+		for _, c := range []struct {
+			p      Params
+			offset uint32
+		}{{DefaultParams(), 1560}, {custom, 1621}} {
+			checkErr(t, CheckNormalSeqRefund(500, 500+c.offset-1, c.p), ErrRefundTooEarly)
+			checkErr(t, CheckNormalSeqRefund(500, 500+c.offset, c.p), nil)
+			checkErr(t, CheckNormalSeqRefund(500, 500+c.offset+1, c.p), nil)
+			checkErr(t, CheckNormalSeqRefund(499_999_999-c.offset, 499_999_999, c.p), nil)
+			checkErr(t, CheckNormalSeqRefund(500, 500_000_000, c.p), ErrRefundLockDomain)
+			checkErr(t, CheckNormalSeqRefund(500, 500_000_001, c.p), ErrRefundLockDomain)
+			checkErr(t, CheckNormalSeqRefund(max32-c.offset+1, 499_999_999, c.p), ErrHeightOverflow)
+		}
+	})
 	for _, c := range []struct {
 		p      Params
 		offset uint32
@@ -142,26 +155,33 @@ func TestOutgoingBTCPay(t *testing.T) {
 }
 
 func TestTakerClaimCutoffs(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		check  func(uint32, uint32) bool
-		cutoff uint32
-	}{
-		{"BTC", CanTakerClaimReverseBTC, 3},
-		{"Seq", CanTakerClaimReverseSeq, 30},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			for _, tip := range []uint32{0, 100, max32 - tc.cutoff} {
-				refund := tip + tc.cutoff
-				if !tc.check(tip, refund) || tc.check(tip+1, refund) || tc.check(tip, refund-1) {
-					t.Fatalf("cutoff failed at tip %d, refund %d", tip, refund)
-				}
+	t.Run("BTC", func(t *testing.T) {
+		for _, tip := range []uint32{0, 100, max32 - 3} {
+			refund := tip + 3
+			if !CanTakerClaimReverseBTC(tip, refund) || CanTakerClaimReverseBTC(tip+1, refund) || CanTakerClaimReverseBTC(tip, refund-1) {
+				t.Fatalf("cutoff failed at tip %d, refund %d", tip, refund)
 			}
-			if !tc.check(99, 100+tc.cutoff) || tc.check(max32, max32) {
-				t.Fatal("incorrect claim boundary")
+		}
+		if !CanTakerClaimReverseBTC(99, 103) || CanTakerClaimReverseBTC(max32, max32) {
+			t.Fatal("incorrect claim boundary")
+		}
+	})
+	t.Run("Seq", func(t *testing.T) {
+		for _, tip := range []uint32{0, 100, 499_999_999 - 30} {
+			refund := tip + 30
+			if !CanTakerClaimReverseSeq(tip, refund) || CanTakerClaimReverseSeq(tip+1, refund) || CanTakerClaimReverseSeq(tip, refund-1) {
+				t.Fatalf("cutoff failed at tip %d, refund %d", tip, refund)
 			}
-		})
-	}
+		}
+		if !CanTakerClaimReverseSeq(99, 130) || !CanTakerClaimReverseSeq(100, 499_999_999) {
+			t.Fatal("incorrect valid Seq claim boundary")
+		}
+		if CanTakerClaimReverseSeq(499_999_999-29, 499_999_999) ||
+			CanTakerClaimReverseSeq(100, 500_000_000) ||
+			CanTakerClaimReverseSeq(100, 500_000_001) {
+			t.Fatal("accepted invalid Seq refund locktime")
+		}
+	})
 }
 
 func TestLateSettlement(t *testing.T) {
@@ -169,11 +189,11 @@ func TestLateSettlement(t *testing.T) {
 		t.Run(fmt.Sprintf("depth_%d", depth), func(t *testing.T) {
 			p := DefaultParams()
 			s := snapshot(depth)
-			// Sweep both sides of each open and closed bound. At full
-			// depth the ordinary finality branch is independent of expiry.
+			// Sweep both sides of each open and closed bound. Shallow
+			// settlement stays monotonic even below the settle margin.
 			for remaining := uint32(0); remaining <= 100; remaining++ {
-				wantBTC := depth == 3 || remaining == 12 || depth == 1 && remaining == 13
-				wantSeq := depth == 3 || remaining >= 60 && remaining < 90
+				wantBTC := depth == 3 || remaining < 12+(3-depth)
+				wantSeq := depth == 3 || remaining < 60+30
 				gotBTC := ShouldSettleReverseBTCLate(s, s.BTCTip+remaining, p)
 				gotSeq := ShouldSettleReverseSeqLate(s, s.SeqTip+remaining, p)
 				if gotBTC != wantBTC || gotSeq != wantSeq {
@@ -417,12 +437,16 @@ func TestNewLockLag(t *testing.T) {
 }
 
 func TestEmergencyLongstop(t *testing.T) {
-	for _, d := range []uint32{0, 112, max32 - 288} {
+	for _, d := range []uint32{0, 112, 499_999_999 - 288} {
 		got, err := EmergencyLongstopHeight(d)
 		checkErr(t, err, nil)
 		if got != d+288 {
 			t.Errorf("deadline %d longstop %d", d, got)
 		}
+	}
+	for _, d := range []uint32{500_000_000 - 288, 500_000_000, max32 - 288} {
+		_, err := EmergencyLongstopHeight(d)
+		checkErr(t, err, ErrRefundLockDomain)
 	}
 	for _, d := range []uint32{max32 - 287, max32} {
 		_, err := EmergencyLongstopHeight(d)
@@ -479,6 +503,11 @@ func TestCancelLadder(t *testing.T) {
 			checkErr(t, ValidateCancelLadder([]CancelEntry{first, entry}, 250, 112), tc.want)
 		})
 	}
+	t.Run("higher rate lower absolute fee", func(t *testing.T) {
+		a := CancelEntry{FeeSat: 500, VSize: 200, LockTime: 110, HasP2A: true}
+		b := CancelEntry{FeeSat: 300, VSize: 100, LockTime: 110, HasP2A: true}
+		checkErr(t, ValidateCancelLadder([]CancelEntry{a, b}, 250, 112), ErrFeeOrder)
+	})
 }
 
 func TestLadderWideProducts(t *testing.T) {
