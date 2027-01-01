@@ -71,13 +71,24 @@ func clientConns(t *testing.T, port string) int {
 			}
 		}
 	}
-	// net/http can start a replacement dial before closing the old socket.
-	// Keep only sockets open across the non-atomic /proc scan.
-	n := 0
-	for inode := range socketInodes(t) {
-		if active[inode] {
-			n++
+	// net/http's persistConn.closeLocked calls decConnsPerHost before
+	// pc.conn.Close(). A replacement dial can therefore start before a closing
+	// socket disappears from /proc. Keep only sockets open across the scan, and
+	// if that count transiently exceeds rpcMaxConns, wait briefly for any
+	// preempted closeLocked goroutine to finish close(2) and recount.
+	countActive := func() int {
+		n := 0
+		for inode := range socketInodes(t) {
+			if active[inode] {
+				n++
+			}
 		}
+		return n
+	}
+	n := countActive()
+	if n > rpcMaxConns {
+		time.Sleep(50 * time.Millisecond)
+		n = countActive()
 	}
 	return n
 }
@@ -104,6 +115,14 @@ func TestRpcClientHoldsNoConnectionAfterATimeout(t *testing.T) {
 	defer close(release)
 
 	c := &rpcClient{serverAddr: srv.URL, httpClient: newHTTPClient(false, 1), timeout: 1}
+	tr, ok := c.httpClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("unexpected transport type %T", c.httpClient.Transport)
+	}
+	if tr.MaxConnsPerHost != rpcMaxConns || tr.MaxIdleConnsPerHost != rpcMaxConns {
+		t.Fatalf("transport limits MaxConnsPerHost=%d MaxIdleConnsPerHost=%d, want %d",
+			tr.MaxConnsPerHost, tr.MaxIdleConnsPerHost, rpcMaxConns)
+	}
 	u, err := url.Parse(srv.URL)
 	if err != nil {
 		t.Fatal(err)
