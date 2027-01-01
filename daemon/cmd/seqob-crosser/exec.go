@@ -64,7 +64,8 @@ type Caps struct {
 	MinBTCConf int
 	LegTimeout time.Duration
 
-	Finality        FinalityProvider // nil disables the pre-leg submarine check
+	// Finality must be safe for concurrent calls. A nil provider disables submarine finality checks.
+	Finality        FinalityProvider
 	SubmarineParams subgates.Params
 }
 

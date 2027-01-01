@@ -2,7 +2,9 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -83,17 +85,49 @@ func TestSubmarineEntryClocks(t *testing.T) {
 	}
 }
 
+func TestSubmarineEntryParamDepth(t *testing.T) {
+	in := SubmarineLegInput{
+		Family: FamSubmarine, Side: SideAsk, Snapshot: submarineSnapshot(5),
+		AnchorLockHeight: 100, IncomingExpiry: 200, Params: subgates.DefaultParams(),
+	}
+	in.Params.DAnchor = 6
+	if err := CheckSubmarineEntryGate(in); err != subgates.ErrAnchorTooShallow {
+		t.Errorf("configured depth 6: %v", err)
+	}
+	in.Params.DAnchor = 0
+	in.Snapshot = submarineSnapshot(2) // Invalid depth must take precedence over a shallow anchor.
+	if err := CheckSubmarineEntryGate(in); err != subgates.ErrZeroAnchorDepth {
+		t.Errorf("missing depth: %v", err)
+	}
+}
+
+func TestSubmarineEntryStaleRefundWithZeroDelta(t *testing.T) {
+	in := SubmarineLegInput{
+		Family: FamSubmarine, Side: SideBid, Snapshot: submarineSnapshot(5),
+		AnchorLockHeight: 100, RefundHeight: 260, RouteCLTVDelta: 0,
+	}
+	in.Snapshot.BTCTip = in.RefundHeight + 1
+	if err := CheckSubmarineEntryGate(in); err != subgates.ErrRefundTooEarly {
+		t.Fatalf("refund below tip: %v", err)
+	}
+}
+
 func TestSubmarineEntryOverrides(t *testing.T) {
 	in := SubmarineLegInput{
 		Family: FamSubmarine, Side: SideBid, Snapshot: submarineSnapshot(5),
-		AnchorLockHeight: 100, RefundHeight: 260, RouteCLTVDelta: 144,
+		AnchorLockHeight: 100, RefundHeight: 276, RouteCLTVDelta: 144,
 		MinAnchorDepth: 6, Params: subgates.DefaultParams(),
 	}
-	in.Params.BTCSettle++
 	if err := CheckSubmarineEntryGate(in); err != subgates.ErrAnchorTooShallow {
 		t.Fatalf("depth override: %v", err)
 	}
 	in.MinAnchorDepth = 5
+	// At tip 120 the default route margin fits exactly, above the refund floor.
+	in.Snapshot.BTCTip = 120
+	if err := CheckSubmarineEntryGate(in); err != nil {
+		t.Fatalf("default route margin: %v", err)
+	}
+	in.Params.BTCClaim++
 	if err := CheckSubmarineEntryGate(in); err != subgates.ErrRefundTooEarly {
 		t.Fatalf("route margin override: %v", err)
 	}
@@ -165,6 +199,39 @@ func TestCanClaimReverse(t *testing.T) {
 		if got := CanClaimReverse(tc.btc, 100, tc.refund); got != tc.want {
 			t.Errorf("BTC %t refund %d: got %t, want %t", tc.btc, tc.refund, got, tc.want)
 		}
+	}
+}
+
+func TestCrossingPreflightRejectsUnsafeSubmarineSecondLeg(t *testing.T) {
+	dir := t.TempDir()
+	bin, log := fakeCLI(t, dir)
+	ex := &Executor{Logf: noLog, Caps: Caps{
+		SeqobCli: bin, StateDir: dir, LegTimeout: 10 * time.Second,
+		Finality: func() (subgates.FinalitySnapshot, error) {
+			return submarineSnapshot(2), nil
+		},
+	}}
+	ask := norm(mkOffer(FamCross, SideAsk, tBase, "BTC", 100, 4000), tBase, "BTC")
+	bid := norm(mkOffer(FamSubmarine, SideBid, tBase, "BTC", 100, 4100), tBase, "BTC")
+	plan := &CrossPlan{Ask: ask, Bid: bid, First: ask, Second: bid, Take: 100, Cost: 4000, Revenue: 4100}
+	ledger := NewLedger(0, nil)
+	if err := ledger.Reserve(plan); err != nil {
+		t.Fatal(err)
+	}
+	journal, _, err := OpenJournal(filepath.Join(dir, "journal.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var messages strings.Builder
+	logf := func(format string, args ...interface{}) { fmt.Fprintf(&messages, format, args...) }
+	if executeCrossing(tBase+"/BTC", plan, ex, ledger, journal, logf, nil) {
+		t.Fatal("unsafe crossing settled")
+	}
+	if !strings.Contains(messages.String(), "preflight: "+subgates.ErrAnchorTooShallow.Error()) {
+		t.Errorf("expected preflight rejection, got %s", messages.String())
+	}
+	if _, err := os.Stat(log); !os.IsNotExist(err) {
+		t.Fatalf("expected no driver calls, log stat: %v", err)
 	}
 }
 

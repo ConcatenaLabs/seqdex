@@ -6,10 +6,12 @@ import (
 	"github.com/aejkcs50/seqdex/daemon/pkg/subgates"
 )
 
-// FinalityProvider reads a fresh snapshot for each submarine leg.
+// FinalityProvider reads a fresh snapshot at preflight and again at execution.
+// Implementations must be safe for concurrent calls because crossings for
+// different pairs run concurrently.
 type FinalityProvider func() (subgates.FinalitySnapshot, error)
 
-func submarineParams(p subgates.Params) subgates.Params {
+func resolveSubmarineParams(p subgates.Params) subgates.Params {
 	if p == (subgates.Params{}) {
 		return subgates.DefaultParams()
 	}
@@ -26,7 +28,7 @@ func (c *Caps) SubmarineClockGate(family Family) error {
 	if err != nil {
 		return fmt.Errorf("submarine finality snapshot: %w", err)
 	}
-	p := submarineParams(c.SubmarineParams)
+	p := resolveSubmarineParams(c.SubmarineParams)
 	if p.DAnchor == 0 {
 		return subgates.ErrZeroAnchorDepth
 	}
@@ -56,14 +58,14 @@ func reverseSubmarine(family Family, side Side) bool {
 
 // CheckSubmarineEntryGate checks finality before the direction's deadline.
 func CheckSubmarineEntryGate(in SubmarineLegInput) error {
+	p := resolveSubmarineParams(in.Params)
 	depth := in.MinAnchorDepth
 	if depth == 0 {
-		depth = subgates.DefaultAnchorDepth
+		depth = p.DAnchor
 	}
 	if err := subgates.VerifySeqLegSafe(in.Snapshot, depth); err != nil {
 		return err
 	}
-	p := submarineParams(in.Params)
 	switch {
 	case reverseSubmarine(in.Family, in.Side):
 		if in.Family == FamSubmarine {
@@ -78,10 +80,7 @@ func CheckSubmarineEntryGate(in SubmarineLegInput) error {
 		if in.RefundHeight < floor {
 			return subgates.ErrRefundTooEarly
 		}
-		if in.RouteCLTVDelta > 0 {
-			return subgates.CheckOutgoingBTCPay(in.Snapshot.BTCTip, in.RouteCLTVDelta, in.RefundHeight, p.BTCSettle)
-		}
-		return nil
+		return subgates.CheckOutgoingBTCPay(in.Snapshot.BTCTip, in.RouteCLTVDelta, in.RefundHeight, p.BTCClaim)
 	case in.Family == FamSubAsset && in.Side == SideAsk:
 		return subgates.CheckNormalSeqRefund(in.Snapshot.SeqTip, in.RefundHeight, p)
 	default:
@@ -100,7 +99,7 @@ const (
 
 // DecideReverseSettlement permits shallow settlement only in the late window.
 func DecideReverseSettlement(family Family, side Side, s subgates.FinalitySnapshot, expiry uint32, p subgates.Params) SettlementDecision {
-	p = submarineParams(p)
+	p = resolveSubmarineParams(p)
 	if !reverseSubmarine(family, side) || p.DAnchor == 0 {
 		return SettlementDefer
 	}

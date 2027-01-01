@@ -33,6 +33,10 @@ import (
 // Preflight is the check of leg `n` for a take of `take` base atoms; "" when it
 // can run, else why not.
 func (e *Executor) Preflight(n *NormOrder, take uint64) string {
+	// Check leg 2 before committing leg 1. RunLeg checks again with a fresh snapshot.
+	if err := e.Caps.SubmarineClockGate(n.Family); err != nil {
+		return err.Error()
+	}
 	// A leg that spends from the crosser's node wallet needs that wallet loaded: a node
 	// restart drops a wallet that is not loaded on startup, and the leg then fails with
 	// "Requested wallet does not exist or is not loaded" after the other leg settled.
