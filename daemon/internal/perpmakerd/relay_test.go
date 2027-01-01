@@ -1,0 +1,187 @@
+package perpmakerd
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aejkcs50/seqdex/daemon/pkg/griefing"
+	"github.com/aejkcs50/seqdex/daemon/pkg/perpmaker"
+	"github.com/aejkcs50/seqdex/daemon/pkg/perpmath"
+	"github.com/aejkcs50/seqdex/daemon/pkg/perprelay"
+)
+
+func TestClientRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+		body string
+		want error
+	}{
+		{"busy", 429, "", nil}, {"unavailable", 503, "", nil}, {"bad", 400, "", nil}, {"redirect", 307, "", nil},
+		{"oversized", 200, strings.Repeat("x", maxResponse+1), ErrTooLarge},
+		{"malformed", 200, `{"locks":[]}{}`, ErrResponse}, {"missing", 200, "{}", ErrResponse},
+		{"timeout", 200, "", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.code == 307 {
+					w.Header().Set("Location", "/elsewhere")
+				}
+				w.WriteHeader(tc.code)
+				if tc.want == context.DeadlineExceeded {
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+					return
+				}
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			timeout := 2 * time.Second
+			if tc.want == context.DeadlineExceeded {
+				timeout = 50 * time.Millisecond
+			}
+			client, err := NewClient(srv.URL, timeout)
+			must(t, err)
+			locks, err := client.GetLocks(context.Background())
+			if locks != nil || err == nil {
+				t.Fatal("relay failure accepted")
+			}
+			if tc.want != nil {
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("got %v", err)
+				}
+			} else {
+				var status *StatusError
+				if !errors.As(err, &status) || status.Code != tc.code {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestClientRoutes(t *testing.T) {
+	var n griefing.LockNotice
+	n.Deadline = 75
+	n.Signature = []byte{1, 2}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v1/perp/makers":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"makers": []perprelay.ClearingVaultOffer{{SeqNo: 20}}})
+		case "POST /v1/locks":
+			var notice griefing.LockNotice
+			if err := json.NewDecoder(r.Body).Decode(&notice); err != nil || notice.Deadline != 75 {
+				t.Error("wrong notice")
+			}
+			_ = json.NewEncoder(w).Encode(n)
+		case "GET /v1/locks":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"locks": []griefing.LockNotice{n}})
+		case "GET /v1/perp/markets/2/quotes", "GET /v1/perp/markets/3/quotes":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"market_id": 2, "quotes": []perprelay.PerpQuote{{MarketID: 2, PriceE8: 500}}})
+		case "POST /v1/perp/makers":
+			_, _ = w.Write([]byte("{}"))
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	client, err := NewClient(srv.URL+"/", time.Second)
+	must(t, err)
+	ctx := context.Background()
+	makers, err := client.GetMakers(ctx)
+	must(t, err)
+	if len(makers) != 1 || makers[0].SeqNo != 20 {
+		t.Fatal("wrong makers")
+	}
+	must(t, client.PostLock(ctx, n))
+	locks, err := client.GetLocks(ctx)
+	must(t, err)
+	if len(locks) != 1 || locks[0].Deadline != 75 || len(locks[0].Signature) != 2 {
+		t.Fatal("wrong notice")
+	}
+	q, err := client.GetQuotes(ctx, 2)
+	must(t, err)
+	if len(q) != 1 || q[0].PriceE8 != 500 {
+		t.Fatal("wrong quote")
+	}
+	if _, err = client.GetQuotes(ctx, 3); !errors.Is(err, ErrResponse) {
+		t.Fatal("accepted wrong market")
+	}
+	if _, err = client.GetQuotes(ctx, 25); !errors.Is(err, perprelay.ErrMarket) {
+		t.Fatal("accepted invalid market")
+	}
+	if err = client.PostOffer(ctx, perprelay.ClearingVaultOffer{}); !errors.Is(err, ErrResponse) {
+		t.Fatal("accepted malformed acknowledgement")
+	}
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err = client.GetLocks(cancelCtx); !errors.Is(err, context.Canceled) {
+		t.Fatal("ignored cancellation")
+	}
+}
+
+// Digest negotiation never invokes adaptor signing operations.
+type digestOnly struct{ perprelay.AdaptorOps }
+
+func TestTwoVaultCross(t *testing.T) {
+	c, v, trader := fixture(t)
+	ctx := context.Background()
+	d, err := New(c, Options{Feed: StaticFeed(v)})
+	must(t, err)
+	vault, prev, err := d.engine.Vault(d.vaultID)
+	must(t, err)
+	makeLeg := func(vault perpmath.Vault, delta int64, role perpmath.Role, key [32]byte) perprelay.Leg {
+		step := perpmath.Step{Time: uint32(now()), Fills: []perpmath.Fill{{MarketID: 1, Delta: delta, Price: 10010000000, Role: role}}}
+		next, err := vault.ApplyFills(prev, perpmath.Oracle{Feeds: v.Feeds}, step)
+		must(t, err)
+		return perprelay.Leg{Signer: key, Vault: vault, Prev: prev, Next: next, Step: step}
+	}
+	other := vault
+	other.Domain.VaultID[0] ^= 1
+	terms := perprelay.CrossTerms{MarketID: 1, ExpiresAt: now() + 60,
+		A: makeLeg(vault, 100, perpmath.Taker, d.signer.public),
+		B: makeLeg(other, -100, perpmath.Maker, trader.public)}
+	terms.Point[0] = 2
+	copy(terms.Point[1:], trader.public[:])
+	session, err := d.EvaluateCross(ctx, terms, digestOnly{})
+	must(t, err)
+	a, b := session.Digests()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Terms perprelay.CrossTerms `json:"terms"`
+		}
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if r.Method != "POST" || r.URL.Path != "/v1/perp/cross" || dec.Decode(&req) != nil || req.Terms.Point != terms.Point {
+			t.Error("wrong cross request")
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"digest_a": hex.EncodeToString(a[:]), "digest_b": hex.EncodeToString(b[:]), "state": "pending"})
+	}))
+	defer srv.Close()
+	client, err := NewClient(srv.URL, time.Second)
+	must(t, err)
+	result, err := client.SubmitCross(ctx, CrossRequest{Terms: terms})
+	must(t, err)
+	if result.State != "pending" {
+		t.Fatal("bad phase")
+	}
+	terms.A.Next.Seq++
+	if _, err = client.SubmitCross(ctx, CrossRequest{Terms: terms}); !errors.Is(err, ErrResponse) {
+		t.Fatal("accepted wrong digest")
+	}
+	if _, err = d.EvaluateCross(ctx, terms, digestOnly{}); !errors.Is(err, perprelay.ErrState) {
+		t.Fatalf("wrong state: %v", err)
+	}
+	terms.A = makeLeg(vault, c.SizeAtoms+1, perpmath.Taker, d.signer.public)
+	terms.B = makeLeg(other, -c.SizeAtoms-1, perpmath.Maker, trader.public)
+	if _, err = d.EvaluateCross(ctx, terms, digestOnly{}); !errors.Is(err, perpmaker.ErrRefused) {
+		t.Fatal("maker size limit ignored")
+	}
+}
