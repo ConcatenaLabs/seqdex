@@ -115,3 +115,60 @@ func TestHaltedMarketAndReserveRefusal(t *testing.T) {
 		t.Fatal("published despite insufficient reserve")
 	}
 }
+
+func TestReplayKeepsFailedChallenge(t *testing.T) {
+	c, v, trader := fixture(t)
+	cp := signedCheckpoint(t, c, trader, 4)
+	events := []perprelay.L1Event{
+		{Kind: perprelay.InitiateExit, VaultID: cp.VaultID, Epoch: cp.FundingEpoch, StateSeq: 1},
+		{Kind: perprelay.ChallengeHigherState, VaultID: cp.VaultID, Epoch: cp.FundingEpoch, StateSeq: 2, Hop: 1},
+	}
+	c.ChainFile = writeJSON(t, ChainView{Genesis: c.Genesis, Checkpoints: []perprelay.Checkpoint{cp}, Events: events})
+	failed := errors.New("broadcast failed")
+	var hops []uint64
+	emit := func(_ context.Context, a perprelay.ChallengeAction) error {
+		hops = append(hops, a.NextHop)
+		if len(hops) == 1 {
+			return failed
+		}
+		return nil
+	}
+	d, err := New(c, Options{Feed: StaticFeed(v), Broadcaster: broadcastFunc(emit)})
+	must(t, err)
+	ctx := context.Background()
+	if err := d.PollChallenges(ctx); !errors.Is(err, failed) {
+		t.Fatal(err)
+	}
+	must(t, d.PollChallenges(ctx))
+	must(t, d.PollChallenges(ctx))
+	if len(hops) != 2 || hops[0] != 2 || hops[1] != 2 || len(d.watch.pending) != 0 {
+		t.Fatalf("unexpected retries %v", hops)
+	}
+}
+
+func TestReportOnlyKeepsChallenge(t *testing.T) {
+	c, v, trader := fixture(t)
+	cp := signedCheckpoint(t, c, trader, 4)
+	c.Vault.State, c.Vault.SigT, c.Vault.SigL = cp.State, cp.SigT, cp.SigL
+	ev := perprelay.L1Event{Kind: perprelay.InitiateLiquidation, VaultID: cp.VaultID, Epoch: cp.FundingEpoch}
+	c.ChainFile = writeJSON(t, ChainView{Genesis: c.Genesis, Events: []perprelay.L1Event{ev}})
+	var logs bytes.Buffer
+	d, err := New(c, Options{Feed: StaticFeed(v), Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	must(t, err)
+	ctx := context.Background()
+	for i := 1; i <= 2; i++ {
+		must(t, d.PollChallenges(ctx))
+		if len(d.watch.pending) != 1 || strings.Count(logs.String(), "challenge required") != i {
+			t.Fatalf("poll %d: %s", i, logs.String())
+		}
+	}
+	d.cfg.Once = true
+	if err := d.Run(ctx); !errors.Is(err, ErrChallengePending) || !errors.Is(err, ErrContested) {
+		t.Fatalf("missing challenge or publication error: %v", err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := d.Run(cancelled); !errors.Is(err, ErrChallengePending) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted challenge: %v", err)
+	}
+}

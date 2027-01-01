@@ -61,10 +61,20 @@ type VaultConfig struct {
 	SigL      [64]byte            `json:"sig_l"`
 }
 
-func LoadConfig(path string) (Config, error) {
+// ReadConfig decodes the file before command line overrides. New validates
+// the effective configuration.
+func ReadConfig(path string) (Config, error) {
 	var c Config
 	if err := readJSON(path, &c); err != nil {
 		return Config{}, fmt.Errorf("config: %w", err)
+	}
+	return c, nil
+}
+
+func LoadConfig(path string) (Config, error) {
+	c, err := ReadConfig(path)
+	if err != nil {
+		return Config{}, err
 	}
 	if err := c.Validate(); err != nil {
 		return Config{}, err
@@ -89,7 +99,7 @@ func readJSON(path string, dst interface{}) error {
 	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.UseNumber()
-	if err := checkKeys(dec); err != nil {
+	if err := checkKeys(dec, false); err != nil {
 		return err
 	}
 	dec = json.NewDecoder(bytes.NewReader(b))
@@ -102,7 +112,7 @@ func readJSON(path string, dst interface{}) error {
 
 // Check each object before decoding. Duplicate fields otherwise silently
 // override configuration, including when their capitalization differs.
-func checkKeys(d *json.Decoder) error {
+func checkKeys(d *json.Decoder, markets bool) error {
 	tok, err := d.Token()
 	if err != nil {
 		return err
@@ -112,18 +122,25 @@ func checkKeys(d *json.Decoder) error {
 	}
 	seen := make(map[string]bool)
 	for d.More() {
+		var feeds bool
 		if tok == json.Delim('{') {
 			k, err := d.Token()
 			if err != nil {
 				return err
 			}
 			key := strings.ToLower(k.(string))
+			feeds = key == "feeds"
+			if markets {
+				if n, err := strconv.Atoi(key); err != nil || n < 0 || strconv.Itoa(n) != key {
+					return errors.New("non-canonical market ID")
+				}
+			}
 			if seen[key] {
 				return errors.New("duplicate JSON field")
 			}
 			seen[key] = true
 		}
-		if err := checkKeys(d); err != nil {
+		if err := checkKeys(d, feeds); err != nil {
 			return err
 		}
 	}
@@ -158,6 +175,14 @@ func parseID(s string) ([32]byte, error) {
 func (c Config) timeout() time.Duration  { return time.Duration(c.TimeoutMS) * time.Millisecond }
 func (c Config) interval() time.Duration { return time.Duration(c.TickMS) * time.Millisecond }
 
+func (c Config) challengeInterval() time.Duration {
+	const limit = 5 * time.Second
+	if c.interval() < limit {
+		return c.interval()
+	}
+	return limit
+}
+
 func (c Config) Validate() error {
 	if err := c.validateParams(); err != nil {
 		return err
@@ -183,6 +208,10 @@ func (c Config) validateParams() error {
 	if c.TickMS <= 0 || c.TickMS > 86_400_000 || c.TimeoutMS <= 0 || c.TimeoutMS > 300_000 ||
 		c.TTLSeconds == 0 || c.TTLSeconds > relaymesh.DefaultMaxTTL {
 		return errors.New("invalid tick_ms, timeout_ms or ttl_seconds")
+	}
+	// Limit overlapping reservations to two regularly spaced batches.
+	if c.TTLSeconds*1000 > 2*uint64(c.TickMS) {
+		return errors.New("ttl_seconds must not exceed two publication intervals")
 	}
 	if c.SettleScale != 1 && c.SettleScale != 100 {
 		return errors.New("invalid settle_scale")
@@ -215,7 +244,10 @@ func (c Config) validateParams() error {
 }
 
 func (c Config) engineConfig(genesis, maker [32]byte) perpmaker.Config {
-	cfg := perpmaker.Config{Genesis: genesis, Maker: maker, BudgetUSD: int64(c.ReserveAtoms) * c.SettleScale, MaxQuoteTTL: c.TTLSeconds}
+	cfg := perpmaker.Config{
+		Genesis: genesis, Maker: maker, BudgetUSD: int64(c.ReserveAtoms) * c.SettleScale,
+		MaxQuoteTTL: c.TTLSeconds, FillTTL: c.TTLSeconds,
+	}
 	for id := range cfg.Hedge {
 		cfg.Hedge[id] = perpmaker.HedgeParams{
 			FullSkewQty: c.Hedge.FullSkewQty, MaxSkewBps: c.Hedge.MaxSkewBPS,

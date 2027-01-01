@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
@@ -39,7 +41,7 @@ func testConfig(t *testing.T) string {
 		t.Fatal(err)
 	}
 	cfg := map[string]interface{}{
-		"relay_url": "http://127.0.0.1:1", "genesis": genesis, "oracle_file": write("feed.json", b),
+		"genesis": genesis, "oracle_file": write("feed.json", b),
 		"signer_key_path": write("key", []byte(strings.Repeat("45", 32))),
 		"settle_asset":    strings.Repeat("34", 32), "settle_scale": 100, "fee_bps": 2, "collateral": 1,
 		"reserve_atoms": 1_000_000_000, "liq_bond_atoms": 100_000_000,
@@ -83,6 +85,14 @@ func TestOnce(t *testing.T) {
 }
 
 func TestCancelInFlight(t *testing.T) {
+	for _, once := range []bool{false, true} {
+		t.Run(fmt.Sprintf("once=%t", once), func(t *testing.T) {
+			testCancelInFlight(t, once)
+		})
+	}
+}
+
+func testCancelInFlight(t *testing.T, once bool) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -93,14 +103,28 @@ func TestCancelInFlight(t *testing.T) {
 	defer srv.Close()
 	path := testConfig(t)
 	done := make(chan error, 1)
-	go func() { done <- run(ctx, []string{"--config", path, "--relay-url", srv.URL}, io.Discard) }()
+	args := []string{"--config", path, "--relay-url", srv.URL}
+	if once {
+		args = append(args, "--once")
+	}
+	go func() { done <- run(ctx, args, io.Discard) }()
 	select {
 	case err := <-done:
-		if err != nil || ctx.Err() == nil {
+		if ctx.Err() == nil || (once && !errors.Is(err, context.Canceled)) || (!once && err != nil) {
 			t.Fatalf("shutdown: %v", err)
 		}
 	case <-time.After(10 * time.Second):
 		cancel()
 		t.Fatal("shutdown timed out")
+	}
+}
+
+func TestFundedVaultRequiresChainFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"vault":{}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(context.Background(), []string{"--config", path, "--once"}, io.Discard); err == nil || !strings.Contains(err.Error(), "chain_file") {
+		t.Fatalf("missing watchtower warning: %v", err)
 	}
 }

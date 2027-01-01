@@ -73,7 +73,7 @@ func TestPublishFillAndChallenge(t *testing.T) {
 	id, err := parseID(c.Vault.ID)
 	must(t, err)
 	ev := perprelay.L1Event{Kind: perprelay.InitiateExit, VaultID: id, Epoch: c.Vault.Epoch}
-	c.ChainFile = writeJSON(t, ChainView{Genesis: c.Genesis, Events: []perprelay.L1Event{ev}})
+	c.ChainFile = writeJSON(t, ChainView{Genesis: c.Genesis})
 	var actions []perprelay.ChallengeAction
 	unavailable := errors.New("broadcast unavailable")
 	emit := func(_ context.Context, a perprelay.ChallengeAction) error {
@@ -116,14 +116,7 @@ func TestPublishFillAndChallenge(t *testing.T) {
 	if _, err = d.Fill(ctx, r, sig); !errors.Is(err, perpmaker.ErrQuote) {
 		t.Fatalf("replayed fill: %v", err)
 	}
-	if err = d.PollChallenges(ctx); !errors.Is(err, unavailable) {
-		t.Fatalf("missed challenge: %v", err)
-	}
 	must(t, d.Tick(ctx))
-	must(t, d.PollChallenges(ctx))
-	if len(actions) != 2 || actions[1].Evidence.StateDigest != cp.StateDigest || actions[1].WinningK != 1 || actions[1].NextHop != 1 {
-		t.Fatal("expected a single retry with winning evidence")
-	}
 	second := book.Snapshot(now())
 	if second.Offers[0].SeqNo <= o.SeqNo {
 		t.Fatal("offer sequence did not advance")
@@ -131,6 +124,25 @@ func TestPublishFillAndChallenge(t *testing.T) {
 	asks := second.Markets[1].Asks
 	if len(asks) != 2 || asks[1].StateSeqHint != 1 || asks[1].PriceE8 <= ask.PriceE8 || second.Markets[1].Bids[0].PriceE8 <= first.Markets[1].Bids[0].PriceE8 {
 		t.Fatal("short maker inventory did not raise both prices")
+	}
+	r.QuoteID = asks[1].QuoteID
+	prop, err = d.EvaluateFill(ctx, r)
+	must(t, err)
+	sig, err = trader.sign(prop.Digest)
+	must(t, err)
+	d.watch.observer = FileObserver(writeJSON(t, ChainView{Genesis: c.Genesis, Events: []perprelay.L1Event{ev}}))
+	if err = d.PollChallenges(ctx); !errors.Is(err, unavailable) {
+		t.Fatalf("missed challenge: %v", err)
+	}
+	if err = d.Tick(ctx); !errors.Is(err, ErrContested) || book.Snapshot(now()).Offers[0] != second.Offers[0] {
+		t.Fatalf("published during contest: %v", err)
+	}
+	if _, err = d.Fill(ctx, r, sig); !errors.Is(err, ErrContested) {
+		t.Fatalf("signed during contest: %v", err)
+	}
+	must(t, d.PollChallenges(ctx))
+	if len(actions) != 2 || actions[1].Evidence.StateDigest != cp.StateDigest || actions[1].WinningK != 1 || actions[1].NextHop != 1 {
+		t.Fatal("expected a single retry with winning evidence")
 	}
 	c.Vault.State, c.Vault.SigT, c.Vault.SigL = cp.State, cp.SigT, cp.SigL
 	_, err = New(c, Options{Feed: StaticFeed(v)})
@@ -240,5 +252,117 @@ func TestCrossPairAdmission(t *testing.T) {
 	must(t, err)
 	if len(cp.State.Positions) != 2 {
 		t.Fatal("missing cross leg")
+	}
+}
+
+func TestQuoteRejectionAndRotation(t *testing.T) {
+	c, v, _ := fixture(t)
+	posted := make(chan perprelay.PerpQuote, 4*perpmath.MarketCount)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if r.URL.Path != "/v1/perp/makers" {
+			var q perprelay.PerpQuote
+			if err := json.Unmarshal(body, &q); err != nil {
+				t.Error(err)
+				return
+			}
+			posted <- q
+			switch len(posted) {
+			case 3:
+				w.WriteHeader(400)
+				return
+			case 2*perpmath.MarketCount + 1:
+				w.WriteHeader(429)
+				return
+			}
+		}
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+	c.RelayURL = srv.URL
+	d, err := New(c, Options{Feed: StaticFeed(v)})
+	must(t, err)
+	for i, status := range []int{400, 429} {
+		var se *StatusError
+		err = d.Tick(context.Background())
+		if !errors.As(err, &se) || se.Code != status || len(posted) != 2*perpmath.MarketCount+i {
+			t.Fatalf("tick %d posted %d quotes: %v", i, len(posted), err)
+		}
+	}
+	close(posted)
+	i := 0
+	for q := range posted {
+		i++
+		if (i == 1 && q.MarketID != 0) || (i == 2*perpmath.MarketCount+1 && q.MarketID != 1) {
+			t.Fatalf("unexpected starting market %d", q.MarketID)
+		}
+		_, live := d.live[q.QuoteID]
+		if i == 3 || i == 2*perpmath.MarketCount+1 {
+			if live || !errors.Is(d.engine.CancelQuote(q.QuoteID), perpmaker.ErrQuote) {
+				t.Fatalf("rejected quote %d still reserved", i)
+			}
+		} else if !live {
+			t.Fatalf("missing quote %d", i)
+		}
+	}
+}
+
+func TestOfferTracksReserve(t *testing.T) {
+	c, v, _ := fixture(t)
+	book := testRelay(t, &c, v)
+	d, err := New(c, Options{Feed: StaticFeed(v)})
+	must(t, err)
+	ctx := context.Background()
+	must(t, d.Tick(ctx))
+	plan, err := d.engine.BeginSplice(d.vaultID, perpmaker.SpliceRequest{Time: uint32(now()), ReserveFlow: -1000}, perpmath.Oracle{Feeds: v.Feeds}, now())
+	must(t, err)
+	must(t, d.engine.CommitSplice(d.vaultID, plan.SpliceID))
+	must(t, d.Tick(ctx))
+	if got := book.Snapshot(now()).Offers[0].ReserveAtoms; got != c.ReserveAtoms-1000 {
+		t.Fatalf("advertised %d atoms", got)
+	}
+}
+
+func TestQuotedFillRechecksSkew(t *testing.T) {
+	c, v, trader := fixture(t)
+	book := testRelay(t, &c, v)
+	d, err := New(c, Options{Feed: StaticFeed(v)})
+	must(t, err)
+	ctx := context.Background()
+	must(t, d.Tick(ctx))
+	q := book.Snapshot(now()).Markets[1].Asks[0]
+	r := perpmaker.FillRequest{VaultID: d.vaultID, QuoteID: q.QuoteID, Size: q.SizeAtoms / 2, Step: perpmath.Step{Time: uint32(now())}}
+	p, err := d.EvaluateFill(ctx, r)
+	must(t, err)
+	sig, err := trader.sign(p.Digest)
+	must(t, err)
+	_, err = d.Fill(ctx, r, sig)
+	must(t, err)
+	if _, err = d.Fill(ctx, r, sig); !errors.Is(err, perprelay.ErrPrice) {
+		t.Fatalf("stale ask after partial fill: %v", err)
+	}
+}
+
+func TestFillReturnsCheckpointOnWatchFailure(t *testing.T) {
+	c, v, trader := fixture(t)
+	book := testRelay(t, &c, v)
+	d, err := New(c, Options{Feed: StaticFeed(v)})
+	must(t, err)
+	ctx := context.Background()
+	must(t, d.Tick(ctx))
+	q := book.Snapshot(now()).Markets[1].Asks[0]
+	r := perpmaker.FillRequest{VaultID: d.vaultID, QuoteID: q.QuoteID, Size: q.SizeAtoms, Step: perpmath.Step{Time: uint32(now())}}
+	p, err := d.EvaluateFill(ctx, r)
+	must(t, err)
+	sig, err := trader.sign(p.Digest)
+	must(t, err)
+	d.watch.tower.Unwatch(d.vaultID, c.Vault.Epoch)
+	cp, err := d.Fill(ctx, r, sig)
+	if !errors.Is(err, perprelay.ErrUnwatched) || cp.StateDigest != p.Digest || cp.SigT != sig || !verify(d.signer.public, p.Digest, cp.SigL) || cp.State.Seq != p.Next.Seq {
+		t.Fatalf("lost signed checkpoint: %v", err)
 	}
 }

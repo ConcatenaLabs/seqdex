@@ -130,6 +130,22 @@ func TestClientRoutes(t *testing.T) {
 // Digest negotiation never invokes adaptor signing operations.
 type digestOnly struct{ perprelay.AdaptorOps }
 
+// Use predetermined leg signatures to exercise local settlement and storage.
+type settledLegs struct{ b [64]byte }
+
+func (s settledLegs) VerifySig(pub, msg [32]byte, sig [64]byte) bool {
+	return verify(pub, msg, sig)
+}
+func (s settledLegs) VerifyAdaptor([32]byte, [32]byte, perprelay.AdaptorPoint, perprelay.AdaptorSig) bool {
+	return true
+}
+func (s settledLegs) Extract(perprelay.AdaptorSig, [64]byte, perprelay.AdaptorPoint) ([32]byte, error) {
+	return [32]byte{}, nil
+}
+func (s settledLegs) Adapt(perprelay.AdaptorSig, [32]byte) ([64]byte, error) {
+	return s.b, nil
+}
+
 func TestTwoVaultCross(t *testing.T) {
 	c, v, trader := fixture(t)
 	ctx := context.Background()
@@ -150,8 +166,21 @@ func TestTwoVaultCross(t *testing.T) {
 		B: makeLeg(other, -100, perpmath.Maker, trader.public)}
 	terms.Point[0] = 2
 	copy(terms.Point[1:], trader.public[:])
+	fills, err := perpmath.CrossEntry(terms.A.Step.Fills[0], 9990000000, perpmath.Taker)
+	must(t, err)
+	r := perpmaker.FillRequest{VaultID: d.vaultID, Cross: true, Step: perpmath.Step{Time: uint32(now()), Fills: fills}}
+	p, err := d.EvaluateFill(ctx, r)
+	must(t, err)
+	sig, err := trader.sign(p.Digest)
+	must(t, err)
 	session, err := d.EvaluateCross(ctx, terms, digestOnly{})
 	must(t, err)
+	if _, err = d.Fill(ctx, r, sig); !errors.Is(err, perpmaker.ErrBusy) {
+		t.Fatalf("conflicting fill while cross pending: %v", err)
+	}
+	if _, err = d.CommitCross(session, sig); !errors.Is(err, perprelay.ErrPhase) {
+		t.Fatalf("committed pending cross: %v", err)
+	}
 	a, b := session.Digests()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -172,6 +201,16 @@ func TestTwoVaultCross(t *testing.T) {
 	if result.State != "pending" {
 		t.Fatal("bad phase")
 	}
+	must(t, d.AbortCross(session))
+	_, err = d.EvaluateFill(ctx, r)
+	must(t, err)
+	expiring, err := d.EvaluateCross(ctx, terms, digestOnly{})
+	must(t, err)
+	d.expireCross(terms.ExpiresAt)
+	if expiring.State(now()) != perprelay.CrossAborted {
+		t.Fatal("expired cross still active")
+	}
+	valid := terms
 	terms.A.Next.Seq++
 	if _, err = client.SubmitCross(ctx, CrossRequest{Terms: terms}); !errors.Is(err, ErrResponse) {
 		t.Fatal("accepted wrong digest")
@@ -183,5 +222,28 @@ func TestTwoVaultCross(t *testing.T) {
 	terms.B = makeLeg(other, -c.SizeAtoms-1, perpmath.Maker, trader.public)
 	if _, err = d.EvaluateCross(ctx, terms, digestOnly{}); !errors.Is(err, perpmaker.ErrRefused) {
 		t.Fatal("maker size limit ignored")
+	}
+
+	sigB, err := trader.sign(b)
+	must(t, err)
+	session, err = d.EvaluateCross(ctx, valid, settledLegs{sigB})
+	must(t, err)
+	must(t, session.LockLegA(perprelay.AdaptorSig{}, now()))
+	must(t, session.LockLegB(func([32]byte, perprelay.AdaptorPoint) (perprelay.AdaptorSig, error) {
+		return perprelay.AdaptorSig{}, nil
+	}, now()))
+	sigA, err := d.signer.sign(a)
+	must(t, err)
+	_, err = session.Settle(sigA, now())
+	must(t, err)
+	if _, err = d.CommitCross(session, sigB); !errors.Is(err, perprelay.ErrSignature) {
+		t.Fatalf("wrong local signature: %v", err)
+	}
+	sigT, err := trader.sign(a)
+	must(t, err)
+	cp, err := d.CommitCross(session, sigT)
+	must(t, err)
+	if cp.StateDigest != a || cp.SigT != sigT || cp.SigL != sigA || d.cross != nil {
+		t.Fatal("missing committed cross")
 	}
 }

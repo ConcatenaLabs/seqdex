@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aejkcs50/seqdex/daemon/pkg/perpmath"
 	"github.com/aejkcs50/seqdex/daemon/pkg/perprelay"
@@ -69,6 +70,11 @@ func TestConfig(t *testing.T) {
 	if got.Genesis != c.Genesis || got.Hedge != c.Hedge || got.Vault.State.Reserve != c.ReserveAtoms {
 		t.Fatal("config round trip")
 	}
+	c.TickMS = 86_400_000
+	if c.challengeInterval() != 5*time.Second {
+		t.Fatal("slow publication delayed challenge polling")
+	}
+	c.TickMS = 60_000
 	for name, change := range map[string]func(*Config){
 		"scheme":      func(c *Config) { c.RelayURL = "file:///tmp" },
 		"port":        func(c *Config) { c.RelayURL = "https://localhost:65536" },
@@ -89,6 +95,7 @@ func TestConfig(t *testing.T) {
 		"spread":      func(c *Config) { c.HalfSpreadBPS = -1 },
 		"qty":         func(c *Config) { c.Hedge.FullSkewQty = 0 },
 		"tick":        func(c *Config) { c.TickMS = 0 },
+		"overlap":     func(c *Config) { c.TTLSeconds = 121 },
 		"timeout":     func(c *Config) { c.TimeoutMS = -1 },
 		"ttl":         func(c *Config) { c.TTLSeconds = relaymesh.DefaultMaxTTL + 1 },
 	} {
@@ -151,7 +158,13 @@ func TestFileFeed(t *testing.T) {
 	must(t, err)
 	_, _, err = d.oracle(context.Background())
 	must(t, err)
-	for j, want := range []error{relaymesh.ErrWrongGenesis, perprelay.ErrExpired, perprelay.ErrFeed, perprelay.ErrFeed} {
+	for _, feeds := range []string{`{"01":{}}`, `{"1":{},"01":{}}`} {
+		path := keyFile(t, `{"feeds":`+feeds+"}")
+		if _, err := FileFeed(path).Snapshot(context.Background()); err == nil {
+			t.Fatal("accepted non-canonical market key")
+		}
+	}
+	for j, want := range []error{relaymesh.ErrWrongGenesis, perprelay.ErrExpired, perprelay.ErrFeed, perprelay.ErrFeed, perprelay.ErrTTL} {
 		_, invalid, _ := fixture(t)
 		switch j {
 		case 0:
@@ -162,6 +175,8 @@ func TestFileFeed(t *testing.T) {
 			delete(invalid.Feeds, 0)
 		case 3:
 			invalid.Feeds[0] = perpmath.Feed{Mark: 1, TWAP: 1}
+		case 4:
+			invalid.ExpiresAt = ^uint64(0)
 		}
 		b, err := json.Marshal(invalid)
 		must(t, err)

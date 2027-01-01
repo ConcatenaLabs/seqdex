@@ -16,8 +16,10 @@
 //
 // The key file contains 64 hex digits and requires mode 0400 or 0600.
 // Supply an atomically replaced relay view with genesis, expires_at (Unix
-// seconds) and feeds keyed by market ID. An optional chain_file holds a
-// perpmakerd.ChainView. The command reports challenges for operator action.
+// seconds, at most ten minutes ahead) and feeds keyed by market ID.
+// A funded vault requires a chain_file containing a perpmakerd.ChainView.
+// The command reports challenges for operator action at least every five
+// seconds when polls complete promptly. Pending challenges fail --once.
 // Without a vault the maker only publishes quotes and offers.
 package main
 
@@ -54,7 +56,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		return errors.New("invalid --log-level")
 	}
 	logger := slog.New(slog.NewTextHandler(output, &slog.HandlerOptions{Level: threshold}))
-	cfg, err := perpmakerd.LoadConfig(*path)
+	cfg, err := perpmakerd.ReadConfig(*path)
 	if err != nil {
 		return err
 	}
@@ -66,13 +68,16 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 			cfg.Once = *once
 		}
 	})
+	if cfg.Vault != nil && cfg.ChainFile == "" {
+		return errors.New("funded vault requires chain_file for watchtower monitoring")
+	}
 	d, err := perpmakerd.New(cfg, perpmakerd.Options{Logger: logger})
 	if err != nil {
 		return err
 	}
 	logger.Debug("starting clearing maker", "once", cfg.Once, "chain_observer", cfg.ChainFile != "")
 	err = d.Run(ctx)
-	if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
+	if !cfg.Once && ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
 		return nil
 	}
 	return err

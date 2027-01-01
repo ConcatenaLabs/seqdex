@@ -2,6 +2,7 @@ package perpmakerd
 
 import (
 	"context"
+	"errors"
 	"reflect"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -55,6 +56,9 @@ func (c Config) vault(maker [32]byte) (v perpmath.Vault, s perpmath.VaultState, 
 	return v, s, trader, v.Validate(s)
 }
 
+var ErrContested = errors.New("vault epoch is in contest")
+
+// Caller holds watch.mu through admission and signing.
 // A replicated state ahead of this ledger requires restoring that state
 // before quoting or authorizing another transition.
 func (d *Daemon) currentVault() (perpmath.Vault, perpmath.VaultState, error) {
@@ -67,6 +71,9 @@ func (d *Daemon) currentVault() (perpmath.Vault, perpmath.VaultState, error) {
 		if err != nil || best.StateDigest != digest {
 			return v, s, perprelay.ErrStaleSeq
 		}
+	}
+	if d.watch.contested[epoch{d.vaultID, v.Domain.Epoch}] {
+		return v, s, ErrContested
 	}
 	return v, s, nil
 }
@@ -82,8 +89,7 @@ func (d *Daemon) validStep(step perpmath.Step, prev perpmath.VaultState, at uint
 	return uint64(step.Time) <= at && at-uint64(step.Time) < d.cfg.TTLSeconds && step.MinHeight == prev.MinHeight
 }
 
-// For direct crosses enforce
-// the current spread, inventory skew, role and size on both legs.
+// Enforce the current spread, inventory skew, role and size on every leg.
 func (d *Daemon) checkPrices(step perpmath.Step, o perpmath.Oracle) error {
 	for _, f := range step.Fills {
 		if f.Role != perpmath.Taker || f.Delta == 0 || f.Delta > d.cfg.SizeAtoms || f.Delta < -d.cfg.SizeAtoms {
@@ -111,6 +117,8 @@ func (d *Daemon) EvaluateFill(ctx context.Context, r perpmaker.FillRequest) (per
 	return p, err
 }
 
+// Fill returns the signed state even if watchtower replication fails after
+// commit. A caller receiving a checkpoint must retain it even on error.
 func (d *Daemon) Fill(ctx context.Context, r perpmaker.FillRequest, traderSig [64]byte) (perprelay.Checkpoint, error) {
 	_, c, err := d.fill(ctx, r, &traderSig)
 	return c, err
@@ -155,6 +163,7 @@ func (d *Daemon) fill(ctx context.Context, r perpmaker.FillRequest, sig *[64]byt
 			until = expiry
 		}
 	}
+	d.expireCross(at)
 	p, err := d.engine.BeginFill(r, o, at)
 	if err != nil {
 		return empty, c, err
@@ -166,6 +175,13 @@ func (d *Daemon) fill(ctx context.Context, r perpmaker.FillRequest, sig *[64]byt
 		}
 	}()
 
+	// BeginFill derives quoted prices and checks relay policy. Recheck
+	// those fills against the maker's current inventory before signing.
+	if r.QuoteID != [32]byte{} {
+		if err = d.checkPrices(p.Step, o); err != nil {
+			return empty, c, err
+		}
+	}
 	if sig == nil {
 		return p, c, nil
 	}
@@ -185,10 +201,24 @@ func (d *Daemon) fill(ctx context.Context, r perpmaker.FillRequest, sig *[64]byt
 	}
 	committed = true
 	c = checkpoint(v.Domain, p.Next, p.Digest, *sig, signed)
-	if err := w.checkpointLocked(c); err != nil {
-		return empty, perprelay.Checkpoint{}, err
+	return p, c, w.checkpointLocked(c)
+}
+
+type crossReservation struct {
+	session             *perprelay.CrossSession
+	proposal            perpmaker.Proposal
+	expires             uint64
+	localA, traderSigns bool
+}
+
+// The engine hold lasts at least as long as the session. Release shorter
+// sessions on the next admission or publication under d.mu.
+func (d *Daemon) expireCross(at uint64) {
+	if x := d.cross; x != nil && at >= x.expires {
+		_ = x.session.Abort()
+		_ = d.engine.AbortFill(d.vaultID, x.proposal.Digest)
+		d.cross = nil
 	}
-	return p, c, nil
 }
 
 // EvaluateCross checks a two-vault exchange locally before a caller sends
@@ -220,6 +250,8 @@ func (d *Daemon) EvaluateCross(ctx context.Context, t perprelay.CrossTerms, ops 
 	if local.Vault.Domain.VaultID != d.vaultID {
 		local = t.B
 	}
+	d.watch.mu.Lock()
+	defer d.watch.mu.Unlock()
 	v, s, err := d.currentVault()
 	if err != nil {
 		return nil, err
@@ -234,16 +266,82 @@ func (d *Daemon) EvaluateCross(ctx context.Context, t perprelay.CrossTerms, ops 
 	if err = d.checkPrices(local.Step, o); err != nil {
 		return nil, err
 	}
+	d.expireCross(at)
 	r := perpmaker.FillRequest{VaultID: d.vaultID, Step: local.Step, Cross: t.PricedInBTC}
 	p, err := d.engine.BeginFill(r, o, at)
 	if err != nil {
 		return nil, err
 	}
-	if err = d.engine.AbortFill(d.vaultID, p.Digest); err != nil {
-		return nil, err
-	}
 	if now() >= t.ExpiresAt {
+		_ = d.engine.AbortFill(d.vaultID, p.Digest)
 		return nil, perprelay.ErrExpired
 	}
+	d.cross = &crossReservation{
+		session: session, proposal: p, expires: t.ExpiresAt,
+		localA: t.A.Vault.Domain.VaultID == d.vaultID, traderSigns: local.Signer == d.trader,
+	}
 	return session, nil
+}
+
+// AbortCross ends an unsettled session and releases its local reservation.
+func (d *Daemon) AbortCross(session *perprelay.CrossSession) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	x := d.cross
+	if x == nil || x.session != session {
+		return perpmaker.ErrFill
+	}
+	if err := session.Abort(); err != nil {
+		return err
+	}
+	d.cross = nil
+	return d.engine.AbortFill(d.vaultID, x.proposal.Digest)
+}
+
+// CommitCross records a settled session with the other local party's
+// signature. Both signatures must verify over the reserved state.
+func (d *Daemon) CommitCross(session *perprelay.CrossSession, other [64]byte) (perprelay.Checkpoint, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var c perprelay.Checkpoint
+	x := d.cross
+	if x == nil || x.session != session {
+		return c, perpmaker.ErrFill
+	}
+	d.watch.mu.Lock()
+	defer d.watch.mu.Unlock()
+	v, _, err := d.currentVault()
+	if err != nil {
+		return c, err
+	}
+	at := now()
+	if at >= x.expires {
+		d.expireCross(at)
+		return c, perprelay.ErrExpired
+	}
+	a, b, ok := session.Completed()
+	if !ok {
+		return c, perprelay.ErrPhase
+	}
+	sigT, sigL := other, a
+	if !x.localA {
+		sigL = b
+	}
+	if x.traderSigns {
+		sigT, sigL = sigL, sigT
+	}
+	trader := func(digest [32]byte) bool { return verify(d.trader, digest, sigT) }
+	maker := func(digest [32]byte) ([64]byte, error) {
+		if !verify(d.signer.public, digest, sigL) {
+			return [64]byte{}, perprelay.ErrSignature
+		}
+		return sigL, nil
+	}
+	p := x.proposal
+	if _, err := d.engine.CommitFill(d.vaultID, p.Digest, trader, maker, at); err != nil {
+		return c, err
+	}
+	d.cross = nil
+	c = checkpoint(v.Domain, p.Next, p.Digest, sigT, sigL)
+	return c, d.watch.checkpointLocked(c)
 }

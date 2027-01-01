@@ -56,8 +56,13 @@ func (d *Daemon) oracle(ctx context.Context) (perpmath.Oracle, uint64, error) {
 	if err != nil || genesis != d.policy.Genesis {
 		return perpmath.Oracle{}, 0, relaymesh.ErrWrongGenesis
 	}
-	if v.ExpiresAt <= now() {
+	at := now()
+	if v.ExpiresAt <= at {
 		return perpmath.Oracle{}, 0, perprelay.ErrExpired
+	}
+	const maxHorizonSeconds = 10 * 60
+	if v.ExpiresAt-at > maxHorizonSeconds {
+		return perpmath.Oracle{}, 0, perprelay.ErrTTL
 	}
 	if len(v.Feeds) != perpmath.MarketCount {
 		return perpmath.Oracle{}, 0, perprelay.ErrFeed

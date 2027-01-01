@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-
 	"sync"
 
 	"github.com/aejkcs50/seqdex/daemon/pkg/perprelay"
 	"github.com/aejkcs50/seqdex/daemon/pkg/relaymesh"
 )
+
+var ErrChallengePending = errors.New("challenge pending broadcast")
 
 // ChainObserver supplies trusted epoch keys and contest transitions in chain
 // order. A snapshot may repeat the current checkpoint and contest.
@@ -50,9 +51,10 @@ type challenger struct {
 	observer    ChainObserver
 	broadcaster Broadcaster
 
-	pollMu  sync.Mutex
-	mu      sync.Mutex
-	pending map[epoch]*perprelay.ChallengeAction
+	pollMu    sync.Mutex
+	mu        sync.Mutex
+	pending   map[epoch]*perprelay.ChallengeAction
+	contested map[epoch]bool
 }
 
 func (w *challenger) checkpoint(c perprelay.Checkpoint) error {
@@ -77,9 +79,10 @@ func (w *challenger) event(e perprelay.L1Event) error {
 		return err
 	}
 	k := epoch{e.VaultID, e.Epoch}
+	w.contested[k] = true
 	if a != nil {
 		w.pending[k] = a
-	} else if prev := w.pending[k]; prev != nil && (e.StateSeq >= prev.WinningK || e.Hop+1 != prev.NextHop) {
+	} else if prev := w.pending[k]; prev != nil && (e.Hop >= prev.NextHop || (e.Hop+1 == prev.NextHop && e.StateSeq >= prev.WinningK)) {
 		delete(w.pending, k)
 	}
 	return nil
@@ -134,24 +137,32 @@ func (d *Daemon) PollChallenges(ctx context.Context) error {
 	w.mu.Unlock()
 	for k, a := range batch {
 		if err := ctx.Err(); err != nil {
-			return err
+			result = errors.Join(result, err)
+			break
 		}
 		if w.broadcaster == nil {
 			d.log.Error("higher state challenge required (report only)",
 				"vault", fmt.Sprintf("%x", a.VaultID), "epoch", a.Epoch,
 				"seq", a.WinningK, "hop", a.NextHop, "bond_usd_cents", a.RequiredBondUSDCents)
-		} else {
-			call, cancel := context.WithTimeout(ctx, d.timeout)
-			err := w.broadcaster.Broadcast(call, *a)
-			cancel()
-			if err != nil {
-				result = errors.Join(result, err)
-				continue
-			}
+			continue
+		}
+		call, cancel := context.WithTimeout(ctx, d.timeout)
+		err := w.broadcaster.Broadcast(call, *a)
+		cancel()
+		if err != nil {
+			result = errors.Join(result, err)
+			continue
 		}
 		w.mu.Lock()
 		if w.pending[k] == a {
 			delete(w.pending, k)
+		}
+		w.mu.Unlock()
+	}
+	if d.cfg.Once {
+		w.mu.Lock()
+		if len(w.pending) != 0 {
+			result = errors.Join(result, ErrChallengePending)
 		}
 		w.mu.Unlock()
 	}
