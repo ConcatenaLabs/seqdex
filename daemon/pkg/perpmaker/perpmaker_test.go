@@ -144,6 +144,26 @@ func TestReserveCap(t *testing.T) {
 	wantErr(t, admitErr(v, s, o, entry), nil)
 }
 
+func TestNameCapHeadroom(t *testing.T) {
+	v, s, o := fixture(1)
+	hold(&s, nvda, 100, 100*usd)
+	step := one(nvda, 100, 100*usd, perpmath.Maker)
+	dust := 2*uint64(163_840*usd/v.SettleScale) + 1_000_000_000_000
+	v.Total = perpmath.MaxMoney - v.LiquidationBond - dust
+	s.Reserve = v.Total - s.Trader
+	raw := mul(u(s.Trader), i(v.SettleScale))
+	wantErr(t, v.Validate(s), nil)
+	wantErr(t, nameCap(v, s, o, step, raw, ErrRefused), ErrRefused)
+	v.Total++
+	s.Reserve++
+	wantErr(t, nameCap(v, s, o, step, raw, ErrRefused), ErrRefused)
+	v.Total--
+	s.Reserve--
+	v.Aux = []perpmath.Collateral{{MarketID: 1, Balance: 1}}
+	s.Aux = []perpmath.Auxiliary{{Balance: 1, LastPrice: 100 * usd}}
+	wantErr(t, nameCap(v, s, o, step, raw, ErrRefused), ErrRefused)
+}
+
 func TestBondCap(t *testing.T) {
 	v, s, o := fixture(1)
 	limit := 50_000 * atoms // 10 times $5,000
@@ -185,6 +205,70 @@ func TestHalted(t *testing.T) {
 			// Another market still trades.
 			wantErr(t, admitErr(v, s, o, one(1, usd, 100*usd, perpmath.Taker)), nil)
 		}
+	}
+}
+
+func TestSplitReversal(t *testing.T) {
+	v, s, o := fixture(1)
+	hold(&s, nvda, 100, 100*usd)
+	step := one(nvda, -100, 100*usd, perpmath.Taker)
+	step.Fills = append(step.Fills, step.Fills[0])
+	before := cloneState(s)
+	for _, open := range []bool{true, false} {
+		setFeed(o, nvda, func(f *perpmath.Feed) { f.Open, f.Halted = open, true })
+		wantErr(t, admitErr(v, s, o, step), perpmath.ErrHalted)
+		setFeed(o, nvda, func(f *perpmath.Feed) { f.Halted = false })
+		// 100 atoms at $100 add 1,000,000 USD atoms of short exposure.
+		want := int64(50_000)
+		if !open {
+			want *= 2
+		}
+		next, margin, err := Admit(v, s, o, step)
+		wantErr(t, err, nil)
+		equal(t, margin, want)
+		if got := held(next, nvda); got != -100 {
+			t.Fatalf("position %d, want -100", got)
+		}
+		e := newEngine(t)
+		wantErr(t, e.OpenVault(v, s), nil)
+		p, err := e.BeginFill(FillRequest{VaultID: v.Domain.VaultID, Step: step}, o, now0)
+		wantErr(t, err, nil)
+		if p.Reserved != uint64(want/v.SettleScale) || len(p.Step.Fills) != 1 || p.Step.Fills[0].Delta != -200 {
+			t.Fatalf("reserved %d for %+v", p.Reserved, p.Step.Fills)
+		}
+		wantErr(t, v.VerifyTransition(s, p.Next, o, p.Step, yes, yes), nil)
+	}
+	s.RealizedPnL = 40_000*usd + 1
+	wantErr(t, admitErr(v, s, o, step), ErrReserveCap)
+	s.RealizedPnL = 0
+	if !reflect.DeepEqual(s, before) || step.Fills[0].Delta != -100 || step.Fills[1].Delta != -100 {
+		t.Fatal("admission changed caller state or fills")
+	}
+	setTrader(&v, &s, 50_000*atoms+5)
+	wantErr(t, admitErr(v, s, o, step), ErrBondCap)
+}
+
+func TestNetFills(t *testing.T) {
+	v, s, o := fixture(1)
+	hold(&s, nvda, 100, 100*usd)
+	setFeed(o, nvda, func(f *perpmath.Feed) { f.Halted = true })
+	step := one(nvda, -150, 100*usd, perpmath.Maker)
+	step.Fills = append(step.Fills, step.Fills[0])
+	step.Fills[1].Delta = 50
+	next, margin, err := Admit(v, s, o, step)
+	wantErr(t, err, nil)
+	equal(t, margin, 0)
+	if len(next.Positions) != 0 {
+		t.Fatal(next.Positions)
+	}
+	for _, f := range []perpmath.Fill{
+		{MarketID: nvda, Delta: 50, Price: 101 * usd, Role: perpmath.Maker},
+		{MarketID: nvda, Delta: 50, Price: 100 * usd, Role: perpmath.Taker},
+		{MarketID: nvda, Delta: 150, Price: 100 * usd, Role: perpmath.Maker},
+		{MarketID: nvda, Delta: -perpmath.MaxQuantity, Price: 100 * usd, Role: perpmath.Maker},
+	} {
+		step.Fills[1] = f
+		wantErr(t, admitErr(v, s, o, step), ErrRefused)
 	}
 }
 
@@ -360,6 +444,8 @@ func TestCheckCross(t *testing.T) {
 		"no BTC":       {eth, with(eth, func(f *perpmath.Fill) { f.MarketID = 2 })},
 		"only BTC":     {btc, btc},
 		"same sign":    {eth, with(btc, func(f *perpmath.Fill) { f.Delta = 2_000_000 })},
+		"zero base":    {with(eth, func(f *perpmath.Fill) { f.Delta = 0 }), btc},
+		"zero BTC":     {eth, with(btc, func(f *perpmath.Fill) { f.Delta = 0 })},
 		"over hedged":  {eth, with(btc, func(f *perpmath.Fill) { f.Delta-- })},
 		"bad market":   {with(eth, func(f *perpmath.Fill) { f.MarketID = 99 }), btc},
 		"bad quantity": {eth, with(btc, func(f *perpmath.Fill) { f.Delta = -perpmath.MaxQuantity - 1 })},

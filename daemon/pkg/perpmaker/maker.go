@@ -140,24 +140,66 @@ func marginUSD(market int, quantity, price int64, leaf perpmath.Feed) (*big.Int,
 	return ceilDiv(mul(n, i(rate)), i(maxBPS)), nil
 }
 
+// netFills keeps one fill per market for ApplyFills and the signed proposal.
+// A single fill cannot represent different prices or roles.
+func netFills(fills []perpmath.Fill) ([]perpmath.Fill, error) {
+	if len(fills) > perpmath.MarketCount {
+		return nil, fmt.Errorf("%w: too many fills", ErrRefused)
+	}
+	var byMarket [perpmath.MarketCount]struct {
+		first *perpmath.Fill
+		delta big.Int
+	}
+	net := make([]perpmath.Fill, 0, len(fills))
+	for j, f := range fills {
+		if _, err := f.TakerNotional(); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrRefused, err)
+		}
+		m := &byMarket[f.MarketID]
+		if m.first == nil {
+			net = append(net, f)
+			m.first = &fills[j]
+		} else if f.Price != m.first.Price || f.Role != m.first.Role {
+			return nil, fmt.Errorf("%w: conflicting fills for market %d", ErrRefused, f.MarketID)
+		}
+		m.delta.Add(&m.delta, i(f.Delta))
+	}
+	for j, f := range net {
+		delta := &byMarket[f.MarketID].delta
+		if delta.Sign() == 0 || delta.CmpAbs(i(perpmath.MaxQuantity)) > 0 {
+			return nil, fmt.Errorf("%w: invalid net quantity for market %d", ErrRefused, f.MarketID)
+		}
+		net[j].Delta = delta.Int64()
+	}
+	return net, nil
+}
+
 // Admit applies the off-chain admission rules of sections 3.3.2 and 4.3 to a step
 // and returns the state it leads to. margin is the initial margin, in USD reference
 // atoms, of the exposure the step adds.
 //
+// Fills for one market must share a price and role. Their net delta determines
+// the single fill used for fees, margin and the state transition.
+//
 // Steps that add exposure must leave both caps intact. Steps that only reduce it
 // must not worsen a cap that is already broken.
 func Admit(v perpmath.Vault, s perpmath.VaultState, o perpmath.Oracle, step perpmath.Step) (next perpmath.VaultState, margin *big.Int, err error) {
+	return admit(v, s, o, &step)
+}
+
+func admit(v perpmath.Vault, s perpmath.VaultState, o perpmath.Oracle, step *perpmath.Step) (next perpmath.VaultState, margin *big.Int, err error) {
 	fail := func(err error) (perpmath.VaultState, *big.Int, error) { return perpmath.VaultState{}, nil, err }
 	before, err := v.Evaluate(s, o)
 	if err != nil {
 		return fail(fmt.Errorf("%w: %v", ErrRefused, err))
 	}
+	step.Fills, err = netFills(step.Fills)
+	if err != nil {
+		return fail(err)
+	}
 	margin = i(0)
 	grows := false
 	for _, f := range step.Fills {
-		if _, err := f.TakerNotional(); err != nil {
-			return fail(fmt.Errorf("%w: %v", ErrRefused, err))
-		}
 		leaf, ok := o.Feeds[f.MarketID]
 		if !ok {
 			return fail(fmt.Errorf("%w: market %d", perprelay.ErrFeed, f.MarketID))
@@ -186,10 +228,10 @@ func Admit(v perpmath.Vault, s perpmath.VaultState, o perpmath.Oracle, step perp
 	}
 	// ApplyFills charges the role-aware fee, evaluates 2*IMR at the worse of fill
 	// and close in a closed session, and enforces the margin gate.
-	next, err = v.ApplyFills(s, o, step)
+	next, err = v.ApplyFills(s, o, *step)
 	if err != nil {
 		if grows {
-			err = nameCap(v, s, o, step, before.Mark.RawCollateral, err)
+			err = nameCap(v, s, o, *step, before.Mark.RawCollateral, err)
 		} else {
 			err = fmt.Errorf("%w: %v", ErrRefused, err)
 		}
@@ -230,13 +272,19 @@ func nameCap(v perpmath.Vault, s perpmath.VaultState, o perpmath.Oracle, step pe
 	}
 	// Of all the rules only the reserve cap gets easier with a larger reserve. Use
 	// the room that section 4.1 leaves under MAX_MONEY.
-	room := perpmath.MaxMoney - v.Total - v.LiquidationBond - 2*uint64(163_840*perpmath.USD/v.SettleScale) - 1_000_000_000_000
+	dust := 2*uint64(163_840*perpmath.USD/v.SettleScale) + 1_000_000_000_000
+	used := add(u(v.Total), u(v.LiquidationBond))
+	used.Add(used, u(dust))
 	for _, a := range v.Aux {
-		room -= a.Balance
+		used.Add(used, u(a.Balance))
 	}
+	if used.Cmp(i(perpmath.MaxMoney)) >= 0 {
+		return fmt.Errorf("%w: %v", ErrRefused, cause)
+	}
+	room := perpmath.MaxMoney - used.Uint64()
 	v.Total += room
 	s.Reserve += room
-	if _, err := v.ApplyFills(s, o, step); err == nil {
+	if _, err := v.ApplyFills(cloneState(s), o, step); err == nil {
 		return fmt.Errorf("%w: %v", ErrReserveCap, cause)
 	}
 	return fmt.Errorf("%w: %v", ErrRefused, cause)
@@ -309,15 +357,15 @@ func CheckCross(s perpmath.VaultState, fills []perpmath.Fill) error {
 	if base.MarketID == 0 || btc.MarketID != 0 {
 		return fmt.Errorf("%w: markets %d and %d", ErrHedge, base.MarketID, btc.MarketID)
 	}
+	if base.Delta == 0 || btc.Delta == 0 || (base.Delta > 0) == (btc.Delta > 0) {
+		return fmt.Errorf("%w: legs must be nonzero and opposite in sign", ErrHedge)
+	}
 	want, err := perpmath.Hedge(base.MarketID, base.Delta, base.Price, btc.Price)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrHedge, err)
 	}
 	if _, err := btc.TakerNotional(); err != nil {
 		return fmt.Errorf("%w: %v", ErrHedge, err)
-	}
-	if (base.Delta > 0) == (btc.Delta > 0) {
-		return fmt.Errorf("%w: both legs have the same sign", ErrHedge)
 	}
 	closes := growth(held(s, base.MarketID), base.Delta) == 0 && growth(held(s, 0), btc.Delta) == 0
 	if btc.Delta != want && !closes {
@@ -705,7 +753,6 @@ func (e *Engine) BeginFill(r FillRequest, o perpmath.Oracle, now uint64) (Propos
 		return Proposal{}, err
 	}
 	step := r.Step
-	step.Fills = append([]perpmath.Fill(nil), step.Fills...)
 	var h *quoteHold
 	if r.QuoteID != [32]byte{} {
 		h = e.quotes[r.QuoteID]
@@ -728,7 +775,7 @@ func (e *Engine) BeginFill(r FillRequest, o perpmath.Oracle, now uint64) (Propos
 			return Proposal{}, err
 		}
 	}
-	next, margin, err := Admit(l.vault, l.state, o, step)
+	next, margin, err := admit(l.vault, l.state, o, &step)
 	if err != nil {
 		return Proposal{}, err
 	}
