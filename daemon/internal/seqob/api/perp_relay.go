@@ -7,12 +7,14 @@ import (
 	"errors"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -37,6 +39,70 @@ type RelayView struct {
 	Evidence  []griefing.LockEvidence `json:"evidence"`
 }
 
+const (
+	defaultRelayPostRate  = 1.0
+	defaultRelayPostBurst = 60.0
+	maxRelayRateClients   = 4096
+)
+
+type relayBucket struct {
+	tokens float64
+	last   time.Time
+}
+
+type relayLimiter struct {
+	mu      sync.Mutex
+	rate    float64
+	burst   float64
+	maxKeys int
+	clients map[string]relayBucket
+}
+
+func (l *relayLimiter) allow(addr string, now time.Time) bool {
+	key := addr
+	if host, _, err := net.SplitHostPort(addr); err == nil && host != "" {
+		key = host
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.clients == nil {
+		l.clients = make(map[string]relayBucket)
+	}
+	b, ok := l.clients[key]
+	if !ok {
+		if len(l.clients) >= l.maxKeys {
+			cutoff := now.Add(-time.Duration(l.burst/l.rate+1) * time.Second)
+			for k, v := range l.clients {
+				if v.last.Before(cutoff) {
+					delete(l.clients, k)
+				}
+			}
+			if len(l.clients) >= l.maxKeys {
+				return false
+			}
+		}
+		b = relayBucket{tokens: l.burst, last: now}
+	} else {
+		if dt := now.Sub(b.last).Seconds(); dt > 0 {
+			b.tokens += dt * l.rate
+			if b.tokens > l.burst {
+				b.tokens = l.burst
+			}
+		}
+		b.last = now
+	}
+	if b.tokens < 1 {
+		l.clients[key] = b
+		return false
+	}
+	b.tokens--
+	l.clients[key] = b
+	return true
+}
+
+// perpRelay stores validated offers, quotes, and lock notices in memory.
+// Sequence high-water marks are not persisted across restarts, so superseded
+// entries remain bounded by their original expiry window.
 type perpRelay struct {
 	mu       sync.RWMutex
 	genesis  [32]byte
@@ -47,6 +113,7 @@ type perpRelay struct {
 	oracle   perpmath.Oracle
 	expires  uint64
 	height   uint32
+	limiter  relayLimiter
 }
 
 // init binds both books to a single network for the life of the server.
@@ -70,6 +137,11 @@ func (p *perpRelay) init(genesis [32]byte) error {
 	}
 	p.genesis, p.book, p.locks = genesis, book, locks
 	p.notices = make(map[griefing.Outpoint]griefing.LockNotice)
+	if p.limiter.rate == 0 {
+		p.limiter.rate = defaultRelayPostRate
+		p.limiter.burst = defaultRelayPostBurst
+		p.limiter.maxKeys = maxRelayRateClients
+	}
 	return nil
 }
 
@@ -109,6 +181,10 @@ func (s *Server) SetRelayView(v RelayView) error {
 		return err
 	}
 	for out := range p.notices {
+		if ev, ok := evidence[out]; ok && !ev.Unspent {
+			delete(p.notices, out)
+			continue
+		}
 		if !p.locks.Open(out) {
 			delete(p.notices, out)
 		}
@@ -149,10 +225,14 @@ func relayError(w http.ResponseWriter, err error) {
 
 var errViewUnavailable = errors.New("current relay view unavailable")
 
-func relayPost(w http.ResponseWriter, r *http.Request, dst interface{}, allow string) bool {
+func (s *Server) relayPost(w http.ResponseWriter, r *http.Request, dst interface{}, allow string) bool {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", allow)
 		httpErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return false
+	}
+	if !s.relay.limiter.allow(r.RemoteAddr, s.now()) {
+		httpErr(w, http.StatusTooManyRequests, "rate limit exceeded")
 		return false
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
@@ -239,6 +319,24 @@ func relayJSONShape(d *json.Decoder, typ reflect.Type) bool {
 	return err == nil
 }
 
+func (p *perpRelay) putOffer(o perprelay.ClearingVaultOffer, now uint64) error {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.expires == 0 || p.expires <= now {
+		return errViewUnavailable
+	}
+	return p.book.PutOffer(o, now)
+}
+
+func (p *perpRelay) putQuote(q perprelay.PerpQuote, now uint64) error {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if now >= p.expires || len(p.oracle.Feeds) == 0 {
+		return errViewUnavailable
+	}
+	return p.book.PutQuote(q, p.oracle, now)
+}
+
 func (s *Server) handlePerpMakers(w http.ResponseWriter, r *http.Request) {
 	p := &s.relay
 	if r.Method == http.MethodGet {
@@ -252,10 +350,10 @@ func (s *Server) handlePerpMakers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var o perprelay.ClearingVaultOffer
-	if !relayPost(w, r, &o, "GET, POST") {
+	if !s.relayPost(w, r, &o, "GET, POST") {
 		return
 	}
-	if err := p.book.PutOffer(o, uint64(s.now().Unix())); err != nil {
+	if err := p.putOffer(o, uint64(s.now().Unix())); err != nil {
 		relayError(w, err)
 		return
 	}
@@ -301,22 +399,14 @@ func (s *Server) handlePerpQuotes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var q perprelay.PerpQuote
-	if !relayPost(w, r, &q, "GET, POST") {
+	if !s.relayPost(w, r, &q, "GET, POST") {
 		return
 	}
 	if q.MarketID != uint8(id) {
 		relayError(w, perprelay.ErrMarket)
 		return
 	}
-	p.mu.RLock()
-	now := uint64(s.now().Unix())
-	if now >= p.expires || len(p.oracle.Feeds) == 0 {
-		err = errViewUnavailable
-	} else {
-		err = p.book.PutQuote(q, p.oracle, now)
-	}
-	p.mu.RUnlock()
-	if err != nil {
+	if err := p.putQuote(q, uint64(s.now().Unix())); err != nil {
 		relayError(w, err)
 		return
 	}
@@ -334,7 +424,7 @@ type crossRequest struct {
 // signatures lock the exchange, and a completed A also completes B.
 func (s *Server) handlePerpCross(w http.ResponseWriter, r *http.Request) {
 	var req crossRequest
-	if !relayPost(w, r, &req, "POST") {
+	if !s.relayPost(w, r, &req, "POST") {
 		return
 	}
 	p := &s.relay
@@ -443,7 +533,7 @@ func (s *Server) handleLocks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var n griefing.LockNotice
-	if !relayPost(w, r, &n, "GET, POST") {
+	if !s.relayPost(w, r, &n, "GET, POST") {
 		return
 	}
 	if err := s.relay.registerLock(n, uint64(s.now().Unix())); err != nil {
@@ -495,7 +585,7 @@ func (s *Server) handleRelaySync(w http.ResponseWriter, r *http.Request) {
 		Topic   string `json:"topic"`
 		Message []byte `json:"message"`
 	}
-	if !relayPost(w, r, &req, "POST") {
+	if !s.relayPost(w, r, &req, "POST") {
 		return
 	}
 	topic, err := relaymesh.ParseTopic(req.Topic)

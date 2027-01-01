@@ -309,12 +309,18 @@ func main() {
 // genesis before serving and retain the last good view only until its expiry.
 func followRelayView(srv *api.Server, path string, stop <-chan struct{}, logger *log.Logger) error {
 	var last []byte
+	var lastExpires uint64
+	var loggedExpiry bool
 	refresh := func() error {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return err
 		}
 		if last != nil && bytes.Equal(data, last) {
+			if lastExpires != 0 && uint64(time.Now().Unix()) >= lastExpires && !loggedExpiry {
+				loggedExpiry = true
+				logger.Printf("relay view expired at %d; waiting for refresh", lastExpires)
+			}
 			return nil
 		}
 		if !json.Valid(data) {
@@ -330,6 +336,8 @@ func followRelayView(srv *api.Server, path string, stop <-chan struct{}, logger 
 			return err
 		}
 		last = data
+		lastExpires = view.ExpiresAt
+		loggedExpiry = false
 		return nil
 	}
 	if err := refresh(); err != nil {

@@ -467,24 +467,58 @@ func TestRelayViewRequired(t *testing.T) {
 	s := relayServer(t, nil)
 	h := s.Handler()
 	n, e := relayNotice(t, 2)
+	o := makerOffer(t, key(t))
 	q := marketQuote(t, key(t), 1, perprelay.Bid, 10, false)
+	relayHTTP(t, h, "POST", makersURL, o, 503, nil)
 	relayHTTP(t, h, "POST", quotesURL, q, 503, nil)
 	relayHTTP(t, h, "POST", locksURL, n, 503, nil)
 	v := relayView()
 	v.Evidence = []griefing.LockEvidence{e}
 	s = relayServer(t, &v)
 	h = s.Handler()
+	relayHTTP(t, h, "POST", locksURL, n, 200, nil)
+	// Spent evidence removes the notice from GET /v1/locks while keeping LockBook intact.
+	spent := v
+	eSpent := e
+	eSpent.Unspent = false
+	spent.Evidence = []griefing.LockEvidence{eSpent}
+	if err := s.SetRelayView(spent); err != nil {
+		t.Fatal(err)
+	}
+	var gotLocks struct{ Locks []griefing.LockNotice }
+	relayHTTP(t, h, "GET", locksURL, nil, 200, &gotLocks)
+	if len(gotLocks.Locks) != 0 {
+		t.Fatalf("spent notice still advertised: %+v", gotLocks.Locks)
+	}
 	v.Genesis = strings.Repeat("0", 64)
 	if err := s.SetRelayView(v); err != relaymesh.ErrWrongGenesis {
 		t.Fatalf("genesis change: %v", err)
 	}
 	s.nowFn = func() time.Time { return time.Unix(int64(v.ExpiresAt), 0) }
+	relayHTTP(t, h, "POST", makersURL, o, 503, nil)
 	relayHTTP(t, h, "POST", quotesURL, q, 503, nil)
 	relayHTTP(t, h, "POST", locksURL, n, 503, nil)
 	relayHTTP(t, h, "GET", quotesURL, nil, 503, nil)
 	relayHTTP(t, h, "GET", locksURL, nil, 503, nil)
 	req, _ := relayCross(t, false)
 	relayHTTP(t, h, "POST", crossURL, req, 503, nil)
+}
+
+func TestRelayRateLimit(t *testing.T) {
+	v := relayView()
+	s := relayServer(t, &v)
+	s.relay.limiter = relayLimiter{rate: 1, burst: 2, maxKeys: 2}
+	h := s.Handler()
+	o := makerOffer(t, key(t))
+	for i := 0; i < 2; i++ {
+		relayHTTP(t, h, "POST", makersURL, o, func() int {
+			if i == 0 {
+				return 200
+			}
+			return 409
+		}(), nil)
+	}
+	relayHTTP(t, h, "POST", makersURL, o, 429, nil)
 }
 
 func TestRelaySync(t *testing.T) {
