@@ -80,9 +80,12 @@ func (w *challenger) event(e perprelay.L1Event) error {
 	}
 	k := epoch{e.VaultID, e.Epoch}
 	w.contested[k] = true
+	prev := w.pending[k]
 	if a != nil {
-		w.pending[k] = a
-	} else if prev := w.pending[k]; prev != nil && (e.Hop >= prev.NextHop || (e.Hop+1 == prev.NextHop && e.StateSeq >= prev.WinningK)) {
+		if prev == nil || a.NextHop >= prev.NextHop {
+			w.pending[k] = a
+		}
+	} else if prev != nil && (e.Hop >= prev.NextHop || (e.Hop+1 == prev.NextHop && e.StateSeq >= prev.WinningK)) {
 		delete(w.pending, k)
 	}
 	return nil

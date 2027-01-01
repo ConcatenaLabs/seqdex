@@ -340,6 +340,14 @@ func (s *CrossSession) Settle(completedA [64]byte, now uint64) ([64]byte, error)
 }
 
 // Completed returns both completed signatures of a settled session.
+// AdaptorLocked reports whether leg A's adaptor signature has been accepted.
+// Once true, expiry or abort cannot recall a released signature.
+func (s *CrossSession) AdaptorLocked() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.haveA
+}
+
 func (s *CrossSession) Completed() (a, b [64]byte, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

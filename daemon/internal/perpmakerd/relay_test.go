@@ -247,3 +247,115 @@ func TestTwoVaultCross(t *testing.T) {
 		t.Fatal("missing committed cross")
 	}
 }
+
+func TestCrossLockedAndSettledReservations(t *testing.T) {
+	c, v, trader := fixture(t)
+	ctx := context.Background()
+	setup := func() (*Daemon, perprelay.CrossTerms, perpmaker.FillRequest, [64]byte) {
+		d, err := New(c, Options{Feed: StaticFeed(v)})
+		must(t, err)
+		vault, prev, err := d.engine.Vault(d.vaultID)
+		must(t, err)
+		makeLeg := func(vt perpmath.Vault, delta int64, role perpmath.Role, key [32]byte) perprelay.Leg {
+			step := perpmath.Step{Time: uint32(now()), Fills: []perpmath.Fill{{MarketID: 1, Delta: delta, Price: 10010000000, Role: role}}}
+			next, err := vt.ApplyFills(prev, perpmath.Oracle{Feeds: v.Feeds}, step)
+			must(t, err)
+			return perprelay.Leg{Signer: key, Vault: vt, Prev: prev, Next: next, Step: step}
+		}
+		other := vault
+		other.Domain.VaultID[0] ^= 1
+		terms := perprelay.CrossTerms{MarketID: 1, ExpiresAt: now() + 60,
+			A: makeLeg(vault, 100, perpmath.Taker, d.signer.public),
+			B: makeLeg(other, -100, perpmath.Maker, trader.public)}
+		terms.Point[0] = 2
+		copy(terms.Point[1:], trader.public[:])
+		fills, err := perpmath.CrossEntry(terms.A.Step.Fills[0], 9990000000, perpmath.Taker)
+		must(t, err)
+		r := perpmaker.FillRequest{VaultID: d.vaultID, Cross: true, Step: perpmath.Step{Time: uint32(now()), Fills: fills}}
+		p, err := d.EvaluateFill(ctx, r)
+		must(t, err)
+		sig, err := trader.sign(p.Digest)
+		must(t, err)
+		return d, terms, r, sig
+	}
+
+	// Locked cross cannot be cleared by expiry or abort.
+	d, terms, r, sig := setup()
+	locked, err := d.EvaluateCross(ctx, terms, settledLegs{})
+	must(t, err)
+	must(t, locked.LockLegA(perprelay.AdaptorSig{}, now()))
+	d.expireCross(terms.ExpiresAt)
+	if d.cross == nil {
+		t.Fatal("expired locked cross cleared reservation")
+	}
+	if err = d.AbortCross(locked); !errors.Is(err, perpmaker.ErrBusy) || d.cross == nil {
+		t.Fatalf("aborted locked cross cleared reservation: %v", err)
+	}
+	if _, err = d.Fill(ctx, r, sig); !errors.Is(err, perpmaker.ErrBusy) {
+		t.Fatalf("fill bypassed locked cross: %v", err)
+	}
+	if _, err = d.EvaluateCross(ctx, terms, digestOnly{}); !errors.Is(err, perpmaker.ErrBusy) {
+		t.Fatalf("evaluate bypassed locked cross: %v", err)
+	}
+
+	// Settled cross committed after expiry still stores n+1 checkpoint in the watchtower.
+	d, terms, _, _ = setup()
+	probe, err := d.EvaluateCross(ctx, terms, digestOnly{})
+	must(t, err)
+	a, b := probe.Digests()
+	must(t, d.AbortCross(probe))
+	sigB, err := trader.sign(b)
+	must(t, err)
+	settled, err := d.EvaluateCross(ctx, terms, settledLegs{sigB})
+	must(t, err)
+	must(t, settled.LockLegA(perprelay.AdaptorSig{}, now()))
+	must(t, settled.LockLegB(func([32]byte, perprelay.AdaptorPoint) (perprelay.AdaptorSig, error) {
+		return perprelay.AdaptorSig{}, nil
+	}, now()))
+	sigA, err := d.signer.sign(a)
+	must(t, err)
+	_, err = settled.Settle(sigA, now())
+	must(t, err)
+	d.expireCross(terms.ExpiresAt)
+	if d.cross == nil {
+		t.Fatal("expired settled cross cleared reservation")
+	}
+	sigT, err := trader.sign(a)
+	must(t, err)
+	cp, err := d.CommitCross(settled, sigT)
+	must(t, err)
+	if cp.State.Seq != 1 || d.cross != nil {
+		t.Fatalf("expected committed settled cross, seq=%d cross=%v", cp.State.Seq, d.cross)
+	}
+
+	// Settled cross committed after a contest event still records n+1 checkpoint in the watchtower.
+	d, terms, _, _ = setup()
+	probe2, err := d.EvaluateCross(ctx, terms, digestOnly{})
+	must(t, err)
+	a2, b2 := probe2.Digests()
+	must(t, d.AbortCross(probe2))
+	sigB2, err := trader.sign(b2)
+	must(t, err)
+	settled2, err := d.EvaluateCross(ctx, terms, settledLegs{sigB2})
+	must(t, err)
+	must(t, settled2.LockLegA(perprelay.AdaptorSig{}, now()))
+	must(t, settled2.LockLegB(func([32]byte, perprelay.AdaptorPoint) (perprelay.AdaptorSig, error) {
+		return perprelay.AdaptorSig{}, nil
+	}, now()))
+	sigA2, err := d.signer.sign(a2)
+	must(t, err)
+	_, err = settled2.Settle(sigA2, now())
+	must(t, err)
+	ev := perprelay.L1Event{Kind: perprelay.InitiateExit, VaultID: d.vaultID, Epoch: c.Vault.Epoch, StateSeq: 0}
+	must(t, d.watch.event(ev))
+	sigT2, err := trader.sign(a2)
+	must(t, err)
+	cp2, err := d.CommitCross(settled2, sigT2)
+	if !errors.Is(err, ErrContested) || cp2.State.Seq != 1 {
+		t.Fatalf("expected ErrContested with seq 1 checkpoint, got seq=%d err=%v", cp2.State.Seq, err)
+	}
+	key := epoch{d.vaultID, c.Vault.Epoch}
+	if act := d.watch.pending[key]; act == nil || act.WinningK != 1 || act.NextHop != 1 {
+		t.Fatalf("watchtower missing challenge for contested settled cross: %+v", act)
+	}
+}

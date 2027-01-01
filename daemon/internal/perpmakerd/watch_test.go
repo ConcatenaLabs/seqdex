@@ -146,6 +146,32 @@ func TestReplayKeepsFailedChallenge(t *testing.T) {
 	}
 }
 
+func TestReplayHigherCheckpointKeepsChallenge(t *testing.T) {
+	c, v, trader := fixture(t)
+	k4 := signedCheckpoint(t, c, trader, 4)
+	k5 := signedCheckpoint(t, c, trader, 5)
+	events := []perprelay.L1Event{
+		{Kind: perprelay.InitiateExit, VaultID: k4.VaultID, Epoch: k4.FundingEpoch, StateSeq: 1},
+		{Kind: perprelay.ChallengeHigherState, VaultID: k4.VaultID, Epoch: k4.FundingEpoch, StateSeq: 2, Hop: 1},
+	}
+	c.ChainFile = writeJSON(t, ChainView{Genesis: c.Genesis, Checkpoints: []perprelay.Checkpoint{k4}, Events: events})
+	var got []perprelay.ChallengeAction
+	emit := func(_ context.Context, a perprelay.ChallengeAction) error {
+		got = append(got, a)
+		return nil
+	}
+	d, err := New(c, Options{Feed: StaticFeed(v), Broadcaster: broadcastFunc(emit)})
+	must(t, err)
+	ctx := context.Background()
+	must(t, d.PollChallenges(ctx))
+	d.watch.observer = FileObserver(writeJSON(t, ChainView{Genesis: c.Genesis, Checkpoints: []perprelay.Checkpoint{k5}, Events: events}))
+	must(t, d.PollChallenges(ctx))
+	must(t, d.PollChallenges(ctx))
+	if len(got) != 2 || got[1].NextHop != 2 || got[1].WinningK != 5 || len(d.watch.pending) != 0 {
+		t.Fatalf("lost higher-checkpoint challenge: %+v pending=%d", got, len(d.watch.pending))
+	}
+}
+
 func TestReportOnlyKeepsChallenge(t *testing.T) {
 	c, v, trader := fixture(t)
 	cp := signedCheckpoint(t, c, trader, 4)
