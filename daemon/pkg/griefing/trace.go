@@ -177,6 +177,8 @@ func (s *TraceSet) walkBFS(candidate Outpoint, height uint32, graph Graph, surge
 				parentHeight = ptx.Height
 				visited[input.TxID] = parentHeight
 				queue = append(queue, input.TxID)
+			} else if parentHeight > curHeight {
+				return InvalidGraph, len(visited)
 			}
 			if parentHeight == curHeight {
 				if sameHeightSeen[cur] == nil {

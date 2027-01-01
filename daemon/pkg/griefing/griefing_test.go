@@ -260,6 +260,19 @@ func TestTraceLimits(t *testing.T) {
 		point(4).TxID: {100, nil},
 	}
 	expectTrace(t, s.Check(point(1), 100, diamond, true), true, Clear, 4)
+	// Mixed-height cycle and height inversion through a visited parent must fail closed.
+	mixedCycle := Graph{
+		point(1).TxID: {100, []Outpoint{point(2)}},
+		point(2).TxID: {99, []Outpoint{point(1)}},
+	}
+	inversion := Graph{
+		point(1).TxID: {100, []Outpoint{point(2), point(3)}},
+		point(2).TxID: {100, nil},
+		point(3).TxID: {99, []Outpoint{point(2)}},
+	}
+	lowCutoff := snapshot(t, 10, Restriction{root, 99, 0})
+	expectTrace(t, lowCutoff.Check(point(1), 100, mixedCycle, true), false, InvalidGraph, 2)
+	expectTrace(t, lowCutoff.Check(point(1), 100, inversion, true), false, InvalidGraph, 3)
 }
 
 func TestCooldownScopeAndDecay(t *testing.T) {
