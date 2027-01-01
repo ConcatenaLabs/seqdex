@@ -32,10 +32,11 @@ const (
 	EmergencyRefundLeaf
 )
 
-// LadderEntry contains decoded transaction data. The wallet supplies the
-// actual virtual size, verified unblindings, and Elements TapSighash computed
-// locally for vin[0] and this leaf from the complete transaction and prevouts.
-// Never accept a digest supplied by a counterparty.
+// LadderEntry contains decoded transaction data and openings for vout[0]
+// and vout[2]. The wallet supplies the actual virtual size and computes Digest
+// locally as the Elements TapSighash for vin[0] and this leaf from the complete
+// transaction and prevouts. VerifyPayLockTerms checks the signature against
+// Digest without recomputing it. Never accept a digest from a counterparty.
 type LadderEntry struct {
 	Leaf      Leaf
 	Inputs    []Input
@@ -44,6 +45,8 @@ type LadderEntry struct {
 	Sighash   byte
 	Digest    [32]byte
 	Signature []byte
+
+	ReceiptOpening, CarrierOpening *Opening
 }
 
 // PayLockTerms binds all three ladders to one disclosed lock and escrow.
@@ -52,6 +55,7 @@ type PayLockTerms struct {
 	FeeMode                        FeeMode
 	LockTxID                       [32]byte
 	Lock                           Coin
+	LockOpening                    *Opening
 	BtcFeeCredit                   AssetID
 	PSat                           uint64
 	BuyerKey, SellerKey            [32]byte
@@ -65,6 +69,9 @@ func VerifyPayLockTerms(t PayLockTerms) error {
 		t.Lock.Supervised || !t.Lock.confidential() || t.Lock.Asset == t.BtcFeeCredit ||
 		!spendable(t.BuyerSPK) || !spendable(t.MakerRefundSPK) {
 		return ErrTerms
+	}
+	if t.LockOpening == nil || t.Lock.verify(*t.LockOpening) != nil {
+		return ErrOpening
 	}
 	for i, ladder := range [][]LadderEntry{t.Claim, t.Refund, t.EmergencyRefund} {
 		leaf := Leaf(i + 1)
@@ -130,9 +137,14 @@ func (t PayLockTerms) checkEntry(e LadderEntry, recipient, escrow []byte) (uint6
 		return 0, ErrCredit
 	}
 	carrier := out[2]
+	// A surjection proof needs a fresh carrier generator even at zero value.
 	if carrier.Supervised || carrier.Value != 0 || !carrier.confidential() ||
-		!IsDataFreeBurn(carrier.Script, carrier.Nonce) {
+		carrier.AssetGenerator == t.Lock.AssetGenerator || !IsDataFreeBurn(carrier.Script, carrier.Nonce) {
 		return 0, ErrCarrier
+	}
+	if e.ReceiptOpening == nil || out[0].verify(*e.ReceiptOpening) != nil ||
+		e.CarrierOpening == nil || carrier.verify(*e.CarrierOpening) != nil {
+		return 0, ErrOpening
 	}
 	// The escrow and fee paths are explicit. Only the re-blinded receipt
 	// and carrier can contribute to the lock's commitment balance.

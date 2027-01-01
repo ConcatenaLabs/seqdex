@@ -12,18 +12,21 @@ func payLock(t *testing.T) PayLockTerms {
 	buyer, _ := btcec.PrivKeyFromBytes([]byte{27})
 	seller, _ := btcec.PrivKeyFromBytes([]byte{41})
 	a := Amount{Asset: AssetID{3}, Value: 20}
+	lockOpening := Opening{scalar(5), scalar(9)}
 	terms := PayLockTerms{
 		FeeMode: PrepaidCredit, PSat: 500, BtcFeeCredit: AssetID{4}, LockTxID: scalar(7),
-		Lock:     committed(t, a, Opening{scalar(5), scalar(9)}),
+		Lock: committed(t, a, lockOpening), LockOpening: &lockOpening,
 		BuyerSPK: []byte{0x51}, MakerRefundSPK: []byte{0x52},
 	}
 	copy(terms.BuyerKey[:], schnorr.SerializePubKey(buyer.PubKey()))
 	copy(terms.SellerKey[:], schnorr.SerializePubKey(seller.PubKey()))
 	credit := Coin{Amount: Amount{Asset: terms.BtcFeeCredit, Value: terms.PSat}}
 	funding := Coin{Amount: Amount{Asset: AssetID{5}, Value: 40}}
-	receipt := committed(t, a, Opening{scalar(2), scalar(4)})
+	receiptOpening := Opening{scalar(2), scalar(4)}
+	receipt := committed(t, a, receiptOpening)
 	// 20*(5-2)+(9-4) = 65.
-	carrier := committed(t, Amount{Asset: a.Asset}, Opening{scalar(8), scalar(65)})
+	carrierOpening := Opening{scalar(8), scalar(65)}
+	carrier := committed(t, Amount{Asset: a.Asset}, carrierOpening)
 	for i, ladder := range []*[]LadderEntry{&terms.Claim, &terms.Refund, &terms.EmergencyRefund} {
 		key, recipient, escrow := seller, terms.MakerRefundSPK, terms.MakerRefundSPK
 		if i == 0 {
@@ -31,6 +34,7 @@ func payLock(t *testing.T) PayLockTerms {
 		}
 		for j, fee := range []uint64{20, 40} {
 			e := LadderEntry{Leaf: Leaf(i + 1), VSize: 200, Digest: scalar(byte(2*i + j + 1)),
+				ReceiptOpening: &receiptOpening, CarrierOpening: &carrierOpening,
 				Inputs: []Input{
 					{OutPoint{terms.LockTxID, 0}, terms.Lock},
 					{OutPoint{terms.LockTxID, 1}, credit},
@@ -69,6 +73,8 @@ func TestPayLockTerms(t *testing.T) {
 		"zero price":           {ErrTerms, func(p *PayLockTerms) { p.PSat = 0 }},
 		"supervised":           {ErrTerms, func(p *PayLockTerms) { p.Lock.Supervised = true }},
 		"explicit lock":        {ErrTerms, func(p *PayLockTerms) { p.Lock.AssetGenerator = Point{} }},
+		"missing lock opening": {ErrOpening, func(p *PayLockTerms) { p.LockOpening = nil }},
+		"wrong lock opening":   {ErrOpening, func(p *PayLockTerms) { p.LockOpening.R = scalar(10) }},
 		"bad key":              {ErrTerms, func(p *PayLockTerms) { p.SellerKey = [32]byte{} }},
 		"wrong signer":         {ErrSignature, func(p *PayLockTerms) { p.BuyerKey = p.SellerKey }},
 		"missing claim":        {ErrLadder, func(p *PayLockTerms) { p.Claim = nil }},
@@ -119,7 +125,6 @@ func TestPayLockEntries(t *testing.T) {
 		"carrier nonce":    {ErrCarrier, func(e *LadderEntry) { e.Outputs[2].Nonce = []byte{1} }},
 		"carrier payload":  {ErrCarrier, func(e *LadderEntry) { e.Outputs[2].Script = []byte{0x6a, 0} }},
 		"explicit carrier": {ErrCarrier, func(e *LadderEntry) { e.Outputs[2].ValueCommitment = Point{} }},
-		"unbalanced":       {ErrBalance, func(e *LadderEntry) { e.Outputs[2].ValueCommitment = point(2) }},
 		"fee generator":    {ErrFee, func(e *LadderEntry) { e.Inputs[2].AssetGenerator = point(3) }},
 		"fee commitment":   {ErrFee, func(e *LadderEntry) { e.Inputs[2].ValueCommitment = point(4) }},
 		"zero vsize":       {ErrFee, func(e *LadderEntry) { e.VSize = 0 }},
@@ -127,6 +132,15 @@ func TestPayLockEntries(t *testing.T) {
 		"missing fee":      {ErrFee, func(e *LadderEntry) { e.Outputs = e.Outputs[:4] }},
 		"bad change":       {ErrFee, func(e *LadderEntry) { e.Outputs[3].Value++ }},
 		"missing change":   {ErrFee, func(e *LadderEntry) { e.Outputs = append(e.Outputs[:3], e.Outputs[4]) }},
+
+		"missing receipt opening": {ErrOpening, func(e *LadderEntry) { e.ReceiptOpening = nil }},
+		"missing carrier opening": {ErrOpening, func(e *LadderEntry) { e.CarrierOpening = nil }},
+		"wrong receipt opening":   {ErrOpening, func(e *LadderEntry) { e.ReceiptOpening.R = scalar(7) }},
+		"wrong carrier opening":   {ErrOpening, func(e *LadderEntry) { e.CarrierOpening.S = scalar(7) }},
+		"unbalanced": {ErrBalance, func(e *LadderEntry) {
+			e.CarrierOpening.R = scalar(2)
+			e.Outputs[2].ValueCommitment = point(2)
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := payLock(t)
@@ -134,6 +148,26 @@ func TestPayLockEntries(t *testing.T) {
 			check(t, VerifyPayLockTerms(p), tc.want)
 		})
 	}
+}
+
+func TestPayLockFalseSplit(t *testing.T) {
+	p := payLock(t)
+	e := &p.Claim[0]
+	receipt, carrier := &e.Outputs[0], &e.Outputs[2]
+	// The commitments balance because 1*2 + 4 + 19*3 + 46 = 20*5 + 9.
+	e.CarrierOpening = &Opening{scalar(3), scalar(46)}
+	receipt.Coin = committed(t, Amount{Asset: p.Lock.Asset, Value: 1}, *e.ReceiptOpening)
+	carrier.Coin = committed(t, Amount{Asset: p.Lock.Asset, Value: 19}, *e.CarrierOpening)
+	receipt.Value, carrier.Value = 20, 0
+	check(t, VerifyPayLockTerms(p), ErrOpening)
+}
+
+func TestPayLockReusedCarrierGenerator(t *testing.T) {
+	p := payLock(t)
+	e := &p.Claim[0]
+	e.CarrierOpening = &Opening{S: p.LockOpening.S, R: e.CarrierOpening.R}
+	e.Outputs[2].Coin = committed(t, e.Outputs[2].Amount, *e.CarrierOpening)
+	check(t, VerifyPayLockTerms(p), ErrCarrier)
 }
 
 func TestFullWidthRate(t *testing.T) {

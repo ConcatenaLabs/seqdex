@@ -2,6 +2,7 @@ package confbook
 
 import (
 	"bytes"
+	"fmt"
 	"math/bits"
 	"time"
 
@@ -19,6 +20,9 @@ const (
 	ErrState           Rejection = "invalid swap transition"
 	ErrTimeout         Rejection = "maker countersign deadline reached"
 )
+
+// ErrRecoveredNow tells the wallet to self-spend its inputs once.
+var ErrRecoveredNow = fmt.Errorf("%w, self-spend taker inputs now", ErrTimeout)
 
 type OutPoint struct {
 	TxID [32]byte
@@ -62,7 +66,7 @@ type Quote struct {
 }
 
 // SwapInput describes a wallet-resolved prevout. Taker ownership is determined
-// locally. Taker inputs always require openings. Maker openings are local
+// locally. Confidential taker inputs require openings. Maker openings are local
 // to BlindLast and can be omitted from the taker's view of the prevouts.
 type SwapInput struct {
 	Input
@@ -157,7 +161,7 @@ func NewSession(q Quote, r SwapRequest) (*Session, error) {
 			if err := in.Coin.verify(*in.Opening); err != nil {
 				return nil, err
 			}
-		} else if in.Taker || in.Asset == q.FeeCredit && in.explicit() {
+		} else if in.Taker && !in.explicit() || in.Asset == q.FeeCredit && in.explicit() {
 			return nil, ErrOpening
 		}
 		value, err := in.Coin.valuePoint()
@@ -340,9 +344,13 @@ func (s *Session) Recover(now time.Time) bool {
 }
 
 // CountersignAndBroadcast records successful completion of both maker
-// actions. Check expiry even when the timer event has not arrived yet.
+// actions. If the countersign triggers recovery, it returns ErrRecoveredNow.
+// Later attempts return plain ErrTimeout.
 func (s *Session) CountersignAndBroadcast(now time.Time) error {
-	if s.Recover(now) || s.state == Recovered {
+	if s.Recover(now) {
+		return ErrRecoveredNow
+	}
+	if s.state == Recovered {
 		return ErrTimeout
 	}
 	if s.state != TakerSigned || now.Before(s.signedAt) {

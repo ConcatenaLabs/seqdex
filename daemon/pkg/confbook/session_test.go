@@ -24,20 +24,27 @@ func address(t *testing.T, hrp string, version byte, key Point, length int) stri
 
 func TestBlindingKey(t *testing.T) {
 	key := point(7)
-	for _, prefix := range []string{"lq", "el", "tlq"} {
-		for _, v := range []byte{0, 1} {
-			got, err := BlindingKey(address(t, prefix, v, key, 32))
+	for _, program := range []struct {
+		version byte
+		length  int
+	}{{0, 20}, {0, 32}, {1, 32}} {
+		for _, prefix := range []string{"sqb", "tsqb", "bcrt"} {
+			got, err := BlindingKey(address(t, prefix, program.version, key, program.length))
 			check(t, err, nil)
 			if got != key {
 				t.Fatal("wrong blinding key")
 			}
 		}
+		for _, prefix := range []string{"lq", "tlq", "el"} {
+			_, err := BlindingKey(address(t, prefix, program.version, key, program.length))
+			check(t, err, ErrOffer)
+		}
 	}
-	a := address(t, "el", 0, key, 20)
-	for _, bad := range []string{"", "lq1", "el1qqqqqqqqqqqq", "tlq1" + strings.Repeat("a", 200),
+	a := address(t, "bcrt", 0, key, 20)
+	for _, bad := range []string{"", "sqb1", "bcrt1qqqqqqqqqqqq", "tsqb1" + strings.Repeat("a", 200),
 		strings.ToUpper(a[:1]) + a[1:], a[:len(a)-1] + "q", a + "1", address(t, "bc", 0, key, 20),
-		address(t, "lq", 0, Point{2}, 20), address(t, "el", 0, Point{4}, 32),
-		address(t, "el", 1, key, 20), address(t, "tlq", 0, key, 19)} {
+		address(t, "sqb", 0, Point{2}, 20), address(t, "bcrt", 0, Point{4}, 32),
+		address(t, "bcrt", 1, key, 20), address(t, "tsqb", 0, key, 19)} {
 		_, err := BlindingKey(bad)
 		check(t, err, ErrOffer)
 	}
@@ -45,7 +52,7 @@ func TestBlindingKey(t *testing.T) {
 
 func TestRegistry(t *testing.T) {
 	var r Registry
-	o := Offer{ID: "first", BlindingAddress: address(t, "tlq", 0, point(2), 20)}
+	o := Offer{ID: "first", BlindingAddress: address(t, "tsqb", 0, point(2), 20)}
 	now := time.Time{}
 	check(t, r.Register(Offer{}), ErrOffer)
 	check(t, r.Register(Offer{Supervised: true}), ErrSupervised)
@@ -140,6 +147,21 @@ func swap(t *testing.T) (*Session, SwapAccept, map[uint32]Opening) {
 	a.Proof, err = MarshalProof(proof)
 	check(t, err, nil)
 	return s, a, taker
+}
+
+func TestExplicitTakerInput(t *testing.T) {
+	q, r := request(t)
+	in := &r.Inputs[0]
+	in.Coin, in.Opening = Coin{Amount: in.Amount}, nil
+	_, err := NewSession(q, r)
+	check(t, err, nil)
+	local := make([]Opening, len(r.Outputs))
+	check(t, BlindLast(q, r, local), nil)
+
+	in.Asset = q.FeeCredit
+	_, err = NewSession(q, r)
+	check(t, err, ErrInputs)
+	check(t, BlindLast(q, r, local), ErrInputs)
 }
 
 func TestRequestRejections(t *testing.T) {
@@ -303,7 +325,12 @@ func TestRecovery(t *testing.T) {
 		if timerFirst && !s.Recover(deadline) {
 			t.Fatal("missed recovery")
 		}
-		check(t, s.CountersignAndBroadcast(deadline), ErrTimeout)
+		err := s.CountersignAndBroadcast(deadline)
+		if timerFirst {
+			check(t, err, ErrTimeout)
+		} else if !errors.Is(err, ErrTimeout) || !errors.Is(err, ErrRecoveredNow) {
+			t.Fatalf("missing recovery signal on late countersign, got %v", err)
+		}
 		check(t, s.CountersignAndBroadcast(deadline.Add(time.Hour)), ErrTimeout)
 		if s.State() != Recovered || s.Recover(deadline) {
 			t.Fatal("recovery must run once")

@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/vulpemventures/go-elements/blech32"
+	"github.com/aejkcs50/seqdex/daemon/pkg/seqnet"
 )
 
 const (
@@ -21,34 +21,25 @@ type Offer struct {
 	Supervised      bool
 }
 
-// BlindingKey verifies a Blech32 v0 or Blech32m v1 address and extracts its
-// compressed blinding key. Check the separator first so Decode always has
-// at least one version symbol before its twelve checksum symbols.
+// BlindingKey extracts the compressed key from a Sequentia Blech32 v0
+// or Blech32m v1 address.
 func BlindingKey(address string) (Point, error) {
 	var key Point
-	// The longest encoding has "tlq1", version, 104 data symbols (a
+	// The longest encoding has "tsqb1" or "bcrt1", version, 104 data symbols (a
 	// 33-byte key and 32-byte program) and a 12-symbol checksum.
-	if len(address) > 4+1+104+12 {
+	if len(address) > 5+1+104+12 {
 		return key, ErrOffer
 	}
-	sep := strings.LastIndexByte(address, '1')
-	if sep < 0 || len(address[sep+1:]) < 13 {
+	bl, err := seqnet.DecodeBlech32(address)
+	if err != nil || bl.Version > 1 || !(len(bl.Program) == 32 || bl.Version == 0 && len(bl.Program) == 20) {
 		return key, ErrOffer
 	}
-	switch address[:sep] {
-	case "lq", "tlq", "el":
+	switch bl.Prefix {
+	case seqnet.SequentiaMainnet.Blech32, seqnet.SequentiaTestnet.Blech32, seqnet.SequentiaRegtest.Blech32:
 	default:
 		return key, ErrOffer
 	}
-	_, data, err := blech32.Decode(address)
-	if err != nil {
-		return key, ErrOffer
-	}
-	payload, err := blech32.ConvertBits(data[1:], 5, 8, false)
-	if err != nil || !(len(payload) == 65 || data[0] == 0 && len(payload) == 53) {
-		return key, ErrOffer
-	}
-	copy(key[:], payload)
+	copy(key[:], bl.PublicKey)
 	if _, err := parse(key); err != nil {
 		return Point{}, ErrOffer
 	}
