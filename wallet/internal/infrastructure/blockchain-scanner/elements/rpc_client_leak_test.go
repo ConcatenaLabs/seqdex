@@ -55,29 +55,40 @@ func clientConns(t *testing.T, port string) int {
 		t.Fatal(err)
 	}
 	far := fmt.Sprintf(":%04X", p)
-	mine := socketInodes(t)
-	active := map[string]bool{}
-	for _, f := range []string{"/proc/self/net/tcp", "/proc/self/net/tcp6"} {
-		b, err := os.ReadFile(f)
-		if err != nil {
-			continue
-		}
-		// sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode ...
-		for _, line := range strings.Split(string(b), "\n")[1:] {
-			fs := strings.Fields(line)
-			// Only TCP_ESTABLISHED (01) and TCP_SYN_SENT (02) count.
-			if len(fs) > 9 && (fs[3] == "01" || fs[3] == "02") && strings.HasSuffix(fs[2], far) && mine[fs[9]] {
-				active[fs[9]] = true
+	scan := func() int {
+		mine := socketInodes(t)
+		active := map[string]bool{}
+		for _, f := range []string{"/proc/self/net/tcp", "/proc/self/net/tcp6"} {
+			b, err := os.ReadFile(f)
+			if err != nil {
+				continue
+			}
+			// sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode ...
+			for _, line := range strings.Split(string(b), "\n")[1:] {
+				fs := strings.Fields(line)
+				// Only TCP_ESTABLISHED (01) and TCP_SYN_SENT (02) count.
+				if len(fs) > 9 && (fs[3] == "01" || fs[3] == "02") && strings.HasSuffix(fs[2], far) && mine[fs[9]] {
+					active[fs[9]] = true
+				}
 			}
 		}
-	}
-	// net/http can start a replacement dial before closing the old socket.
-	// Keep only sockets open across the non-atomic /proc scan.
-	n := 0
-	for inode := range socketInodes(t) {
-		if active[inode] {
-			n++
+		n := 0
+		for inode := range socketInodes(t) {
+			if active[inode] {
+				n++
+			}
 		}
+		return n
+	}
+	// net/http's persistConn.closeLocked calls decConnsPerHost before
+	// pc.conn.Close(). A replacement dial can therefore start before a closing
+	// socket disappears from /proc. Rebuild the active set on up to two fresh
+	// rescans spaced 50ms apart so a persistent cap breach with turnover still
+	// fails while a transient closeLocked overlap settles.
+	n := scan()
+	for retry := 0; retry < 2 && n > rpcMaxConns; retry++ {
+		time.Sleep(50 * time.Millisecond)
+		n = scan()
 	}
 	return n
 }
@@ -104,6 +115,14 @@ func TestRpcClientHoldsNoConnectionAfterATimeout(t *testing.T) {
 	defer close(release)
 
 	c := &rpcClient{serverAddr: srv.URL, httpClient: newHTTPClient(false, 1), timeout: 1}
+	tr, ok := c.httpClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("unexpected transport type %T", c.httpClient.Transport)
+	}
+	if tr.MaxConnsPerHost != rpcMaxConns || tr.MaxIdleConnsPerHost != rpcMaxConns {
+		t.Fatalf("transport limits MaxConnsPerHost=%d MaxIdleConnsPerHost=%d, want %d",
+			tr.MaxConnsPerHost, tr.MaxIdleConnsPerHost, rpcMaxConns)
+	}
 	u, err := url.Parse(srv.URL)
 	if err != nil {
 		t.Fatal(err)
