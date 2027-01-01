@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -34,6 +36,10 @@ func TestOptions(t *testing.T) {
 		{"-genesis", chain, "-topic", "/locks"},
 		{"-genesis", chain, "-peer", "/ip4/127.0.0.1/tcp/1234"},
 		{"-genesis", chain, "-seqob-upstream", "file:///tmp"},
+		{"-genesis", chain, "-seqob-mount", "/seqob/../api=http://localhost"},
+		{"-genesis", chain, "-seqob-mount", "/seqob=http://localhost", "-seqob-upstream", "http://localhost"},
+		{"-genesis", chain, "-seqob-mount", "/seqob=http://localhost?x=1"},
+		{"-genesis", chain, "-seqob-mount", "seqob=http://localhost"},
 		{"-genesis", chain, "-seqob-upstream", "http://localhost/other"},
 	} {
 		if _, err := parseOptions(args); err == nil {
@@ -150,18 +156,18 @@ func TestProxy(t *testing.T) {
 	defer m.Close()
 	s := httptest.NewServer(handler(m, opts))
 	defer s.Close()
-	for _, path := range []string{"/seqob", "/seqob/offers/one%2Ftwo?side=sell", "/seqob-v2/locks"} {
+	for path, want := range map[string]string{"/seqob": "/", "/seqob/offers/one%2Ftwo?side=sell": "/offers/one%2Ftwo?side=sell"} {
 		res, err := s.Client().Post(s.URL+path, "text/plain", strings.NewReader("payload"))
 		if err != nil {
 			t.Fatal(err)
 		}
 		body, err := io.ReadAll(res.Body)
 		res.Body.Close()
-		if err != nil || res.StatusCode != http.StatusCreated || string(body) != "POST "+path+" payload" {
+		if err != nil || res.StatusCode != http.StatusCreated || string(body) != "POST "+want+" payload" {
 			t.Fatalf("%s %q %v", res.Status, body, err)
 		}
 	}
-	res, err := s.Client().Get(s.URL + "/other")
+	res, err := s.Client().Get(s.URL + "/seqob-v2/locks")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +186,145 @@ func TestProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	kind, data, err := c.ReadMessage()
-	if err != nil || kind != websocket.TextMessage || string(data) != path+" hello" {
+	if err != nil || kind != websocket.TextMessage || string(data) != "/ws?market=1 hello" {
 		t.Fatalf("WS %q %v", data, err)
+	}
+}
+
+func TestSeqobMounts(t *testing.T) {
+	args := []string{"-genesis", chain}
+	for _, mount := range []string{"/seqob", "/seqob-v2"} {
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /v1/markets", func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, "%s %s", mount, r.Host)
+		})
+		up := httptest.NewServer(mux)
+		defer up.Close()
+		args = append(args, "-seqob-mount", mount+"="+up.URL)
+	}
+	opts, err := parseOptions(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := handler(nil, opts)
+	for mount, target := range opts.mounts {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", "http://outside.example"+mount+"/v1/markets", nil))
+		if w.Code != 200 || w.Body.String() != mount+" "+target.Host {
+			t.Fatalf("%s: %d %q", mount, w.Code, w.Body.String())
+		}
+	}
+	for _, path := range []string{"/seqob/../x", "/seqob/%2e%2E/v1/markets", "/seqob/a%2f..%2fx"} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("%s: %d", path, w.Code)
+		}
+	}
+}
+
+func TestIdentityFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "peer.key")
+	args := []string{"-genesis", chain, "-identity-file", path}
+	first, err := parseOptions(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode() != 0600 {
+		t.Fatal(info.Mode())
+	}
+	next, err := parseOptions(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !first.mesh.Identity.Equals(next.mesh.Identity) {
+		t.Fatal("identity changed")
+	}
+	for _, mode := range []os.FileMode{0644, 0000} {
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := parseOptions(args); err == nil {
+			t.Fatalf("accepted mode %o", mode)
+		}
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data[len(data)-1] ^= 1
+	for _, bad := range [][]byte{data, []byte("corrupt")} {
+		if err := os.WriteFile(path, bad, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := parseOptions(args); err == nil {
+			t.Fatal("accepted corrupt identity")
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || !reflect.DeepEqual(got, bad) {
+			t.Fatal("overwrote corrupt file")
+		}
+	}
+}
+
+func TestShutdownDrainsProxy(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-release:
+			w.WriteHeader(http.StatusNoContent)
+		case <-r.Context().Done():
+			t.Error("proxy canceled before shutdown drained")
+		}
+	}))
+	defer up.Close()
+	opts, err := parseOptions([]string{"-genesis", chain, "-seqob-upstream", up.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, opts, ln) }()
+	go func() {
+		select {
+		case <-started:
+			cancel()
+			// Wait until Shutdown has closed the listener before replying.
+			for {
+				conn, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+				if err != nil {
+					break
+				}
+				conn.Close()
+				time.Sleep(time.Millisecond)
+			}
+		case <-ctx.Done():
+		}
+		close(release)
+	}()
+	client := http.Client{Timeout: 6 * time.Second}
+	res, err := client.Get("http://" + ln.Addr().String() + "/seqob/v1/markets")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusNoContent {
+		t.Fatal(res.Status)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

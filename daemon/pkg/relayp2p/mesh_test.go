@@ -71,7 +71,6 @@ func eventually(t *testing.T, ok func() bool) {
 
 func signed(t *testing.T, topic relaymesh.Topic, id byte, size int, expired bool) *relaymesh.Envelope {
 	t.Helper()
-	key, _ := btcec.PrivKeyFromBytes([]byte{1})
 	ts := now()
 	if expired {
 		ts -= 600
@@ -80,12 +79,18 @@ func signed(t *testing.T, topic relaymesh.Topic, id byte, size int, expired bool
 		Topic: topic, Kind: relaymesh.KindOffer, OfferID: [32]byte{id}, Nonce: 1,
 		Timestamp: ts, ExpiresAtUnix: ts + 300, Payload: bytes.Repeat([]byte{id}, size),
 	}
+	sign(t, e)
+	return e
+}
+
+func sign(t *testing.T, e *relaymesh.Envelope) {
+	t.Helper()
+	key, _ := btcec.PrivKeyFromBytes([]byte{1})
 	copy(e.MakerPubkey[:], schnorr.SerializePubKey(key.PubKey()))
 	digest := e.SigningDigest()
 	sig, err := schnorr.Sign(key, digest[:])
 	check(t, err)
 	copy(e.Signature[:], sig.Serialize())
-	return e
 }
 
 // Wait for both edges to be grafted, without forwarding the readiness probe.
@@ -143,10 +148,10 @@ func TestBrowserListeners(t *testing.T) {
 	server := httptest.NewTLSServer(nil)
 	defer server.Close()
 	cfg := config()
-	cfg.Listen = []string{tcpAddr + "/wss", "/ip4/127.0.0.1/udp/0/quic-v1/webtransport", "/ip4/127.0.0.1/udp/0/webrtc-direct"}
+	cfg.Listen = []string{tcpAddr + "/wss", "/ip4/127.0.0.1/udp/0/webrtc-direct"}
 	cfg.WSSTLS = &tls.Config{Certificates: server.TLS.Certificates}
 	m := mesh(t, cfg)
-	if len(m.Addrs()) != 3 {
+	if len(m.Addrs()) != 2 {
 		t.Fatalf("listeners %v", m.Addrs())
 	}
 	for _, a := range m.Addrs() {
@@ -167,7 +172,7 @@ func TestBrowserListeners(t *testing.T) {
 			check(t, err)
 			continue
 		}
-		if len(hashes) == 0 || usesTLS != strings.Contains(a.String(), "/webtransport/") {
+		if len(hashes) == 0 || usesTLS {
 			t.Fatalf("unexpected browser metadata for %s", a)
 		}
 		// A fresh peer for each address prevents connection reuse.
@@ -221,7 +226,6 @@ func TestRejectBeforeForwarding(t *testing.T) {
 	name := locks.String()
 	for label, data := range map[string][]byte{
 		"malformed":     {1, 2},
-		"expired":       encode(signed(t, locks, 2, 1, true)),
 		"oversized":     append(encode(signed(t, locks, 3, relaymesh.MaxFrameBytes, false)), 0),
 		"wrong genesis": encode(signed(t, relaymesh.LocksTopic([32]byte{2}), 4, 1, false)),
 		"wrong topic":   encode(signed(t, relaymesh.PerpMakersTopic(genesis), 5, 1, false)),
@@ -233,6 +237,7 @@ func TestRejectBeforeForwarding(t *testing.T) {
 		}
 		check(t, src.Publish(ctx, data, pubsub.WithReadiness(pubsub.MinTopicSize(1))))
 	}
+	check(t, src.Publish(ctx, encode(signed(t, locks, 2, 1, true))))
 	check(t, src.Publish(ctx, valid))
 	msg, err := sink.Next(ctx)
 	check(t, err)
@@ -292,13 +297,7 @@ func TestSyncValidatesTransfers(t *testing.T) {
 			case relaymesh.ErrRecord:
 				wanted = map[[32]byte]bool{}
 			}
-			h, err := header(e)
-			check(t, err)
-			var frames bytes.Buffer
-			for _, frame := range [][]byte{h, e.Payload, end} {
-				check(t, writeFrame(&frames, frame))
-			}
-			if err := m.receiveRecords(&frames, locks, wanted); !errors.Is(err, test.want) {
+			if err := m.receiveRecords(records(t, e), "remote", locks, wanted); !errors.Is(err, test.want) {
 				t.Fatalf("got %v, want %v", err, test.want)
 			}
 			if len(m.Store().Keys(test.topic, now())) != 0 {

@@ -3,9 +3,11 @@ package relayp2p
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log"
 	"sync"
 	"time"
 
@@ -14,53 +16,59 @@ import (
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/transport/quic"
 	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
 	"github.com/libp2p/go-libp2p/p2p/transport/webrtc"
 	"github.com/libp2p/go-libp2p/p2p/transport/websocket"
-	"github.com/libp2p/go-libp2p/p2p/transport/webtransport"
 	ma "github.com/multiformats/go-multiaddr"
 )
 
-const DefaultSyncInterval = 30 * time.Second
+const (
+	DefaultSyncInterval   = 30 * time.Second
+	DefaultMakerPerMinute = 120
+	DefaultPeerPerMinute  = 600
+)
 
 type Config struct {
-	Listen       []string              // multiaddrs, default loopback TCP
-	Identity     crypto.PrivKey        // nil generates a fresh identity
-	WSSTLS       *tls.Config           // server certificate for /wss or /tls/ws
-	Store        relaymesh.StoreConfig // defaults to BIP-340 verification
-	Topics       []relaymesh.Topic
-	SyncInterval time.Duration // zero selects 30s, negative disables periodic sync
-	SyncTimeout  time.Duration // total per stream, default 10s
+	Bootstrap      []peer.AddrInfo
+	MakerPerMinute int                   // zero selects the default, ignored with a custom store limiter
+	PeerPerMinute  int                   // shared by gossip and sync, zero selects the default
+	Listen         []string              // multiaddrs, default loopback TCP
+	Identity       crypto.PrivKey        // nil generates a fresh identity
+	WSSTLS         *tls.Config           // server certificate for /wss or /tls/ws
+	Store          relaymesh.StoreConfig // defaults to BIP-340 verification
+	Topics         []relaymesh.Topic
+	SyncInterval   time.Duration // zero selects 30s, negative disables periodic sync
+	SyncTimeout    time.Duration // total per stream, default 10s
 }
 
 // Mesh owns the libp2p host and the store shared by both protocols.
 type Mesh struct {
-	host    host.Host
-	store   *relaymesh.Store
-	topics  map[relaymesh.Topic]*pubsub.Topic
-	ctx     context.Context
-	cancel  context.CancelFunc
-	timeout time.Duration
-	wg      sync.WaitGroup
+	host        host.Host
+	peerLimiter *relaymesh.WindowLimiter
+	inbound     chan struct{}
+	store       *relaymesh.Store
+	topics      map[relaymesh.Topic]*pubsub.Topic
+	ctx         context.Context
+	cancel      context.CancelFunc
+	timeout     time.Duration
+	wg          sync.WaitGroup
 }
 
 func newHost(cfg Config) (host.Host, error) {
-	opts := []libp2p.Option{libp2p.NoListenAddrs, libp2p.DisableRelay()}
+	// Keep WebTransport disabled while libp2p depends on webtransport-go v0.9.0.
+	opts := []libp2p.Option{
+		libp2p.NoListenAddrs, libp2p.DisableRelay(), libp2p.NoTransports,
+		libp2p.Transport(tcp.NewTCPTransport),
+		libp2p.Transport(libp2pquic.NewTransport),
+		libp2p.Transport(websocket.New, websocket.WithTLSConfig(cfg.WSSTLS)),
+		libp2p.Transport(libp2pwebrtc.New),
+	}
 	if cfg.Identity != nil {
 		opts = append(opts, libp2p.Identity(cfg.Identity))
-	}
-	// The default transport set supports all five transports. Override it
-	// only when we need to supply a server certificate to WebSocket.
-	if cfg.WSSTLS != nil {
-		opts = append(opts,
-			libp2p.Transport(tcp.NewTCPTransport),
-			libp2p.Transport(libp2pquic.NewTransport),
-			libp2p.Transport(websocket.New, websocket.WithTLSConfig(cfg.WSSTLS)),
-			libp2p.Transport(libp2pwebtransport.New),
-			libp2p.Transport(libp2pwebrtc.New))
 	}
 	h, err := libp2p.New(opts...)
 	if err != nil {
@@ -98,6 +106,23 @@ func New(parent context.Context, cfg Config) (*Mesh, error) {
 	if cfg.Store.Policy.Verifier == nil {
 		cfg.Store.Policy.Verifier = relaymesh.VerifierFunc(verify)
 	}
+	if cfg.Store.Limiter == nil {
+		if cfg.MakerPerMinute == 0 {
+			cfg.MakerPerMinute = DefaultMakerPerMinute
+		}
+		limiter, err := relaymesh.NewWindowLimiter(cfg.MakerPerMinute, 60, 16384)
+		if err != nil {
+			return nil, err
+		}
+		cfg.Store.Limiter = limiter
+	}
+	if cfg.PeerPerMinute == 0 {
+		cfg.PeerPerMinute = DefaultPeerPerMinute
+	}
+	peerLimiter, err := relaymesh.NewWindowLimiter(cfg.PeerPerMinute, 60, 4096)
+	if err != nil {
+		return nil, err
+	}
 	store, err := relaymesh.NewStore(cfg.Store)
 	if err != nil {
 		return nil, err
@@ -118,10 +143,13 @@ func New(parent context.Context, cfg Config) (*Mesh, error) {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	m := &Mesh{
-		host: h, store: store, topics: make(map[relaymesh.Topic]*pubsub.Topic),
-		ctx: ctx, cancel: cancel, timeout: cfg.SyncTimeout,
+		host: h, store: store, peerLimiter: peerLimiter, inbound: make(chan struct{}, maxInboundSync),
+		topics: make(map[relaymesh.Topic]*pubsub.Topic),
+		ctx:    ctx, cancel: cancel, timeout: cfg.SyncTimeout,
 	}
 	ps, err := pubsub.NewGossipSub(ctx, h,
+		pubsub.WithMaxMessageSize(128<<10),
+		peerScore(names),
 		pubsub.WithGossipSubProtocols([]protocol.ID{pubsub.GossipSubID_v11}, pubsub.GossipSubDefaultFeatures),
 		pubsub.WithSubscriptionFilter(pubsub.NewAllowlistSubscriptionFilter(names...)))
 	if err != nil {
@@ -142,7 +170,58 @@ func New(parent context.Context, cfg Config) (*Mesh, error) {
 		m.wg.Add(1)
 		go m.periodicSync(cfg.SyncInterval)
 	}
+	bootstrap := make(map[peer.ID][]ma.Multiaddr)
+	for _, p := range cfg.Bootstrap {
+		bootstrap[p.ID] = append(bootstrap[p.ID], p.Addrs...)
+	}
+	for id, addrs := range bootstrap {
+		m.wg.Add(1)
+		go m.redial(peer.AddrInfo{ID: id, Addrs: addrs})
+	}
 	return m, nil
+}
+
+func (m *Mesh) redial(p peer.AddrInfo) {
+	defer m.wg.Done()
+	delay := time.Second
+	for m.ctx.Err() == nil {
+		if m.host.Network().Connectedness(p.ID) == network.Connected {
+			delay = time.Second
+		} else {
+			ctx, cancel := context.WithTimeout(m.ctx, 10*time.Second)
+			err := m.host.Connect(ctx, p)
+			cancel()
+			if err != nil && m.ctx.Err() == nil {
+				log.Printf("connect %s: %v", p.ID, err)
+				delay = min(2*delay, time.Minute)
+			} else {
+				delay = time.Second
+			}
+		}
+		select {
+		case <-m.ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+	}
+}
+
+func peerScore(names []string) pubsub.Option {
+	topics := make(map[string]*pubsub.TopicScoreParams, len(names))
+	for _, name := range names {
+		topics[name] = &pubsub.TopicScoreParams{
+			TopicWeight: 1, TimeInMeshQuantum: time.Second,
+			InvalidMessageDeliveriesWeight: -1,
+			InvalidMessageDeliveriesDecay:  pubsub.ScoreParameterDecay(5 * time.Minute),
+		}
+	}
+	return pubsub.WithPeerScore(&pubsub.PeerScoreParams{
+		Topics: topics, AppSpecificScore: func(peer.ID) float64 { return 0 },
+		DecayInterval: time.Second, DecayToZero: 0.01, RetainScore: 10 * time.Minute,
+	}, &pubsub.PeerScoreThresholds{
+		GossipThreshold: -4, PublishThreshold: -9, GraylistThreshold: -36,
+		AcceptPXThreshold: 10,
+	})
 }
 
 func (m *Mesh) subscribe(ps *pubsub.PubSub, t relaymesh.Topic) error {
@@ -175,7 +254,21 @@ func (m *Mesh) subscribe(ps *pubsub.PubSub, t relaymesh.Topic) error {
 
 func now() uint64 { return uint64(time.Now().Unix()) }
 
-func (m *Mesh) validate(_ context.Context, _ peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
+func benign(err error) bool {
+	return errors.Is(err, relaymesh.ErrDuplicate) || errors.Is(err, relaymesh.ErrStaleNonce) ||
+		errors.Is(err, relaymesh.ErrRateLimited) || errors.Is(err, relaymesh.ErrTopicFull) ||
+		errors.Is(err, relaymesh.ErrTooManyTopics) || errors.Is(err, relaymesh.ErrExpired) || errors.Is(err, relaymesh.ErrTTL)
+}
+
+func (m *Mesh) allowPeer(id peer.ID) bool {
+	// Peer IDs have variable length. Key the window by the full forwarding ID.
+	return m.peerLimiter.Allow(sha256.Sum256([]byte(id)), now())
+}
+
+func (m *Mesh) validate(_ context.Context, from peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
+	if !m.allowPeer(from) {
+		return pubsub.ValidationIgnore
+	}
 	e, err := DecodeEnvelope(msg.Data)
 	if err != nil || e.Topic.String() != msg.GetTopic() {
 		return pubsub.ValidationReject
@@ -184,8 +277,7 @@ func (m *Mesh) validate(_ context.Context, _ peer.ID, msg *pubsub.Message) pubsu
 	switch {
 	case err == nil:
 		return pubsub.ValidationAccept
-	case errors.Is(err, relaymesh.ErrDuplicate), errors.Is(err, relaymesh.ErrStaleNonce),
-		errors.Is(err, relaymesh.ErrRateLimited), errors.Is(err, relaymesh.ErrTopicFull), errors.Is(err, relaymesh.ErrTooManyTopics):
+	case benign(err):
 		return pubsub.ValidationIgnore
 	default:
 		return pubsub.ValidationReject
@@ -196,11 +288,11 @@ func (m *Mesh) Host() host.Host         { return m.host }
 func (m *Mesh) Store() *relaymesh.Store { return m.store }
 func (m *Mesh) ID() peer.ID             { return m.host.ID() }
 
-// Addrs includes current certificate hashes for WebTransport and WebRTC direct.
+// Addrs includes the certificate hashes for WebRTC direct.
 func (m *Mesh) Addrs() []ma.Multiaddr { return m.host.Network().ListenAddresses() }
 
 // BrowserMetadata returns the TLS indication and all certificate hashes
-// advertised in a listen address, including overlapping WebTransport pins.
+// advertised in a listen address.
 // WebRTC direct advertises its DTLS fingerprint as a certificate hash.
 func BrowserMetadata(addr ma.Multiaddr) (usesTLS bool, certHashes []string) {
 	for _, part := range addr {

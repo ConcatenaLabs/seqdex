@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/aejkcs50/seqdex/daemon/pkg/relaymesh"
@@ -15,7 +16,11 @@ import (
 	"github.com/libp2p/go-libp2p/core/protocol"
 )
 
-const SyncProtocol protocol.ID = "/seqdex/negentropy/1.0.0"
+const (
+	SyncProtocol   protocol.ID = "/seqdex/negentropy/1.0.0"
+	maxInboundSync             = 16
+	syncWorkers                = 4
+)
 
 // One stream reconciles one topic. Frames have a uint32 big-endian byte
 // length. The initiator sends the topic, exchanges Negentropy V1 messages,
@@ -92,6 +97,13 @@ func (m *Mesh) Sync(ctx context.Context, id peer.ID, t relaymesh.Topic) error {
 }
 
 func (m *Mesh) handleSync(s network.Stream) {
+	select {
+	case m.inbound <- struct{}{}:
+		defer func() { <-m.inbound }()
+	default:
+		s.Reset()
+		return
+	}
 	ctx, cancel := context.WithTimeout(m.ctx, m.timeout)
 	defer cancel()
 	runStream(ctx, s, func() error { return m.respond(s) })
@@ -182,10 +194,10 @@ func (m *Mesh) initiate(s network.Stream, t relaymesh.Topic) error {
 	if err := s.CloseWrite(); err != nil {
 		return err
 	}
-	return m.receiveRecords(s, t, wanted)
+	return m.receiveRecords(s, s.Conn().RemotePeer(), t, wanted)
 }
 
-func (m *Mesh) respond(s io.ReadWriter) error {
+func (m *Mesh) respond(s network.Stream) error {
 	name, err := readFrame(s)
 	if err != nil {
 		return err
@@ -217,7 +229,7 @@ func (m *Mesh) respond(s io.ReadWriter) error {
 			return err
 		}
 	}
-	if err := m.receiveRecords(s, t, nil); err != nil {
+	if err := m.receiveRecords(s, s.Conn().RemotePeer(), t, nil); err != nil {
 		return err
 	}
 	ids := make(map[[32]byte]bool)
@@ -271,7 +283,7 @@ func (m *Mesh) sendRecords(w io.Writer, t relaymesh.Topic, ids [][32]byte) error
 	return writeFrame(w, end)
 }
 
-func (m *Mesh) receiveRecords(r io.Reader, t relaymesh.Topic, wanted map[[32]byte]bool) error {
+func (m *Mesh) receiveRecords(r io.Reader, from peer.ID, t relaymesh.Topic, wanted map[[32]byte]bool) error {
 	for count := 0; ; count++ {
 		h, err := readFrame(r)
 		if err != nil {
@@ -283,6 +295,7 @@ func (m *Mesh) receiveRecords(r io.Reader, t relaymesh.Topic, wanted map[[32]byt
 		if count >= maxRecords {
 			return relaymesh.ErrOversized
 		}
+		allowed := m.allowPeer(from)
 		payload, err := readFrame(r)
 		if err != nil {
 			return err
@@ -301,31 +314,103 @@ func (m *Mesh) receiveRecords(r io.Reader, t relaymesh.Topic, wanted map[[32]byt
 			}
 			delete(wanted, id)
 		}
+		if !allowed {
+			continue
+		}
 		_, err = m.store.Put(e, now())
 		// Concurrent gossip and cancellations can change either snapshot.
-		if err != nil && !errors.Is(err, relaymesh.ErrDuplicate) && !errors.Is(err, relaymesh.ErrStaleNonce) && !errors.Is(err, relaymesh.ErrExpired) {
+		if err != nil && !benign(err) {
 			return err
 		}
 	}
+}
+
+type syncJob struct {
+	id     peer.ID
+	topics []relaymesh.Topic
+}
+
+type syncResult struct {
+	id  peer.ID
+	err error
+}
+
+type syncRetry struct {
+	delay time.Duration
+	next  time.Time
 }
 
 func (m *Mesh) periodicSync(interval time.Duration) {
 	defer m.wg.Done()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	jobs := make(chan syncJob)
+	// Each active peer can finish after cancellation without a waiting receiver.
+	results := make(chan syncResult, syncWorkers)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	defer close(jobs)
+	for range syncWorkers {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for job := range jobs {
+				var err error
+				for _, topic := range job.topics {
+					if err = m.Sync(m.ctx, job.id, topic); err != nil {
+						break
+					}
+				}
+				results <- syncResult{job.id, err}
+			}
+		}()
+	}
+
+	active := make(map[peer.ID]bool)
+	retries := make(map[peer.ID]syncRetry)
+	var pending []syncJob
 	for {
+		// Drain each snapshot in order, even when it takes several ticks.
+		var dispatch chan syncJob
+		var next syncJob
+		if len(pending) > 0 && len(active) < syncWorkers {
+			dispatch, next = jobs, pending[0]
+		}
 		select {
 		case <-m.ctx.Done():
 			return
-		case <-ticker.C:
+		case dispatch <- next:
+			active[next.id] = true
+			pending = pending[1:]
+		case result := <-results:
+			delete(active, result.id)
+			if result.err == nil {
+				delete(retries, result.id)
+				continue
+			}
+			// Skip at least the next normal tick, then double up to five minutes.
+			base := max(time.Second, 2*min(interval, time.Minute))
+			delay := min(max(base, 2*retries[result.id].delay), 5*time.Minute)
+			retries[result.id] = syncRetry{delay, time.Now().Add(delay)}
+		case tick := <-ticker.C:
 			m.store.Prune(now())
+			if len(pending) > 0 {
+				continue
+			}
+			byPeer := make(map[peer.ID][]relaymesh.Topic)
 			for t, topic := range m.topics {
 				for _, id := range topic.ListPeers() {
-					if m.ctx.Err() != nil {
-						return
-					}
-					// A later tick retries unavailable peers with a fresh index.
-					_ = m.Sync(m.ctx, id, t)
+					byPeer[id] = append(byPeer[id], t)
+				}
+			}
+			for id := range retries {
+				if _, ok := byPeer[id]; !ok {
+					delete(retries, id)
+				}
+			}
+			for id, topics := range byPeer {
+				if !active[id] && !tick.Before(retries[id].next) {
+					pending = append(pending, syncJob{id, topics})
 				}
 			}
 		}

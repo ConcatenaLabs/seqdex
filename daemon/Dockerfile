@@ -1,5 +1,5 @@
 # first image used to build the sources
-FROM golang:1.19-buster AS builder
+FROM golang:1.25-bookworm AS builder
 
 ARG VERSION
 ARG COMMIT

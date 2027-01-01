@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"regexp"
 	"sort"
 	"strings"
 	"syscall"
@@ -27,17 +28,38 @@ import (
 
 type options struct {
 	mesh     relayp2p.Config
-	peers    []peer.AddrInfo
 	httpAddr string
-	upstream *url.URL
+	mounts   map[string]*url.URL
+}
+
+var mountPath = regexp.MustCompile(`^(/[a-zA-Z0-9_-]+)+$`)
+
+func (opts *options) addMount(mapping string) error {
+	mount, origin, ok := strings.Cut(mapping, "=")
+	if !ok || !mountPath.MatchString(mount) || mount == "/v1/p2p/status" {
+		return errors.New("expected /mount=origin")
+	}
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || (u.EscapedPath() != "" && u.EscapedPath() != "/") || strings.ContainsAny(origin, "?#") {
+		return errors.New("expected an HTTP(S) origin")
+	}
+	if opts.mounts[mount] != nil {
+		return fmt.Errorf("duplicate mount %q", mount)
+	}
+	opts.mounts[mount] = u
+	return nil
 }
 
 func parseOptions(args []string) (options, error) {
-	var opts options
+	opts := options{mounts: make(map[string]*url.URL)}
 	f := flag.NewFlagSet("seqdexd", flag.ContinueOnError)
 	genesis := f.String("genesis", "", "chain genesis hash in lowercase hex (required)")
 	f.StringVar(&opts.httpAddr, "http", "127.0.0.1:9946", "HTTP status and proxy listen address")
-	upstream := f.String("seqob-upstream", "", "optional HTTP(S) origin for /seqob*")
+	identityFile := f.String("identity-file", "", "load or create a private Ed25519 identity (default ephemeral)")
+	f.IntVar(&opts.mesh.MakerPerMinute, "maker-per-minute", relayp2p.DefaultMakerPerMinute, "maker records per minute")
+	f.IntVar(&opts.mesh.PeerPerMinute, "peer-per-minute", relayp2p.DefaultPeerPerMinute, "combined gossip and sync records per peer per minute")
+	f.Func("seqob-mount", "/mount=http(s)://origin with prefix stripped (repeatable)", opts.addMount)
+	f.Func("seqob-upstream", "shorthand for -seqob-mount=/seqob=origin", func(origin string) error { return opts.addMount("/seqob=" + origin) })
 	cert := f.String("tls-cert", "", "WSS certificate chain file")
 	key := f.String("tls-key", "", "WSS private key file")
 	f.DurationVar(&opts.mesh.SyncInterval, "sync-interval", relayp2p.DefaultSyncInterval, "Negentropy interval (negative disables)")
@@ -51,7 +73,7 @@ func parseOptions(args []string) (options, error) {
 		if err != nil {
 			return err
 		}
-		opts.peers = append(opts.peers, *p)
+		opts.mesh.Bootstrap = append(opts.mesh.Bootstrap, *p)
 		return nil
 	})
 	f.Func("topic", "canonical /seqdex/... topic (repeatable, defaults to locks and perp makers)", func(s string) error {
@@ -83,12 +105,11 @@ func parseOptions(args []string) (options, error) {
 		}
 		opts.mesh.WSSTLS = &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}
 	}
-	if *upstream != "" {
-		u, err := url.Parse(*upstream)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
-			return opts, errors.New("-seqob-upstream must be an HTTP(S) origin")
+	if *identityFile != "" {
+		opts.mesh.Identity, err = identity(*identityFile)
+		if err != nil {
+			return opts, fmt.Errorf("-identity-file: %w", err)
 		}
-		opts.upstream = u
 	}
 	return opts, nil
 }
@@ -123,18 +144,22 @@ func handler(m *relayp2p.Mesh, opts options) http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		json.NewEncoder(w).Encode(snapshot(m, opts.mesh.Topics))
 	})
-	if opts.upstream == nil {
-		return mux
+	for mount, target := range opts.mounts {
+		proxy := http.StripPrefix(mount, &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.Out.Host = target.Host
+			pr.SetXForwarded()
+		}})
+		mux.Handle(mount, proxy)
+		mux.Handle(mount+"/", proxy)
 	}
-	proxy := &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
-		pr.SetURL(opts.upstream)
-		pr.Out.Host = pr.In.Host
-		pr.SetXForwarded()
-	}}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/seqob") {
-			proxy.ServeHTTP(w, r)
-			return
+		// Inspect the decoded path before ServeMux can redirect a traversal.
+		for _, part := range strings.Split(r.URL.Path, "/") {
+			if part == ".." || part == "." || strings.Contains(part, "\\") {
+				http.Error(w, "invalid path", http.StatusBadRequest)
+				return
+			}
 		}
 		mux.ServeHTTP(w, r)
 	})
@@ -156,19 +181,11 @@ func run(ctx context.Context, opts options, listener net.Listener) error {
 	}
 	server := &http.Server{
 		Handler: handler(m, opts), ReadHeaderTimeout: 5 * time.Second,
-		BaseContext: func(net.Listener) context.Context { return ctx },
+		IdleTimeout: 60 * time.Second,
 	}
 	log.Printf("HTTP listening on %s", listener.Addr())
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
-	for _, p := range opts.peers {
-		dial, cancel := context.WithTimeout(ctx, 10*time.Second)
-		err := m.Host().Connect(dial, p)
-		cancel()
-		if err != nil {
-			log.Printf("connect %s: %v", p.ID, err)
-		}
-	}
 	select {
 	case err := <-done:
 		return err
