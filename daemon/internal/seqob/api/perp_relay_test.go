@@ -491,7 +491,7 @@ func TestRelayViewRequired(t *testing.T) {
 	if len(gotLocks.Locks) != 0 {
 		t.Fatalf("spent notice still advertised: %+v", gotLocks.Locks)
 	}
-	// Omitting the outpoint in a subsequent view must keep it hidden until explicit Unspent: true.
+	// A view that omits the outpoint hides the notice until a view reports Unspent: true.
 	omitted := v
 	omitted.Evidence = nil
 	if err := s.SetRelayView(omitted); err != nil {
@@ -645,6 +645,94 @@ func TestRelaySync(t *testing.T) {
 	}
 	for _, msg := range [][]byte{{}, {relaymesh.ProtocolVersion, 1}, {0x62}, make([]byte, relaymesh.MaxFrameBytes+1)} {
 		relayHTTP(t, h, "POST", syncURL, map[string]interface{}{"topic": makers, "message": msg}, 400, nil)
+	}
+}
+
+// Lock visibility must depend on the current snapshot, not on earlier views.
+func TestRelayLockViewHistory(t *testing.T) {
+	n, e := relayNotice(t, 1)
+	unspent := relayView()
+	unspent.Evidence = []griefing.LockEvidence{e}
+	e.Unspent = false
+	spent := relayView()
+	spent.Evidence = []griefing.LockEvidence{e}
+	omitted := relayView()
+
+	idx, err := relaymesh.NewIndex(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	topic := relaymesh.LocksTopic(relayGenesis).String()
+	// observe returns the raw GET body, the raw sync body and the synced IDs.
+	observe := func(t *testing.T, h http.Handler) (string, string, [][32]byte) {
+		t.Helper()
+		var locks, answer json.RawMessage
+		relayHTTP(t, h, "GET", locksURL, nil, 200, &locks)
+		peer, err := relaymesh.NewReconciler(idx, relaymesh.ReconcilerConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg, err := peer.Init()
+		if err != nil {
+			t.Fatal(err)
+		}
+		relayHTTP(t, h, "POST", syncURL, map[string]interface{}{"topic": topic, "message": msg}, 200, &answer)
+		var decoded struct{ Reply []byte }
+		if err := json.Unmarshal(answer, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		_, _, need, done, err := peer.Step(decoded.Reply)
+		if err != nil || !done {
+			t.Fatalf("sync done %v err %v", done, err)
+		}
+		return string(locks), string(answer), need
+	}
+
+	for _, tc := range []struct {
+		name    string
+		final   RelayView
+		visible bool
+	}{
+		{"omitted", omitted, false},
+		{"unspent", unspent, true},
+		{"spent", spent, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gets, syncs []string
+			for _, history := range [][]RelayView{nil, {spent}, {omitted}, {spent, omitted}} {
+				s := relayServer(t, &unspent)
+				h := s.Handler()
+				relayHTTP(t, h, "POST", locksURL, n, 200, nil)
+				for _, view := range append(history, tc.final) {
+					if err := s.SetRelayView(view); err != nil {
+						t.Fatal(err)
+					}
+				}
+				get, sync, ids := observe(t, h)
+				var got struct{ Locks []griefing.LockNotice }
+				if err := json.Unmarshal([]byte(get), &got); err != nil {
+					t.Fatal(err)
+				}
+				want := 0
+				if tc.visible {
+					want = 1
+				}
+				if len(got.Locks) != want || len(ids) != want {
+					t.Fatalf("after %d earlier views: GET %d locks, sync %d ids, want visible %v",
+						len(history), len(got.Locks), len(ids), tc.visible)
+				}
+				if tc.visible && (!reflect.DeepEqual(got.Locks[0], n) || ids[0] != n.Digest()) {
+					t.Fatalf("wrong notice: GET %+v sync %x", got.Locks[0], ids[0])
+				}
+				gets, syncs = append(gets, get), append(syncs, sync)
+			}
+			for i := range gets {
+				if gets[i] != gets[0] || syncs[i] != syncs[0] {
+					t.Fatalf("history %d diverged: GET %s vs %s, sync %s vs %s",
+						i, gets[i], gets[0], syncs[i], syncs[0])
+				}
+			}
+		})
 	}
 }
 

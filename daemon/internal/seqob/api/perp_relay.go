@@ -164,7 +164,6 @@ type perpRelay struct {
 	book     *perprelay.QuoteBook
 	locks    *griefing.LockBook
 	notices  map[griefing.Outpoint]griefing.LockNotice
-	spent    map[griefing.Outpoint]struct{}
 	evidence map[griefing.Outpoint]griefing.LockEvidence
 	oracle   perpmath.Oracle
 	expires  uint64
@@ -193,7 +192,6 @@ func (p *perpRelay) init(genesis [32]byte) error {
 	}
 	p.genesis, p.book, p.locks = genesis, book, locks
 	p.notices = make(map[griefing.Outpoint]griefing.LockNotice)
-	p.spent = make(map[griefing.Outpoint]struct{})
 	if p.limiter.rate == 0 {
 		p.limiter.rate = defaultRelayPostRate
 		p.limiter.burst = defaultRelayPostBurst
@@ -240,15 +238,6 @@ func (s *Server) SetRelayView(v RelayView) error {
 	for out := range p.notices {
 		if !p.locks.Open(out) {
 			delete(p.notices, out)
-			delete(p.spent, out)
-			continue
-		}
-		if ev, ok := evidence[out]; ok {
-			if ev.Unspent {
-				delete(p.spent, out)
-			} else {
-				p.spent[out] = struct{}{}
-			}
 		}
 	}
 	p.height, p.evidence, p.expires = v.Height, evidence, v.ExpiresAt
@@ -560,10 +549,12 @@ func (p *perpRelay) registerLock(n griefing.LockNotice, now uint64) error {
 	}
 	// The book keeps only digests. Retain the signed notice for GET and sync.
 	p.notices[n.Bitcoin] = n
-	delete(p.spent, n.Bitcoin)
 	return nil
 }
 
+// openLocks serves both GET and sync. Visibility depends only on the current
+// view, so relays with the same notices and snapshot agree whatever views they
+// saw before. Hidden notices are retained until expiry and can reappear.
 func (p *perpRelay) openLocks(now uint64) ([]griefing.LockNotice, error) {
 	p.mu.RLock()
 	if p.expires != 0 && p.expires <= now {
@@ -572,10 +563,9 @@ func (p *perpRelay) openLocks(now uint64) ([]griefing.LockNotice, error) {
 	}
 	out := make([]griefing.LockNotice, 0, len(p.notices))
 	for outpoint, n := range p.notices {
-		if _, spent := p.spent[outpoint]; spent {
-			continue
+		if ev, ok := p.evidence[outpoint]; ok && ev.Unspent {
+			out = append(out, n)
 		}
-		out = append(out, n)
 	}
 	p.mu.RUnlock()
 	sort.Slice(out, func(i, j int) bool {
