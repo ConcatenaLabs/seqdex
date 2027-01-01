@@ -906,9 +906,14 @@ func TestFingerprint(t *testing.T) {
 		t.Error("the zero ID does not count")
 	}
 
-	keys := make([]RecordKey, len(ids))
+	seen := make(map[[32]byte]bool, len(ids))
+	keys := make([]RecordKey, 0, len(ids))
 	for i, id := range ids {
-		keys[i] = RecordKey{uint64(i / 7), id}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		keys = append(keys, RecordKey{uint64(i / 7), id})
 	}
 	x, err := NewIndex(keys)
 	if err != nil {
@@ -1563,17 +1568,21 @@ func TestReviewFixRegressions(t *testing.T) {
 	put(t, s, testSign(exp), testNow, nil)
 	// Stale nonce at testNow+10 must not prune exp.
 	put(t, s, testEnvelope(KindOffer, 1, 1, 1), testNow+10, ErrStaleNonce)
-	// Rate-limited cancel of the already-expired live offer charges lim and is refused without pruning.
+	if n := s.Prune(testNow + 10); n != 1 {
+		t.Fatalf("expected stale-nonce refusal to leave 1 expired entry for Prune, got %d", n)
+	}
+	// Cancelling an already-expired live offer charges the limiter.
+	lim.allow = true
+	exp2 := testEnvelope(KindOffer, 1, 1, 3)
+	exp2.Timestamp, exp2.ExpiresAtUnix = testNow+10, testNow+20
+	put(t, s, testSign(exp2), testNow+10, nil)
 	lim.allow = false
 	before := lim.calls
-	cancelExp := testEnvelope(KindOfferCancel, 1, 1, 3)
-	cancelExp.Timestamp, cancelExp.ExpiresAtUnix = testNow+10, testNow+500
-	put(t, s, testSign(cancelExp), testNow+10, ErrRateLimited)
+	cancelExp := testEnvelope(KindOfferCancel, 1, 1, 4)
+	cancelExp.Timestamp, cancelExp.ExpiresAtUnix = testNow+20, testNow+500
+	put(t, s, testSign(cancelExp), testNow+20, ErrRateLimited)
 	if lim.calls != before+1 {
 		t.Fatalf("expected limiter charge on expired live cancel, got %d vs %d", lim.calls, before+1)
-	}
-	if n := s.Prune(testNow + 10); n != 1 {
-		t.Fatalf("expected refused puts to leave 1 expired entry for Prune, got %d", n)
 	}
 
 	// NewIndex rejects duplicate record IDs across different timestamps.

@@ -396,16 +396,13 @@ func (s *Store) Put(e *Envelope, now uint64) (RecordKey, error) {
 		}
 		b = newBook(s.cfg.MaxRecordsPerTopic, s.cfg.MaxTombstonesPerTopic)
 	}
-	if !b.hasRoom(e) {
-		b.prune(now)
-	}
+	b.prune(now)
 	if !b.hasRoom(e) {
 		return RecordKey{}, ErrTopicFull
 	}
 	if s.cfg.Limiter != nil && !b.cancelsLive(e, now) && !s.cfg.Limiter.Allow(e.MakerPubkey, now) {
 		return RecordKey{}, ErrRateLimited
 	}
-	b.prune(now)
 	// Everything the maker created up to now expires by then, by checkFields.
 	hold := now
 	if e.Timestamp > hold {
