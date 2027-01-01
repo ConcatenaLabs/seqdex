@@ -67,7 +67,24 @@ func NewTraceSet(entries []Restriction, now int64) (*TraceSet, error) {
 		if r.CancelTime != 0 && now-r.CancelTime >= CooldownSeconds {
 			continue
 		}
-		if _, exists := s.roots[r.Outpoint]; exists {
+		if prev, exists := s.roots[r.Outpoint]; exists {
+			// An outpoint can be both a cooling unpaid-cancel output and a
+			// new open lock. Keep the unexpired cancel entry so the snapshot
+			// stays valid regardless of input order; once it expires, the
+			// open lock takes over on the next snapshot build.
+			if prev.CancelTime != 0 && r.CancelTime == 0 {
+				if r.Height < s.oldest {
+					s.oldest = r.Height
+				}
+				continue
+			}
+			if prev.CancelTime == 0 && r.CancelTime != 0 {
+				s.roots[r.Outpoint] = r
+				if r.Height < s.oldest {
+					s.oldest = r.Height
+				}
+				continue
+			}
 			return nil, errors.New("duplicate restriction")
 		}
 		s.roots[r.Outpoint] = r
@@ -98,15 +115,8 @@ func (s *TraceSet) Check(candidate Outpoint, height uint32, graph Graph, surge b
 	if s.oldest == 0 || height < s.oldest {
 		return Decision{Accepted: true, Reason: BeforeCutoff}
 	}
-	w := walk{set: s, graph: graph, state: make(map[[32]byte]visit)}
-	reason := w.follow(candidate, height, true)
-	if reason == Clear && w.incomplete {
-		reason = LimitNormal
-		if surge {
-			reason = LimitSurge
-		}
-	}
-	return Decision{Accepted: reason == Clear || reason == LimitNormal, Reason: reason, Visited: len(w.state)}
+	reason, visited := s.walkBFS(candidate, height, graph, surge)
+	return Decision{Accepted: reason == Clear || reason == LimitNormal, Reason: reason, Visited: visited}
 }
 
 type visit uint8
@@ -116,57 +126,104 @@ const (
 	done
 )
 
-type walk struct {
-	set        *TraceSet
-	graph      Graph
-	state      map[[32]byte]visit
-	inputs     int
-	incomplete bool
-}
+func (s *TraceSet) walkBFS(candidate Outpoint, height uint32, graph Graph, surge bool) (TraceReason, int) {
+	tx, ok := graph[candidate.TxID]
+	if !ok || tx.Height == 0 || tx.Height != height {
+		return InvalidGraph, 0
+	}
+	visited := map[[32]byte]uint32{candidate.TxID: tx.Height}
+	queue := [][32]byte{candidate.TxID}
+	sameHeightAdj := make(map[[32]byte][][32]byte)
+	sameHeightSeen := make(map[[32]byte]map[[32]byte]bool)
+	inputs := 0
+	incomplete := false
 
-func (w *walk) follow(point Outpoint, childHeight uint32, candidate bool) TraceReason {
-	if !point.valid() {
-		return InvalidGraph
-	}
-	// Check the specific output before deduplicating transaction ancestry.
-	if r, ok := w.set.roots[point]; ok {
-		if r.Height > childHeight {
-			return InvalidGraph
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		curHeight := visited[cur]
+		if curHeight < s.oldest {
+			continue
 		}
-		if r.CancelTime != 0 {
-			return UnpaidCancel
-		}
-		return OpenLock
-	}
-	if w.state[point.TxID] == visiting {
-		return Cycle
-	}
-	if w.state[point.TxID] == 0 && len(w.state) >= TraceLimit {
-		// Still check the remaining inputs of visited transactions for
-		// known roots, even if an earlier branch used the entire budget.
-		w.incomplete = true
-		return Clear
-	}
-	tx, ok := w.graph[point.TxID]
-	if !ok || tx.Height == 0 || tx.Height > childHeight || (candidate && tx.Height != childHeight) {
-		return InvalidGraph
-	}
-	if w.state[point.TxID] == done {
-		return Clear
-	}
-	w.state[point.TxID] = visiting
-	if tx.Height >= w.set.oldest {
-		for _, input := range tx.Inputs {
-			if w.inputs == TraceInputLimit {
-				w.incomplete = true
+		for _, input := range graph[cur].Inputs {
+			if inputs == TraceInputLimit {
+				incomplete = true
 				break
 			}
-			w.inputs++
-			if reason := w.follow(input, tx.Height, false); reason != Clear {
-				return reason
+			inputs++
+			if !input.valid() {
+				return InvalidGraph, len(visited)
+			}
+			// Check the specific output before deduplicating transaction ancestry.
+			if r, ok := s.roots[input]; ok {
+				if r.Height > curHeight {
+					return InvalidGraph, len(visited)
+				}
+				if r.CancelTime != 0 {
+					return UnpaidCancel, len(visited)
+				}
+				return OpenLock, len(visited)
+			}
+			parentHeight, seen := visited[input.TxID]
+			if !seen {
+				if len(visited) >= TraceLimit {
+					incomplete = true
+					continue
+				}
+				ptx, ok := graph[input.TxID]
+				if !ok || ptx.Height == 0 || ptx.Height > curHeight {
+					return InvalidGraph, len(visited)
+				}
+				parentHeight = ptx.Height
+				visited[input.TxID] = parentHeight
+				queue = append(queue, input.TxID)
+			}
+			if parentHeight == curHeight {
+				if sameHeightSeen[cur] == nil {
+					sameHeightSeen[cur] = make(map[[32]byte]bool)
+				}
+				if !sameHeightSeen[cur][input.TxID] {
+					sameHeightSeen[cur][input.TxID] = true
+					sameHeightAdj[cur] = append(sameHeightAdj[cur], input.TxID)
+				}
 			}
 		}
 	}
-	w.state[point.TxID] = done
-	return Clear
+
+	if hasCycle(sameHeightAdj) {
+		return Cycle, len(visited)
+	}
+	if incomplete {
+		if surge {
+			return LimitSurge, len(visited)
+		}
+		return LimitNormal, len(visited)
+	}
+	return Clear, len(visited)
+}
+
+func hasCycle(adj map[[32]byte][][32]byte) bool {
+	state := make(map[[32]byte]visit, len(adj))
+	var dfs func([32]byte) bool
+	dfs = func(id [32]byte) bool {
+		state[id] = visiting
+		for _, next := range adj[id] {
+			switch state[next] {
+			case visiting:
+				return true
+			case 0:
+				if dfs(next) {
+					return true
+				}
+			}
+		}
+		state[id] = done
+		return false
+	}
+	for id := range adj {
+		if state[id] == 0 && dfs(id) {
+			return true
+		}
+	}
+	return false
 }

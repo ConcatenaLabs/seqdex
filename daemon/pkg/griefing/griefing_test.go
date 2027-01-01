@@ -242,11 +242,24 @@ func TestTraceLimits(t *testing.T) {
 			expectTrace(t, s.Check(point(1), 100, g, false), true, LimitNormal, 25)
 		}
 		g[point(1).TxID] = Transaction{100, []Outpoint{point(2), root}}
-		expectTrace(t, s.Check(point(1), 100, g, surge), false, OpenLock, 25)
+		expectTrace(t, s.Check(point(1), 100, g, surge), false, OpenLock, 2)
+		// Breadth-first order reaches a shallow restricted ancestor even behind a deep decoy branch.
+		decoy := chain(30)
+		decoy[point(1).TxID] = Transaction{100, []Outpoint{point(2), point(40)}}
+		decoy[point(40).TxID] = Transaction{100, []Outpoint{root}}
+		expectTrace(t, s.Check(point(1), 100, decoy, surge), false, OpenLock, 4)
 	}
 	g := chain(3, root)
 	g[point(2).TxID] = Transaction{99, []Outpoint{point(3)}}
 	expectTrace(t, s.Check(point(1), 100, g, true), true, Clear, 2)
+	// Same-height diamond DAG is valid, not a cycle.
+	diamond := Graph{
+		point(1).TxID: {100, []Outpoint{point(2), point(3)}},
+		point(2).TxID: {100, []Outpoint{point(4)}},
+		point(3).TxID: {100, []Outpoint{point(4)}},
+		point(4).TxID: {100, nil},
+	}
+	expectTrace(t, s.Check(point(1), 100, diamond, true), true, Clear, 4)
 }
 
 func TestCooldownScopeAndDecay(t *testing.T) {
@@ -267,7 +280,22 @@ func TestCooldownScopeAndDecay(t *testing.T) {
 	expectTrace(t, s.Check(point(1), 100, nil, true), true, BeforeCutoff, 0)
 	s = snapshot(t, start+CooldownSeconds, restriction, Restriction{point(3), 110, 0})
 	expectTrace(t, s.Check(point(1), 105, nil, true), true, BeforeCutoff, 0)
-	for _, entries := range [][]Restriction{{{}}, {restriction, restriction}, {{root, 100, start + 1}}} {
+	// Unpaid cancel and open lock on the same outpoint merge cleanly in either input order.
+	open := Restriction{root, 100, 0}
+	for _, entries := range [][]Restriction{{restriction, open}, {open, restriction}} {
+		merged := snapshot(t, start+CooldownSeconds-1, entries...)
+		expectTrace(t, merged.Check(point(1), 100, chain(2, root), false), false, UnpaidCancel, 2)
+		after := snapshot(t, start+CooldownSeconds, entries...)
+		expectTrace(t, after.Check(point(1), 100, chain(2, root), false), false, OpenLock, 2)
+	}
+	// Earlier open lock height keeps the snapshot cutoff conservative when paired with a later cancel.
+	lowerOpen := Restriction{root, 95, 0}
+	for _, entries := range [][]Restriction{{restriction, lowerOpen}, {lowerOpen, restriction}} {
+		merged := snapshot(t, start+CooldownSeconds-1, entries...)
+		expectTrace(t, merged.Check(point(1), 94, nil, true), true, BeforeCutoff, 0)
+		expectTrace(t, merged.Check(point(1), 95, Graph{point(1).TxID: {95, []Outpoint{point(50)}}}, true), false, InvalidGraph, 1)
+	}
+	for _, entries := range [][]Restriction{{{}}, {restriction, restriction}, {open, open}, {{root, 100, start + 1}}} {
 		if _, err := NewTraceSet(entries, start); err == nil {
 			t.Fatal("invalid restriction")
 		}
