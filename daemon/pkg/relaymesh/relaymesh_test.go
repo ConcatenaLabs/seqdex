@@ -1596,4 +1596,19 @@ func TestReviewFixRegressions(t *testing.T) {
 	if _, err := NewReconciler(&Index{}, ReconcilerConfig{}); !errors.Is(err, ErrConfig) {
 		t.Fatalf("expected ErrConfig for zero-value Index, got %v", err)
 	}
+
+	// A rejected Put that pruned expired tombstones advances lastNow so a delayed
+	// concurrent Put cannot replay the cancelled offer.
+	lim = &countLimiter{allow: true}
+	s = newTestStore(t, func(c *StoreConfig) { c.Limiter = lim })
+	cancelT := testEnvelope(KindOfferCancel, 5, 1, 2)
+	cancelT.ExpiresAtUnix = testNow + 10
+	put(t, s, testSign(cancelT), testNow, nil)
+	lim.allow = false
+	laterRejected := testEnvelope(KindOffer, 6, 1, 1)
+	laterRejected.Timestamp, laterRejected.ExpiresAtUnix = testNow+1000, testNow+1500
+	put(t, s, testSign(laterRejected), testNow+1000, ErrRateLimited)
+	lim.allow = true
+	replay := testEnvelope(KindOffer, 5, 1, 1)
+	put(t, s, testSign(replay), testNow, ErrExpired)
 }

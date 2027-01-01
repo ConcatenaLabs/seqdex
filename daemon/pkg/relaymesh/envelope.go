@@ -389,12 +389,18 @@ func (s *Store) Put(e *Envelope, now uint64) (RecordKey, error) {
 	}
 	if b == nil {
 		if len(s.books) >= s.cfg.MaxTopics {
+			if now > s.lastNow {
+				s.lastNow = now
+			}
 			s.prune(now)
 		}
 		if len(s.books) >= s.cfg.MaxTopics {
 			return RecordKey{}, fmt.Errorf("%w: limit %d", ErrTooManyTopics, s.cfg.MaxTopics)
 		}
 		b = newBook(s.cfg.MaxRecordsPerTopic, s.cfg.MaxTombstonesPerTopic)
+	}
+	if now > s.lastNow {
+		s.lastNow = now
 	}
 	b.prune(now)
 	if !b.hasRoom(e) {
@@ -413,9 +419,6 @@ func (s *Store) Put(e *Envelope, now uint64) (RecordKey, error) {
 	}
 	b.insert(e, key, hold)
 	s.books[e.Topic] = b
-	if now > s.lastNow {
-		s.lastNow = now
-	}
 	return key, nil
 }
 
