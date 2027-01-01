@@ -347,16 +347,30 @@ func mustHex32(s string) [32]byte {
 	return out
 }
 
-// tweakOutputKey performs the BIP341 tweak with the Elements TapTweak tag:
-// lift internalX to its even-Y point P, Q = P + t*G where
-// t = TapTweak/elements(internalX || merkleRoot), returning Q's x-only bytes
-// and the parity (1 iff Q has odd Y — the control-block sign bit).
+// tweakOutputKey performs the BIP341 tweak of an output with a script tree:
+// t = TapTweak/elements(internalX || merkleRoot).
 func tweakOutputKey(internalX, merkleRoot [32]byte) (out [32]byte, negated byte, err error) {
+	return tweakKey(internalX, merkleRoot[:])
+}
+
+// KeyOnlyOutputKey is the x-only output key and parity of a taproot output with
+// no script tree: t = TapTweak/elements(internalX). An output key that equals it
+// has no script path, so only internalX's holder spends it.
+func KeyOnlyOutputKey(internalX [32]byte) (out [32]byte, negated byte, err error) {
+	return tweakKey(internalX, nil)
+}
+
+// tweakKey performs the BIP341 tweak with the Elements TapTweak tag: lift
+// internalX to its even-Y point P, Q = P + t*G where
+// t = TapTweak/elements(internalX || root), returning Q's x-only bytes and the
+// parity (1 iff Q has odd Y, the control-block sign bit). root is empty for an
+// output with no script tree.
+func tweakKey(internalX [32]byte, root []byte) (out [32]byte, negated byte, err error) {
 	ip, err := schnorr.ParsePubKey(internalX[:]) // BIP340 even-Y lift
 	if err != nil {
 		return out, 0, fmt.Errorf("internal key not a valid x-only point: %w", err)
 	}
-	t := taggedHash("TapTweak/elements", internalX[:], merkleRoot[:])
+	t := taggedHash("TapTweak/elements", internalX[:], root)
 	var ts btcec.ModNScalar
 	if ts.SetBytes(&t) != 0 {
 		return out, 0, fmt.Errorf("tweak >= curve order")
