@@ -685,12 +685,29 @@ func TestQuoteSequence(t *testing.T) {
 	bad.Maker = maker.pub
 	bad.StateSeqHint = 50
 	wantErr(t, b.PutQuote(bad, feeds(), testNow), ErrSignature)
-	if n := b.Prune(testNow + 99); n != 0 {
+	if n := b.Prune(testNow + relaymesh.DefaultMaxTTL - 1); n != 0 {
 		t.Fatalf("pruned %d", n)
 	}
-	if n := b.Prune(testNow + 100); n != 1 || len(b.quotes) != 0 {
+	if n := b.Prune(testNow + relaymesh.DefaultMaxTTL); n != 1 || len(b.quotes) != 0 {
 		t.Fatalf("pruned %d", n)
 	}
+}
+
+func TestQuoteSequenceSupersessionAcrossShortExpiry(t *testing.T) {
+	b := newBook(t, 0, 0)
+	q2 := baseQuote()
+	q2.StateSeqHint, q2.ExpiresAt = 2, testNow+5
+	wantErr(t, b.PutQuote(signQuote(t, maker, q2), feeds(), testNow), nil)
+	q1 := baseQuote()
+	q1.StateSeqHint, q1.ExpiresAt = 1, testNow+30
+	wantErr(t, b.PutQuote(signQuote(t, maker, q1), feeds(), testNow+5), ErrStaleSeq)
+	if s := b.Snapshot(testNow + 5); len(s.Markets) != 0 {
+		t.Fatalf("unexpected quote served: %+v", s)
+	}
+	qEnd := baseQuote()
+	qEnd.StateSeqHint, qEnd.ExpiresAt = 3, math.MaxUint64
+	wantErr(t, b.PutQuote(signQuote(t, maker, qEnd), feeds(), math.MaxUint64-5), nil)
+	wantErr(t, b.PutQuote(signQuote(t, maker, qEnd), feeds(), math.MaxUint64-5), ErrStaleSeq)
 }
 
 func TestBookCapacity(t *testing.T) {
@@ -706,15 +723,61 @@ func TestBookCapacity(t *testing.T) {
 	q := baseQuote()
 	q.StateSeqHint++
 	wantErr(t, b.PutQuote(signQuote(t, maker, q), feeds(), testNow), nil)
-	// Other markets have their own room, and expiry makes some.
+	// Other markets have their own room, and expiry after MaxTTL makes some.
 	q = baseQuote()
 	q.PricedInBTC, q.PriceE8 = true, 5_000_000
 	wantErr(t, b.PutQuote(signQuote(t, other, q), feeds(), testNow), nil)
 	q = baseQuote()
-	q.ExpiresAt = testNow + 60
-	wantErr(t, b.PutQuote(signQuote(t, other, q), feeds(), testNow+30), nil)
+	q.ExpiresAt = testNow + relaymesh.DefaultMaxTTL + 1
+	wantErr(t, b.PutQuote(signQuote(t, other, q), feeds(), testNow+relaymesh.DefaultMaxTTL), nil)
 	o.ExpiresAt = testNow + relaymesh.DefaultMaxTTL + 1
 	wantErr(t, b.PutOffer(signOffer(t, other, o), testNow+relaymesh.DefaultMaxTTL), nil)
+}
+
+func TestApplyFeedsRevalidatesPutQuoteAndClones(t *testing.T) {
+	b := newBook(t, 0, 0)
+	closed := feeds()
+	open := with(feeds(), 8, func(f *perpmath.Feed) { f.Open = true })
+	if n := b.ApplyFeeds(closed, testNow); n != 0 {
+		t.Fatalf("dropped %d", n)
+	}
+	// Mutating the caller's map after ApplyFeeds must not alter stored feeds.
+	f8 := closed.Feeds[8]
+	f8.Open = true
+	closed.Feeds[8] = f8
+
+	nvda := baseQuote()
+	nvda.MarketID, nvda.PriceE8, nvda.MaxIMRBPS = 8, 200*usd, 1000
+	wantErr(t, b.PutQuote(signQuote(t, maker, nvda), open, testNow), ErrSession)
+	if s := b.Snapshot(testNow); len(s.Markets) != 0 {
+		t.Fatalf("stale quote admitted: %+v", s)
+	}
+}
+
+func TestReadAdvancesClock(t *testing.T) {
+	b := newBook(t, 0, 0)
+	o := baseOffer()
+	o.ExpiresAt = testNow + 30
+	q := baseQuote()
+	q.ExpiresAt = testNow + 30
+	wantErr(t, b.PutOffer(signOffer(t, maker, o), testNow), nil)
+	wantErr(t, b.PutQuote(signQuote(t, maker, q), feeds(), testNow), nil)
+	if _, ok := b.Offer(maker.pub, testNow+30); ok {
+		t.Fatal("offer should be expired at +30")
+	}
+	if _, ok := b.Offer(maker.pub, testNow+10); ok {
+		t.Fatal("offer resurrected by out-of-order read")
+	}
+
+	b2 := newBook(t, 0, 0)
+	wantErr(t, b2.PutOffer(signOffer(t, maker, o), testNow), nil)
+	wantErr(t, b2.PutQuote(signQuote(t, maker, q), feeds(), testNow), nil)
+	if s := b2.Snapshot(testNow + 30); len(s.Offers) != 0 || len(s.Markets) != 0 {
+		t.Fatalf("expected empty snapshot at +30, got %+v", s)
+	}
+	if s := b2.Snapshot(testNow + 10); len(s.Offers) != 0 || len(s.Markets) != 0 {
+		t.Fatalf("snapshot resurrected expired entries at +10: %+v", s)
+	}
 }
 
 func TestApplyFeeds(t *testing.T) {

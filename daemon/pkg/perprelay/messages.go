@@ -451,18 +451,20 @@ type BookConfig struct {
 // QuoteBook keeps each maker's latest offer and the live quotes of every market.
 // It is safe for concurrent use. If times go backwards it goes by the latest.
 //
-// A maker's highest SeqNo outlives its offer by MaxTTL from when it was accepted.
-// By then every earlier offer that kept to MaxTTL has expired too, so forgetting
-// the number does not let one back in. At capacity new makers and new quotes are
-// refused, and updates of existing ones are not. Keys are free to make, so limit
-// rates at the envelope layer.
+// A maker's highest SeqNo and a quote's highest StateSeqHint outlive the entry
+// by MaxTTL from when it was accepted. By then every earlier message that kept
+// to MaxTTL has expired too, so forgetting the watermark does not let one back
+// in. At capacity new makers and new quotes are refused, and updates of existing
+// ones are not. Keys are free to make, so limit rates at the envelope layer.
 type QuoteBook struct {
 	cfg BookConfig
 
-	mu      sync.RWMutex
-	lastNow uint64
-	offers  map[[32]byte]*offerSlot
-	quotes  map[marketKey]map[quoteKey]*quoteSlot
+	mu       sync.Mutex
+	lastNow  uint64
+	hasFeeds bool
+	feeds    perpmath.Oracle
+	offers   map[[32]byte]*offerSlot
+	quotes   map[marketKey]map[quoteKey]*quoteSlot
 }
 
 type offerSlot struct {
@@ -480,7 +482,18 @@ type quoteKey struct{ maker, id [32]byte }
 type quoteSlot struct {
 	quote   PerpQuote
 	dropped bool   // by ApplyFeeds
-	hold    uint64 // latest expiry of any version, so none seen before can return
+	hold    uint64 // no earlier than quote.ExpiresAt
+}
+
+func cloneOracle(o perpmath.Oracle) perpmath.Oracle {
+	out := o
+	if o.Feeds != nil {
+		out.Feeds = make(map[int]perpmath.Feed, len(o.Feeds))
+		for k, v := range o.Feeds {
+			out.Feeds[k] = v
+		}
+	}
+	return out
 }
 
 func (s *quoteSlot) live(now uint64) bool { return !s.dropped && s.quote.ExpiresAt > now }
@@ -514,9 +527,9 @@ func (b *QuoteBook) PutOffer(o ClearingVaultOffer, now uint64) error {
 	}
 	// Refuse a replay before paying for the signature, and verify that without
 	// holding the lock.
-	b.mu.RLock()
+	b.mu.Lock()
 	err := b.checkOfferSeq(&o, now)
-	b.mu.RUnlock()
+	b.mu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -544,6 +557,9 @@ func (b *QuoteBook) PutOffer(o ClearingVaultOffer, now uint64) error {
 	if o.ExpiresAt > hold {
 		hold = o.ExpiresAt
 	}
+	if old := b.offers[o.Maker]; old != nil && old.hold > hold {
+		hold = old.hold
+	}
 	b.offers[o.Maker] = &offerSlot{offer: o, hold: hold}
 	return nil
 }
@@ -562,9 +578,9 @@ func (b *QuoteBook) PutQuote(q PerpQuote, oracle perpmath.Oracle, now uint64) er
 	if err := b.cfg.Policy.checkQuote(&q, oracle, now); err != nil {
 		return err
 	}
-	b.mu.RLock()
+	b.mu.Lock()
 	err := b.checkQuoteSeq(&q, now)
-	b.mu.RUnlock()
+	b.mu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -580,13 +596,24 @@ func (b *QuoteBook) PutQuote(q PerpQuote, oracle perpmath.Oracle, now uint64) er
 	if err := b.checkQuoteSeq(&q, now); err != nil {
 		return err
 	}
+	if b.hasFeeds {
+		if err := q.checkFeeds(b.feeds); err != nil {
+			return err
+		}
+	}
 	mk, qk := q.keys()
 	slots := b.quotes[mk]
 	if slots == nil {
 		slots = make(map[quoteKey]*quoteSlot)
 		b.quotes[mk] = slots
 	}
-	hold := q.ExpiresAt
+	hold := now + b.cfg.Policy.MaxTTL
+	if hold < now {
+		hold = math.MaxUint64
+	}
+	if q.ExpiresAt > hold {
+		hold = q.ExpiresAt
+	}
 	if old := slots[qk]; old != nil {
 		if old.hold > hold {
 			hold = old.hold
@@ -664,9 +691,11 @@ func (b *QuoteBook) ApplyFeeds(oracle perpmath.Oracle, now uint64) (n int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now = b.advance(now)
+	b.feeds = cloneOracle(oracle)
+	b.hasFeeds = true
 	for _, slots := range b.quotes {
 		for _, s := range slots {
-			if s.live(now) && s.quote.checkFeeds(oracle) != nil {
+			if s.live(now) && s.quote.checkFeeds(b.feeds) != nil {
 				s.dropped = true
 				n++
 			}
@@ -677,11 +706,9 @@ func (b *QuoteBook) ApplyFeeds(oracle perpmath.Oracle, now uint64) (n int) {
 
 // Offer returns the maker's unexpired offer.
 func (b *QuoteBook) Offer(maker [32]byte, now uint64) (ClearingVaultOffer, bool) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	if now < b.lastNow {
-		now = b.lastNow
-	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now = b.advance(now)
 	if s := b.offers[maker]; s != nil && s.offer.ExpiresAt > now {
 		return s.offer, true
 	}
@@ -706,11 +733,9 @@ type BookSnapshot struct {
 // Snapshot returns the same value for the same contents, in whatever order they
 // arrived.
 func (b *QuoteBook) Snapshot(now uint64) BookSnapshot {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	if now < b.lastNow {
-		now = b.lastNow
-	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now = b.advance(now)
 	var out BookSnapshot
 	for _, s := range b.offers {
 		if s.offer.ExpiresAt > now {
