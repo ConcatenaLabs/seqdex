@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 	"sort"
 
 	"github.com/aejkcs50/seqdex/daemon/pkg/covenant"
@@ -22,14 +23,17 @@ type StepError struct {
 	Step    int
 	Code    string
 	Message string
+	Cause   error
 }
 
 func (e *StepError) Error() string {
 	return fmt.Sprintf("step %d (%s): %s", e.Step, e.Code, e.Message)
 }
 
+func (e *StepError) Unwrap() error { return e.Cause }
+
 func failure(step int, code string, err error) error {
-	return &StepError{Step: step, Code: code, Message: err.Error()}
+	return &StepError{Step: step, Code: code, Message: err.Error(), Cause: err}
 }
 
 // MerkleProof lists real siblings from leaf to root. Omit the synthetic
@@ -79,6 +83,8 @@ func VerifyMerkleProof(txid, root Hash, proof MerkleProof) error {
 type Config struct {
 	Genesis        Hash
 	Checkpoint     BlockRef
+	PoWLimit       *big.Int // required maximum Bitcoin target
+	MinWork        *big.Int // checkpoint through tip, nil or zero disables the floor
 	MinAnchorDepth uint32
 	Committees     map[Hash]Committee
 	BLS            BLSVerifier
@@ -125,11 +131,23 @@ type checkedOffer struct {
 	terms   *seqdex1.TapData
 }
 
-// VerifySwapSnapshot returns the client-side walk only after every offer
+// FundedOffer records which verified template controls the funding output.
+type FundedOffer struct {
+	seqdex1.FundedOffer
+	Template seqdex1.TemplateID
+}
+
+// VerifiedSnapshot separates the taker-fillable walk from round orders.
+type VerifiedSnapshot struct {
+	Walk        []FundedOffer
+	RoundOffers []FundedOffer
+}
+
+// VerifySwapSnapshot returns the verified snapshot only after every offer
 // passes each check. No partial book is returned on disagreement.
 // Each entry uses the covenant's rate, maker key and chain position.
 // OfferID is the funding txid (internal hex) and decimal vout joined by ":".
-func VerifySwapSnapshot(cfg Config, s SwapSnapshot) ([]seqdex1.FundedOffer, error) {
+func VerifySwapSnapshot(cfg Config, s SwapSnapshot) (*VerifiedSnapshot, error) {
 	if len(s.Offers) == 0 {
 		return nil, failure(1, "empty_snapshot", errors.New("no offers"))
 	}
@@ -164,7 +182,7 @@ func VerifySwapSnapshot(cfg Config, s SwapSnapshot) ([]seqdex1.FundedOffer, erro
 	if err := checkBlockSequence(blocks); err != nil {
 		return nil, failure(1, "snapshot_block", err)
 	}
-	if err := VerifyBitcoinChain(cfg.Checkpoint, btcTip, s.BitcoinHeaders, anchors...); err != nil {
+	if err := VerifyBitcoinChain(cfg, btcTip, s.BitcoinHeaders, anchors...); err != nil {
 		return nil, failure(2, "bitcoin_chain", err)
 	}
 	for i, o := range s.Offers {
@@ -228,8 +246,8 @@ func checkFinality(cfg Config, o OrderOffer, h SequentiaHeader, tip BlockRef) er
 	}
 	depth := uint64(tip.Height) - uint64(h.Anchor.Height) + 1
 	for _, p := range o.SequentiaPeers {
-		if !p.PosFinal || !p.ChainOperational || p.UnresolvedConflict || p.AnchorStatus != "standing" || p.AnchorDepth != depth {
-			return failure(2, "anchor_status", errors.New("unsafe finality status or inconsistent depth"))
+		if !p.PosFinal || !p.ChainOperational || p.UnresolvedConflict || p.AnchorStatus != "standing" || p.AnchorDepth < depth {
+			return failure(2, "anchor_status", errors.New("unsafe finality status or insufficient depth"))
 		}
 	}
 	if err := VerifyFinality(cfg.Genesis, h, cfg.Committees[h.Parent], o.Finality, cfg.BLS); err != nil {
@@ -239,6 +257,9 @@ func checkFinality(cfg Config, o OrderOffer, h SequentiaHeader, tip BlockRef) er
 }
 
 func checkInclusion(o OrderOffer, root Hash) ([]covenant.Output, error) {
+	if o.Proof.Index == 0 {
+		return nil, errors.New("coinbase cannot co-spend a disclosure input")
+	}
 	for _, p := range o.SequentiaPeers {
 		if !p.Unspent || p.TxID != o.TxID || p.TxCount != o.Proof.TxCount || p.TxIndex != o.Proof.Index ||
 			p.Vout != o.Terms.Vout || p.PairVout != o.Terms.PairVout {
@@ -311,15 +332,27 @@ func checkTerms(policy seqdex1.Policy, o OrderOffer, outputs []covenant.Output) 
 	if !matches(base, t.AssetA) || (!o.PoolBuy && base.Value < t.MinLot) {
 		return nil, errors.New("funding output does not match covenant or minimum lot")
 	}
-	if d.Template == seqdex1.TemplatePool && !matches(outputs[d.PairVout], t.AssetB) {
-		return nil, errors.New("invalid paired pool output")
+	if d.Template == seqdex1.TemplatePool {
+		quote := outputs[d.PairVout]
+		if !matches(quote, t.AssetB) {
+			return nil, errors.New("invalid paired pool output")
+		}
+		// The pool terms precede the fee fields in the validated data leaf.
+		pool, err := covenant.PoolFromTerms(d.TapData[:covenant.PoolTermsLen])
+		if err != nil {
+			return nil, err
+		}
+		askBase, bidQuote := pool.Depth(base.Value, quote.Value)
+		if (!o.PoolBuy && askBase < t.MinLot) || (o.PoolBuy && bidQuote == 0) {
+			return nil, errors.New("insufficient pool depth above reserves")
+		}
 	}
 	return t, nil
 }
 
 func checkDisclosure(o OrderOffer) error {
-	// A txid excludes witnesses. Require the exact same confirmed witness
-	// from every source before relying on consensus for script execution.
+	// The txid excludes witnesses. Disclosure bytes are peer-attested under
+	// the 1-of-M assumption that at least one of the agreeing peers is honest.
 	w := o.SequentiaPeers[0].Witness
 	d, _, err := seqdex1.ParseWitness(w)
 	if err != nil {
@@ -343,7 +376,7 @@ func checkDisclosure(o OrderOffer) error {
 	return nil
 }
 
-func walk(s SwapSnapshot, checked []checkedOffer) ([]seqdex1.FundedOffer, error) {
+func walk(s SwapSnapshot, checked []checkedOffer) (*VerifiedSnapshot, error) {
 	seen := peerSet{}
 	for _, id := range s.ReadyPeers {
 		if err := seen.add(id); err != nil {
@@ -354,6 +387,7 @@ func walk(s SwapSnapshot, checked []checkedOffer) ([]seqdex1.FundedOffer, error)
 		return nil, failure(6, "completion", errors.New("too few ready completion peers"))
 	}
 	book := make([]seqdex1.FundedOffer, len(s.Offers))
+	templates := make(map[string]seqdex1.TemplateID, len(book))
 	type outpoint struct {
 		txid Hash
 		vout uint8
@@ -392,10 +426,20 @@ func walk(s SwapSnapshot, checked []checkedOffer) ([]seqdex1.FundedOffer, error)
 			MakerPubkey: hex.EncodeToString(d.TapData[keyOffset : keyOffset+32]),
 			OfferID:     fmt.Sprintf("%x:%d", o.TxID, d.Vout),
 		}
+		templates[book[i].OfferID] = d.Template
 	}
 	sorted, err := seqdex1.SortFundedOffers(book)
 	if err != nil {
 		return nil, failure(6, "walk", err)
 	}
-	return sorted, nil
+	result := &VerifiedSnapshot{}
+	for _, entry := range sorted {
+		offer := FundedOffer{FundedOffer: entry, Template: templates[entry.OfferID]}
+		if offer.Template == seqdex1.TemplateRoundOrder {
+			result.RoundOffers = append(result.RoundOffers, offer)
+		} else {
+			result.Walk = append(result.Walk, offer)
+		}
+	}
+	return result, nil
 }

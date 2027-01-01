@@ -37,9 +37,23 @@ func TestAnchorCodec(t *testing.T) {
 	}
 }
 
-func TestBitcoinGenesis(t *testing.T) {
-	raw := decode(t, "01000000"+"0000000000000000000000000000000000000000000000000000000000000000"+
+func bitcoinGenesis(t *testing.T) []byte {
+	t.Helper()
+	return decode(t, "01000000"+"0000000000000000000000000000000000000000000000000000000000000000"+
 		"3ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a"+"29ab5f49ffff001d1dac2b7c")
+}
+
+func targetFor(t *testing.T, bits uint32) *big.Int {
+	t.Helper()
+	target, err := CompactTarget(bits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return target
+}
+
+func TestBitcoinGenesis(t *testing.T) {
+	raw := bitcoinGenesis(t)
 	h, err := ParseBitcoinHeader(raw)
 	if err != nil || h.Version != 1 || h.Parent != (Hash{}) || h.Timestamp != 1231006505 ||
 		h.Nonce != 2083236893 || h.Bits != 0x1d00ffff || !bytes.Equal(h.MerkleRoot[:], raw[36:68]) {
@@ -50,11 +64,16 @@ func TestBitcoinGenesis(t *testing.T) {
 		t.Fatalf("genesis hash %x", hash)
 	}
 	ref := BlockRef{Hash: hash}
-	if err := VerifyBitcoinChain(ref, ref, [][]byte{raw}, ref); err != nil {
+	cfg := Config{Checkpoint: ref, PoWLimit: targetFor(t, h.Bits), MinWork: big.NewInt(4295032833)}
+	if err := VerifyBitcoinChain(cfg, ref, [][]byte{raw}, ref); err != nil {
 		t.Fatal(err)
 	}
+	cfg.MinWork = big.NewInt(4295032834)
+	if VerifyBitcoinChain(cfg, ref, [][]byte{raw}) == nil {
+		t.Error("overstated genesis work")
+	}
 	h.Nonce++
-	if VerifyPoW(h.Hash(), h.Bits) == nil {
+	if _, err := VerifyPoW(h.Hash(), h.Bits, cfg.PoWLimit); err == nil {
 		t.Error("accepted a changed nonce")
 	}
 	for _, bad := range [][]byte{raw[:79], append(raw, 0)} {
@@ -76,13 +95,14 @@ func TestCompactTarget(t *testing.T) {
 		}
 	}
 	for _, bits := range []uint32{0, 0x007fffff, 0x01001234, 0x020000ff, 0x1d000000, 0x1d80ffff, 0x21010000, 0x22000100, 0x23000001, 0xff7fffff} {
-		if VerifyPoW(Hash{}, bits) == nil {
+		if _, err := CompactTarget(bits); err == nil {
 			t.Errorf("accepted target %08x", bits)
 		}
 	}
-	if VerifyPoW(Hash{0x34, 0x12}, 0x02123400) != nil || VerifyPoW(Hash{0x35, 0x12}, 0x02123400) == nil ||
-		VerifyPoW(Hash{31: 1}, 0x02123400) == nil {
-		t.Error("target comparison must be inclusive and little-endian")
+	for hash, ok := range map[Hash]bool{{0x34, 0x12}: true, {0x35, 0x12}: false, {31: 1}: false} {
+		if _, err := VerifyPoW(hash, 0x02123400, big.NewInt(0x1234)); (err == nil) != ok {
+			t.Error("target comparison must be inclusive and little-endian")
+		}
 	}
 }
 
@@ -101,6 +121,22 @@ func TestAnchorDepth(t *testing.T) {
 	}
 }
 
+func mineHeader(t *testing.T, parent Hash, bits uint32) []byte {
+	t.Helper()
+	raw := make([]byte, BitcoinHeaderSize)
+	copy(raw[4:], parent[:])
+	binary.LittleEndian.PutUint32(raw[72:], bits)
+	limit := targetFor(t, bits)
+	for n := uint32(0); n < 1000; n++ {
+		binary.LittleEndian.PutUint32(raw[76:], n)
+		if _, err := VerifyPoW(doubleSHA256(raw), bits, limit); err == nil {
+			return raw
+		}
+	}
+	t.Fatal("no test header found")
+	return nil
+}
+
 // Mine a short deterministic chain at regtest difficulty.
 func chain(t *testing.T) ([][]byte, []BlockRef) {
 	t.Helper()
@@ -108,19 +144,8 @@ func chain(t *testing.T) ([][]byte, []BlockRef) {
 	refs := make([]BlockRef, len(headers))
 	var parent Hash
 	for i := range headers {
-		raw := make([]byte, 80)
-		copy(raw[4:], parent[:])
-		binary.LittleEndian.PutUint32(raw[72:], 0x207fffff)
-		for n := uint32(0); ; n++ {
-			binary.LittleEndian.PutUint32(raw[76:], n)
-			parent = doubleSHA256(raw)
-			if parent[31] < 0x7f {
-				break
-			}
-			if n == 100 {
-				t.Fatal("no test header found")
-			}
-		}
+		raw := mineHeader(t, parent, 0x207fffff)
+		parent = doubleSHA256(raw)
 		headers[i], refs[i] = raw, BlockRef{Height: 100 + uint32(i), Hash: parent}
 	}
 	return headers, refs
@@ -129,7 +154,8 @@ func chain(t *testing.T) ([][]byte, []BlockRef) {
 func TestBitcoinChain(t *testing.T) {
 	headers, refs := chain(t)
 	start, mid, tip := refs[0], refs[1], refs[2]
-	if err := VerifyBitcoinChain(start, tip, headers, refs...); err != nil {
+	cfg := Config{Checkpoint: start, PoWLimit: targetFor(t, 0x207fffff)}
+	if err := VerifyBitcoinChain(cfg, tip, headers, refs...); err != nil {
 		t.Fatal(err)
 	}
 	bad := make([]byte, 80)
@@ -151,8 +177,64 @@ func TestBitcoinChain(t *testing.T) {
 		{"after", start, tip, headers, Anchor{103, tip.Hash}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			if VerifyBitcoinChain(c.from, c.to, c.hs, c.a) == nil {
+			cfg.Checkpoint = c.from
+			if VerifyBitcoinChain(cfg, c.to, c.hs, c.a) == nil {
 				t.Error("accepted invalid chain")
+			}
+		})
+	}
+}
+
+func TestForgedMainnetChain(t *testing.T) {
+	headers := [][]byte{bitcoinGenesis(t)}
+	start := BlockRef{Hash: doubleSHA256(headers[0])}
+	tip := start
+	for tip.Height < 1000 {
+		raw := mineHeader(t, tip.Hash, 0x2100ffff)
+		headers = append(headers, raw)
+		tip = BlockRef{tip.Height + 1, doubleSHA256(raw)}
+	}
+	cfg := Config{Checkpoint: start, PoWLimit: targetFor(t, 0x1d00ffff)}
+	if VerifyBitcoinChain(cfg, tip, headers) == nil {
+		t.Fatal("accepted 1000 easy headers after mainnet genesis")
+	}
+}
+
+func TestBitcoinWorkLimits(t *testing.T) {
+	headers, refs := chain(t)
+	for _, limit := range []*big.Int{nil, big.NewInt(0), big.NewInt(-1), new(big.Int).Lsh(big.NewInt(1), 256), targetFor(t, 0x207ffffe)} {
+		cfg := Config{Checkpoint: refs[0], PoWLimit: limit}
+		if VerifyBitcoinChain(cfg, refs[2], headers) == nil {
+			t.Errorf("accepted PoW limit %v", limit)
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		height   uint32
+		from, to uint32
+		minWork  int64
+		ok       bool
+	}{
+		{"before boundary", 2015, 0x20100000, 0x20400000, 0, false},
+		{"after boundary", 2017, 0x20100000, 0x20400000, 0, false},
+		{"same target different bits", 2017, 0x20400000, 0x21004000, 0, false},
+		{"over limit at boundary", 2016, 0x20400000, 0x2100ffff, 0, false},
+		{"over four times", 2016, 0x20100000, 0x20400001, 0, false},
+		{"under one quarter", 2016, 0x20400000, 0x200fffff, 0, false},
+		{"one quarter", 2016, 0x20400000, 0x20100000, 0, true},
+		// Targets 2^252 and 2^254 contribute exactly 15 and 3.
+		{"four times", 2016, 0x20100000, 0x20400000, 18, true},
+		{"one work short", 2016, 0x20100000, 0x20400000, 19, false},
+		{"negative floor", 2016, 0x20100000, 0x20400000, -1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := mineHeader(t, Hash{}, tc.from)
+			start := BlockRef{tc.height - 1, doubleSHA256(first)}
+			last := mineHeader(t, start.Hash, tc.to)
+			tip := BlockRef{tc.height, doubleSHA256(last)}
+			cfg := Config{Checkpoint: start, PoWLimit: targetFor(t, 0x207fffff), MinWork: big.NewInt(tc.minWork)}
+			if err := VerifyBitcoinChain(cfg, tip, [][]byte{first, last}); (err == nil) != tc.ok {
+				t.Fatalf("chain verification error %v", err)
 			}
 		})
 	}

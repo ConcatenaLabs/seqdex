@@ -54,32 +54,37 @@ func committee() Committee {
 	}}
 }
 
-func TestFinalityStake(t *testing.T) {
+func TestFinalitySeats(t *testing.T) {
 	genesis := Hash{1}
 	h := SequentiaHeader{Block: BlockRef{10, Hash{2}}, Parent: Hash{3}}
 	proof := FinalityProof{Block: h.Block, Parent: h.Parent, Epoch: 8, Signature: [96]byte{1}}
 	const max = ^uint64(0)
 	for _, c := range []struct {
 		name    string
-		weights [3]uint64
+		seats   []uint64
 		signers []uint32
 		ok      bool
 	}{
-		{"one heavy signer", [3]uint64{4, 1, 1}, []uint32{1}, true},
-		{"two light signers", [3]uint64{4, 1, 1}, []uint32{2, 3}, false},
-		{"above threshold", [3]uint64{9, 7, 5}, []uint32{2, 1}, true},
-		{"exact with overflow", [3]uint64{max, max, max}, []uint32{3, 1}, true},
-		{"one atom short", [3]uint64{max - 1, max, max}, []uint32{1, 2}, false},
-		{"no votes", [3]uint64{1, 1, 1}, nil, false},
-		{"duplicate vote", [3]uint64{1, 1, 1}, []uint32{1, 1, 2}, false},
-		{"unknown voter", [3]uint64{1, 1, 1}, []uint32{1, 2, 9}, false},
-		{"zero weight signer", [3]uint64{0, 1, 1}, []uint32{1, 2, 3}, false},
-		{"zero weight non-signer", [3]uint64{1, 1, 0}, []uint32{1, 2}, false},
+		{"125 of 250", []uint64{125, 1, 124}, []uint32{1}, false},
+		{"126 of 250", []uint64{125, 1, 124}, []uint32{2, 1}, true},
+		{"20 of 40", []uint64{20, 1, 19}, []uint32{1}, false},
+		{"21 of 40", []uint64{20, 1, 19}, []uint32{1, 2}, true},
+		{"2 of 3", []uint64{1, 1, 1}, []uint32{1, 2}, false},
+		{"3 of 3", []uint64{1, 1, 1}, []uint32{1, 2, 3}, true},
+		{"1 of 1", []uint64{1}, []uint32{1}, true},
+		{"overflow quorum", []uint64{max, max, 1}, []uint32{1, 3}, false},
+		{"overflow signed", []uint64{max, max, 2}, []uint32{1, 3}, true},
+		{"no votes", []uint64{1, 1, 1}, nil, false},
+		{"duplicate vote", []uint64{1, 1, 1}, []uint32{1, 1, 2}, false},
+		{"unknown voter", []uint64{1, 1, 1}, []uint32{1, 2, 9}, false},
+		{"zero seat signer", []uint64{0, 1, 1}, []uint32{1, 2, 3}, false},
+		{"zero seat non-signer", []uint64{1, 1, 0}, []uint32{1, 2}, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			set := committee()
-			for i, w := range c.weights {
-				set.Validators[i].Stake = w
+			set.Validators = set.Validators[:len(c.seats)]
+			for i, seats := range c.seats {
+				set.Validators[i].Seats = seats
 			}
 			proof.Signers = c.signers
 			calls := 0

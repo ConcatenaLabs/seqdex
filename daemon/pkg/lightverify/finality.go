@@ -101,10 +101,10 @@ type BLSVerifier interface {
 type Validator struct {
 	ID        uint32
 	PublicKey [48]byte
-	Stake     uint64
+	Seats     uint64
 }
 
-// Committee is trusted active stake for the target block's parent. Public
+// Committee holds trusted seat counts for the target block's parent. Public
 // keys must have verified proofs of possession at registration.
 type Committee struct {
 	Epoch      uint32
@@ -120,8 +120,7 @@ type FinalityProof struct {
 	Signature [96]byte
 }
 
-// VerifyFinality binds a certificate to its target before counting stake.
-// Sums and both cross-products can exceed 64 bits.
+// VerifyFinality binds a certificate to its target before counting seats.
 func VerifyFinality(genesis Hash, h SequentiaHeader, c Committee, proof FinalityProof, bls BLSVerifier) error {
 	if genesis == (Hash{}) || h.Block.Hash == (Hash{}) || h.Parent == (Hash{}) || h.Block.Height == 0 ||
 		proof.Block != h.Block || proof.Parent != h.Parent || proof.Epoch != c.Epoch {
@@ -132,17 +131,17 @@ func VerifyFinality(genesis Hash, h SequentiaHeader, c Committee, proof Finality
 	}
 	byID := make(map[uint32]Validator, len(c.Validators))
 	seen := make(map[[48]byte]bool, len(c.Validators))
-	var total, signed, weight big.Int
+	var total, signed, seats big.Int
 	for _, v := range c.Validators {
 		_, duplicate := byID[v.ID]
-		if duplicate || seen[v.PublicKey] || v.PublicKey == ([48]byte{}) || v.Stake == 0 {
+		if duplicate || seen[v.PublicKey] || v.PublicKey == ([48]byte{}) || v.Seats == 0 {
 			return fmt.Errorf("invalid or duplicate validator %d", v.ID)
 		}
 		byID[v.ID], seen[v.PublicKey] = v, true
-		total.Add(&total, weight.SetUint64(v.Stake))
+		total.Add(&total, seats.SetUint64(v.Seats))
 	}
 	if total.Sign() == 0 {
-		return errors.New("no active stake")
+		return errors.New("no committee seats")
 	}
 	var keys [][48]byte
 	for _, id := range proof.Signers {
@@ -151,13 +150,17 @@ func VerifyFinality(genesis Hash, h SequentiaHeader, c Committee, proof Finality
 			return fmt.Errorf("unknown or repeated signer %d", id)
 		}
 		delete(byID, id)
-		signed.Add(&signed, weight.SetUint64(v.Stake))
+		signed.Add(&signed, seats.SetUint64(v.Seats))
 		keys = append(keys, v.PublicKey)
 	}
-	signed.Mul(&signed, big.NewInt(3))
-	total.Mul(&total, big.NewInt(2))
-	if signed.Cmp(&total) < 0 {
-		return errors.New("signed stake below two thirds")
+	// PosPublicQuorum(K) = min(K, K/2 + 1 + K%2).
+	quorum := new(big.Int).Rsh(&total, 1)
+	quorum.Add(quorum, big.NewInt(1+int64(total.Bit(0))))
+	if quorum.Cmp(&total) > 0 {
+		quorum.Set(&total)
+	}
+	if signed.Cmp(quorum) < 0 {
+		return errors.New("signed seats below committee quorum")
 	}
 	digest := FinalityDigest(genesis, h.Block.Height, c.Epoch, h.Block.Hash)
 	return bls.VerifyAggregate(keys, digest, proof.Signature)

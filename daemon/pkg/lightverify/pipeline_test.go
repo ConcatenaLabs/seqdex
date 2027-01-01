@@ -91,6 +91,7 @@ func setup(t *testing.T) (Config, SwapSnapshot) {
 	headers, refs := chain(t)
 	cfg := Config{
 		Genesis: Hash{8}, Checkpoint: refs[0], MinAnchorDepth: 3,
+		PoWLimit:   targetFor(t, 0x207fffff),
 		Committees: make(map[Hash]Committee),
 		Policy:     seqdex1.Policy{DripScript: decode(t, "5120583c3a46f329e53f91c25e80802b3c5a6a6754599c24e52ba1c989039c9c8c4c")},
 		BLS: aggregateCheck(func(keys [][48]byte, digest Hash, sig [96]byte) error {
@@ -229,7 +230,9 @@ func TestSnapshotWalk(t *testing.T) {
 		}
 	}
 	got, err := VerifySwapSnapshot(cfg, s)
-	if err != nil || len(got) != 3 || got[0].BlockHeight != 30 || got[1].BlockHeight != 10 || got[2].BlockHeight != 20 {
+	if err != nil || len(got.Walk) != 2 || got.Walk[0].Template != seqdex1.TemplatePool || got.Walk[0].BlockHeight != 10 ||
+		got.Walk[1].Template != seqdex1.TemplateOrder || got.Walk[1].BlockHeight != 20 ||
+		len(got.RoundOffers) != 1 || got.RoundOffers[0].Template != seqdex1.TemplateRoundOrder || got.RoundOffers[0].BlockHeight != 30 {
 		t.Fatalf("walk %+v %v", got, err)
 	}
 	if s.Offers[0].TxID != order.TxID {
@@ -240,15 +243,84 @@ func TestSnapshotWalk(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(got, again) {
 		t.Fatalf("walk changed %+v %v", again, err)
 	}
+	s.Offers = []OrderOffer{round}
+	onlyRound, err := VerifySwapSnapshot(cfg, s)
+	if err != nil || len(onlyRound.Walk) != 0 || !reflect.DeepEqual(onlyRound.RoundOffers, got.RoundOffers) {
+		t.Fatalf("round-only snapshot %+v %v", onlyRound, err)
+	}
 	pool.PoolBuy = true
 	s.Offers = []OrderOffer{pool}
 	bid, err := VerifySwapSnapshot(cfg, s)
-	if err != nil || len(bid) != 1 || bid[0].Price != (seqdex1.Price{Want: 3, Offer: 2}) {
+	if err != nil || len(bid.Walk) != 1 || bid.Walk[0].Price != (seqdex1.Price{Want: 3, Offer: 2}) || len(bid.RoundOffers) != 0 {
 		t.Fatalf("pool bid %+v %v", bid, err)
 	}
 	s.Offers = append(s.Offers, round)
 	_, err = VerifySwapSnapshot(cfg, s)
 	wantStep(t, err, 6, "market")
+}
+
+func TestAnchorDepthSkew(t *testing.T) {
+	cfg, s := setup(t)
+	o := funded(t, cfg, s, makeTerms(t, cfg, seqdex1.TemplateOrder, 1), 10)
+	o.SequentiaPeers[2].AnchorDepth++
+	if err := VerifyOrderOffer(cfg, s.BitcoinHeaders, o, s.ReadyPeers); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCoinbaseFunding(t *testing.T) {
+	cfg, s := setup(t)
+	o := funded(t, cfg, s, makeTerms(t, cfg, seqdex1.TemplateOrder, 1), 10)
+	o.Proof.Index = 0
+	for i := range o.SequentiaPeers {
+		o.SequentiaPeers[i].TxIndex = 0
+	}
+	root := branch(o.TxID, o.Proof.Siblings[0])
+	if err := VerifyMerkleProof(o.TxID, root, o.Proof); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := checkInclusion(o, root); err == nil {
+		t.Fatal("accepted funding at the coinbase index")
+	}
+}
+
+func TestPoolDepth(t *testing.T) {
+	cfg, s := setup(t)
+	// Each output holds 10000 and the minimum lot is 2000.
+	for _, tc := range []struct {
+		name        string
+		buy         bool
+		base, quote uint64
+		ok          bool
+	}{
+		{"sell below reserve", false, 10001, 1, false},
+		{"sell at reserve", false, 10000, 1, false},
+		{"sell short lot", false, 8001, 1, false},
+		{"sell exact lot", false, 8000, 10000, true},
+		{"buy below reserve", true, 1, 10001, false},
+		{"buy at reserve", true, 1, 10000, false},
+		{"buy one atom", true, 10000, 9999, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := makeTerms(t, cfg, seqdex1.TemplatePool, 2)
+			binary.BigEndian.PutUint64(d.TapData[104:], tc.base)
+			binary.BigEndian.PutUint64(d.TapData[112:], tc.quote)
+			o := funded(t, cfg, s, d, 10)
+			o.PoolBuy = tc.buy
+			s.Offers = []OrderOffer{o}
+			got, err := VerifySwapSnapshot(cfg, s)
+			if tc.ok {
+				if err != nil || len(got.Walk) != 1 {
+					t.Fatalf("missing pool %+v %v", got, err)
+				}
+			} else {
+				wantStep(t, err, 4, "covenant")
+				if got != nil {
+					t.Fatal("returned a snapshot with insufficient pool depth")
+				}
+			}
+		})
+	}
 }
 
 func TestPipelineRefusals(t *testing.T) {
@@ -269,7 +341,7 @@ func TestPipelineRefusals(t *testing.T) {
 		{"conflict", 2, "anchor_status", func(o *OrderOffer) { o.SequentiaPeers[1].UnresolvedConflict = true }},
 		{"stalled", 2, "anchor_status", func(o *OrderOffer) { o.SequentiaPeers[0].ChainOperational = false }},
 		{"orphan", 2, "anchor_status", func(o *OrderOffer) { o.SequentiaPeers[1].AnchorStatus = "orphaned" }},
-		{"inflated depth", 2, "anchor_status", func(o *OrderOffer) { o.SequentiaPeers[2].AnchorDepth++ }},
+		{"insufficient depth", 2, "anchor_status", func(o *OrderOffer) { o.SequentiaPeers[2].AnchorDepth-- }},
 		{"signature", 2, "posfinproof", func(o *OrderOffer) { o.Finality.Signature[0]++ }},
 		{"proof for different block", 2, "posfinproof", func(o *OrderOffer) { o.Finality.Block.Hash[1]++ }},
 		{"spent", 3, "inclusion", func(o *OrderOffer) { o.SequentiaPeers[2].Unspent = false }},
@@ -381,12 +453,12 @@ func TestCovenantPolicy(t *testing.T) {
 			d := makeTerms(t, cfg, tc.id, 2)
 			tc.edit(&d)
 			o := funded(t, cfg, s, d, 10)
-			outs, err := covenant.ReadOutputs(o.StrippedTx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err = checkTerms(cfg.Policy, o, outs); !errors.Is(err, tc.want) {
+			err := VerifyOrderOffer(cfg, s.BitcoinHeaders, o, s.ReadyPeers)
+			if !errors.Is(err, tc.want) {
 				t.Fatalf("got %v want %v", err, tc.want)
+			}
+			if tc.want != nil {
+				wantStep(t, err, 4, "covenant")
 			}
 		})
 	}

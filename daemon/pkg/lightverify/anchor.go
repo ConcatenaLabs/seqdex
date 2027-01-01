@@ -110,30 +110,45 @@ func CompactTarget(bits uint32) (*big.Int, error) {
 	return target, nil
 }
 
-// VerifyPoW compares the little-endian uint256 hash to the declared target.
-func VerifyPoW(hash Hash, bits uint32) error {
+// VerifyPoW returns the target after checking the network limit and the
+// little-endian uint256 header hash.
+func VerifyPoW(hash Hash, bits uint32, powLimit *big.Int) (*big.Int, error) {
+	if powLimit == nil || powLimit.Sign() <= 0 || powLimit.BitLen() > 256 {
+		return nil, errors.New("missing or invalid PoW limit")
+	}
 	target, err := CompactTarget(bits)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if target.Cmp(powLimit) > 0 {
+		return nil, errors.New("Bitcoin target exceeds PoW limit")
 	}
 	for i := 0; i < len(hash)/2; i++ {
 		j := len(hash) - 1 - i
 		hash[i], hash[j] = hash[j], hash[i]
 	}
 	if new(big.Int).SetBytes(hash[:]).Cmp(target) > 0 {
-		return errors.New("Bitcoin header hash exceeds target")
+		return nil, errors.New("Bitcoin header hash exceeds target")
 	}
-	return nil
+	return target, nil
 }
 
 // VerifyBitcoinChain checks every header from the trusted checkpoint through
-// the agreed tip, inclusive. Peers supply the active chain selection and
-// network difficulty schedule. This checks the declared work at every height.
-func VerifyBitcoinChain(checkpoint, tip BlockRef, headers [][]byte, anchors ...Anchor) error {
+// the agreed tip, inclusive. At retargets it bounds the change by a factor
+// of four without reconstructing the full period's timestamp history.
+func VerifyBitcoinChain(cfg Config, tip BlockRef, headers [][]byte, anchors ...Anchor) error {
+	checkpoint := cfg.Checkpoint
 	if tip.Height < checkpoint.Height || uint64(len(headers)) != uint64(tip.Height)-uint64(checkpoint.Height)+1 {
 		return errors.New("header count does not span checkpoint to tip")
 	}
+	if cfg.MinWork != nil && cfg.MinWork.Sign() < 0 {
+		return errors.New("negative minimum chain work")
+	}
 	var prev Hash
+	var prevBits uint32
+	var prevTarget *big.Int
+	var work, blockWork big.Int
+	two256 := new(big.Int).Lsh(big.NewInt(1), 256)
 	for i, raw := range headers {
 		h, err := ParseBitcoinHeader(raw)
 		if err != nil {
@@ -146,13 +161,30 @@ func VerifyBitcoinChain(checkpoint, tip BlockRef, headers [][]byte, anchors ...A
 		if i > 0 && h.Parent != prev {
 			return fmt.Errorf("broken parent link at header %d", i)
 		}
-		if err := VerifyPoW(hash, h.Bits); err != nil {
+		target, err := VerifyPoW(hash, h.Bits, cfg.PoWLimit)
+		if err != nil {
 			return fmt.Errorf("header %d: %w", i, err)
 		}
-		prev = hash
+		if i > 0 && h.Bits != prevBits {
+			height := checkpoint.Height + uint32(i)
+			if height%2016 != 0 {
+				return fmt.Errorf("nBits changed within period at height %d", height)
+			}
+			if target.Cmp(new(big.Int).Lsh(prevTarget, 2)) > 0 || new(big.Int).Lsh(target, 2).Cmp(prevTarget) < 0 {
+				return fmt.Errorf("retarget exceeds factor of four at height %d", height)
+			}
+		}
+		// Floor each header's work before summing.
+		blockWork.Add(target, big.NewInt(1))
+		blockWork.Quo(two256, &blockWork)
+		work.Add(&work, &blockWork)
+		prev, prevBits, prevTarget = hash, h.Bits, target
 	}
 	if prev != tip.Hash {
 		return errors.New("Bitcoin tip hash mismatch")
+	}
+	if cfg.MinWork != nil && work.Cmp(cfg.MinWork) < 0 {
+		return errors.New("insufficient Bitcoin chain work")
 	}
 	for _, a := range anchors {
 		if a.Height < checkpoint.Height || a.Height > tip.Height || doubleSHA256(headers[a.Height-checkpoint.Height]) != a.Hash {
