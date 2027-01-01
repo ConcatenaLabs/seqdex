@@ -17,9 +17,10 @@ import (
 )
 
 const (
-	SyncProtocol   protocol.ID = "/seqdex/negentropy/1.0.0"
-	maxInboundSync             = 16
-	syncWorkers                = 4
+	SyncProtocol          protocol.ID = "/seqdex/negentropy/1.0.0"
+	maxInboundSync                    = 16
+	maxInboundSyncPerPeer             = 2
+	syncWorkers                       = 4
 )
 
 // One stream reconciles one topic. Frames have a uint32 big-endian byte
@@ -97,13 +98,26 @@ func (m *Mesh) Sync(ctx context.Context, id peer.ID, t relaymesh.Topic) error {
 }
 
 func (m *Mesh) handleSync(s network.Stream) {
-	select {
-	case m.inbound <- struct{}{}:
-		defer func() { <-m.inbound }()
-	default:
+	id := s.Conn().RemotePeer()
+	m.inboundMu.Lock()
+	if m.inbound >= maxInboundSync || m.inboundByPeer[id] >= maxInboundSyncPerPeer {
+		m.inboundMu.Unlock()
 		s.Reset()
 		return
 	}
+	m.inbound++
+	m.inboundByPeer[id]++
+	m.inboundMu.Unlock()
+	defer func() {
+		m.inboundMu.Lock()
+		m.inbound--
+		m.inboundByPeer[id]--
+		if m.inboundByPeer[id] == 0 {
+			delete(m.inboundByPeer, id)
+		}
+		m.inboundMu.Unlock()
+	}()
+
 	ctx, cancel := context.WithTimeout(m.ctx, m.timeout)
 	defer cancel()
 	runStream(ctx, s, func() error { return m.respond(s) })

@@ -16,7 +16,7 @@ RUN go build -ldflags="-X 'main.version=${VERSION}' -X 'main.commit=${COMMIT}' -
 RUN go build -ldflags="-X 'main.version=${VERSION}' -X 'main.commit=${COMMIT}' -X 'main.date=${DATE}'" -o bin/tdex-migration cmd/migration/main.go
 
 # Second image, running the tdexd executable
-FROM debian:buster-slim
+FROM debian:bookworm-slim
 
 # $USER name, and data $DIR to be used in the `final` image
 ARG USER=tdex

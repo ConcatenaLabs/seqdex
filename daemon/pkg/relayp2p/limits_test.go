@@ -6,11 +6,13 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aejkcs50/seqdex/daemon/pkg/relaymesh"
+	protoio "github.com/gogo/protobuf/io"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/network"
@@ -46,8 +48,18 @@ func TestSharedPeerBudget(t *testing.T) {
 	cfg := config()
 	cfg.PeerPerMinute = 1
 	m := mesh(t, cfg)
-	a, b, c := signed(t, locks, 1, 1, false), signed(t, locks, 2, 1, false), signed(t, locks, 3, 1, false)
-	validate(t, m, "first", a, pubsub.ValidationAccept)
+	publishes := func(id peer.ID) int {
+		t.Helper()
+		rpc := &pubsub.RPC{RPC: pb.RPC{Control: &pb.ControlMessage{}}}
+		check(t, m.inspectRPC(id, rpc))
+		rpc.Publish = []*pb.Message{{}, {}}
+		check(t, m.inspectRPC(id, rpc))
+		return len(rpc.Publish)
+	}
+	if publishes("first") != 1 {
+		t.Fatal("expected one publish within budget")
+	}
+	b := signed(t, locks, 2, 1, false)
 	check(t, m.receiveRecords(records(t, b), "first", locks, nil))
 	if _, ok := m.Store().Get(locks, b.SigningDigest(), now()); ok {
 		t.Fatal("sync exceeded gossip budget")
@@ -56,8 +68,70 @@ func TestSharedPeerBudget(t *testing.T) {
 	if _, ok := m.Store().Get(locks, b.SigningDigest(), now()); !ok {
 		t.Fatal("second peer was limited")
 	}
-	validate(t, m, "second", c, pubsub.ValidationIgnore)
-	validate(t, m, "third", c, pubsub.ValidationAccept)
+	if publishes("second") != 0 {
+		t.Fatal("gossip exceeded sync budget")
+	}
+	if publishes("third") != 1 {
+		t.Fatal("third peer was limited")
+	}
+}
+
+func TestOverBudgetPublishDoesNotSuppressRedelivery(t *testing.T) {
+	cfg := config()
+	cfg.PeerPerMinute = 1
+	m := mesh(t, cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	// Capture one signed publication locally so both forwarders use the
+	// same author, sequence number and signature.
+	src, sub := barePeer(t, m)
+	e := signed(t, locks, 1, 1, false)
+	data, err := EncodeEnvelope(e)
+	check(t, err)
+	check(t, src.Publish(ctx, data, pubsub.WithLocalPublication(true)))
+	msg, err := sub.Next(ctx)
+	check(t, err)
+
+	deliveries, err := m.topics[locks].Subscribe()
+	check(t, err)
+	defer deliveries.Cancel()
+	forward := func(exhausted bool) peer.ID {
+		t.Helper()
+		h, err := newHost(Config{})
+		check(t, err)
+		t.Cleanup(func() { h.Close() })
+		h.SetStreamHandler(pubsub.GossipSubID_v11, func(s network.Stream) {
+			defer s.Close()
+			io.Copy(io.Discard, s)
+		})
+		connect(t, h, m)
+		if exhausted && !m.allowPeer(h.ID()) {
+			t.Fatal("missing initial peer budget")
+		}
+		s, err := h.NewStream(ctx, m.ID(), pubsub.GossipSubID_v11)
+		check(t, err)
+		defer s.Close()
+		// The subscription confirms processing of this RPC even when
+		// the publish is over budget.
+		name, subscribe := locks.String(), true
+		check(t, protoio.NewDelimitedWriter(s).WriteMsg(&pb.RPC{
+			Subscriptions: []*pb.RPC_SubOpts{{Topicid: &name, Subscribe: &subscribe}},
+			Publish:       []*pb.Message{msg.Message},
+		}))
+		eventually(t, func() bool { return slices.Contains(m.topics[locks].ListPeers(), h.ID()) })
+		return h.ID()
+	}
+	forward(true)
+	honest := forward(false)
+	got, err := deliveries.Next(ctx)
+	check(t, err)
+	if got.ReceivedFrom != honest || !bytes.Equal(got.Data, data) {
+		t.Fatal("expected the signed publication from the honest peer")
+	}
+	if _, ok := m.Store().Get(locks, e.SigningDigest(), now()); !ok {
+		t.Fatal("missing redelivered record")
+	}
 }
 
 func TestMakerBudgetAndBenignValidation(t *testing.T) {
@@ -185,33 +259,61 @@ func TestStalledSyncDoesNotBlockPeer(t *testing.T) {
 }
 
 func TestInboundSyncCap(t *testing.T) {
-	a, b := mesh(t, config()), mesh(t, config())
-	connect(t, a.Host(), b)
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	server, busy, honest := mesh(t, config()), mesh(t, config()), mesh(t, config())
+	connect(t, busy.Host(), server)
+	connect(t, honest.Host(), server)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	open := func() network.Stream {
-		s, err := a.Host().NewStream(ctx, b.ID(), SyncProtocol)
+	open := func(client *Mesh) network.Stream {
+		t.Helper()
+		s, err := client.Host().NewStream(ctx, server.ID(), SyncProtocol)
 		check(t, err)
 		check(t, s.SetDeadline(time.Now().Add(5*time.Second)))
 		_, err = s.Write([]byte{0})
 		check(t, err)
 		return s
 	}
+	expectReset := func(client *Mesh) {
+		t.Helper()
+		extra := open(client)
+		defer extra.Close()
+		check(t, extra.SetReadDeadline(time.Now().Add(time.Second)))
+		if _, err := extra.Read(make([]byte, 1)); !errors.Is(err, network.ErrReset) {
+			t.Fatalf("excess stream: %v", err)
+		}
+	}
+	waitFor := func(n int) {
+		t.Helper()
+		eventually(t, func() bool {
+			server.inboundMu.Lock()
+			defer server.inboundMu.Unlock()
+			return server.inbound == n && (n != 0 || len(server.inboundByPeer) == 0)
+		})
+	}
 	var streams []network.Stream
-	for range maxInboundSync {
-		streams = append(streams, open())
+	for range maxInboundSyncPerPeer {
+		streams = append(streams, open(busy))
 	}
-	eventually(t, func() bool { return len(b.inbound) == maxInboundSync })
-	extra := open()
-	check(t, extra.SetReadDeadline(time.Now().Add(time.Second)))
-	if _, err := extra.Read(make([]byte, 1)); !errors.Is(err, network.ErrReset) {
-		t.Fatalf("excess stream: %v", err)
+	waitFor(len(streams))
+	expectReset(busy)
+	check(t, honest.Sync(ctx, server.ID(), locks))
+	waitFor(len(streams))
+
+	// Fill the remaining slots with distinct peers to exercise the global cap.
+	for len(streams) < maxInboundSync {
+		client := mesh(t, config())
+		connect(t, client.Host(), server)
+		for range maxInboundSyncPerPeer {
+			streams = append(streams, open(client))
+		}
 	}
+	waitFor(maxInboundSync)
+	expectReset(honest)
 	for _, s := range streams {
 		s.Reset()
 	}
-	eventually(t, func() bool { return len(b.inbound) == 0 })
-	check(t, a.Sync(ctx, b.ID(), locks))
+	waitFor(0)
+	check(t, busy.Sync(ctx, server.ID(), locks))
 }
 
 func TestWebTransportDisabled(t *testing.T) {

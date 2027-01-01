@@ -49,13 +49,16 @@ type Config struct {
 type Mesh struct {
 	host        host.Host
 	peerLimiter *relaymesh.WindowLimiter
-	inbound     chan struct{}
 	store       *relaymesh.Store
 	topics      map[relaymesh.Topic]*pubsub.Topic
 	ctx         context.Context
 	cancel      context.CancelFunc
 	timeout     time.Duration
 	wg          sync.WaitGroup
+
+	inboundMu     sync.Mutex
+	inbound       int
+	inboundByPeer map[peer.ID]int
 }
 
 func newHost(cfg Config) (host.Host, error) {
@@ -143,12 +146,14 @@ func New(parent context.Context, cfg Config) (*Mesh, error) {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	m := &Mesh{
-		host: h, store: store, peerLimiter: peerLimiter, inbound: make(chan struct{}, maxInboundSync),
-		topics: make(map[relaymesh.Topic]*pubsub.Topic),
-		ctx:    ctx, cancel: cancel, timeout: cfg.SyncTimeout,
+		host: h, store: store, peerLimiter: peerLimiter,
+		inboundByPeer: make(map[peer.ID]int),
+		topics:        make(map[relaymesh.Topic]*pubsub.Topic),
+		ctx:           ctx, cancel: cancel, timeout: cfg.SyncTimeout,
 	}
 	ps, err := pubsub.NewGossipSub(ctx, h,
 		pubsub.WithMaxMessageSize(128<<10),
+		pubsub.WithAppSpecificRpcInspector(m.inspectRPC),
 		peerScore(names),
 		pubsub.WithGossipSubProtocols([]protocol.ID{pubsub.GossipSubID_v11}, pubsub.GossipSubDefaultFeatures),
 		pubsub.WithSubscriptionFilter(pubsub.NewAllowlistSubscriptionFilter(names...)))
@@ -265,10 +270,20 @@ func (m *Mesh) allowPeer(id peer.ID) bool {
 	return m.peerLimiter.Allow(sha256.Sum256([]byte(id)), now())
 }
 
-func (m *Mesh) validate(_ context.Context, from peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
-	if !m.allowPeer(from) {
-		return pubsub.ValidationIgnore
+// GossipSub marks IDs seen before topic validation. Trim excess publishes
+// here so another peer can deliver them and mixed RPCs keep their control
+// messages and subscriptions.
+func (m *Mesh) inspectRPC(from peer.ID, rpc *pubsub.RPC) error {
+	for i := range rpc.Publish {
+		if !m.allowPeer(from) {
+			rpc.Publish = rpc.Publish[:i]
+			break
+		}
 	}
+	return nil
+}
+
+func (m *Mesh) validate(_ context.Context, _ peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
 	e, err := DecodeEnvelope(msg.Data)
 	if err != nil || e.Topic.String() != msg.GetTopic() {
 		return pubsub.ValidationReject
