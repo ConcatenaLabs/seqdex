@@ -138,6 +138,7 @@ func TestValidateTapData(t *testing.T) {
 		{"zero MIN_LOT", TemplateOrder, true, func(m *terms) { m.minLot = 0 }, ErrTerms},
 		{"zero bid denominator", TemplatePool, true, func(m *terms) { m.bidDen = 0 }, ErrTerms},
 		{"ask-only pool", TemplatePool, true, func(m *terms) { m.bidNum = 0 }, nil},
+		{"ask-only pool buy below floor allowed", TemplatePool, true, func(m *terms) { m.bidNum, m.num, m.den, m.minLot = 0, 2, 1, 1000 }, nil},
 
 		// The floor is on the payment: 2000 atoms at 5 bps.
 		{"order pays 2000", TemplateOrder, true, func(m *terms) { m.num, m.den, m.minLot = 1, 1, 2000 }, nil},
@@ -160,20 +161,23 @@ func TestValidateTapData(t *testing.T) {
 	} {
 		m := goodTerms()
 		c.edit(&m)
-		_, err := policy().ValidateTapData(c.id, m.leaf(c.id), c.fee)
+		_, err := policy().ValidateTapData(c.id, m.leaf(c.id), true, c.fee)
 		wantErr(t, c.name, err, c.want)
 	}
+	restrictedBasePool := goodTerms()
+	_, err := policy().ValidateTapData(TemplatePool, restrictedBasePool.leaf(TemplatePool), false, true)
+	wantErr(t, "restricted BASE pool", err, ErrRestrictPool)
 
 	leaf := goodTerms().leaf(TemplateOrder)
-	_, err := policy().ValidateTapData(TemplateOrder, leaf[1:], true)
+	_, err = policy().ValidateTapData(TemplateOrder, leaf[1:], true, true)
 	wantErr(t, "short leaf", err, ErrTapDataLen)
-	_, err = policy().ValidateTapData(9, leaf, true)
+	_, err = policy().ValidateTapData(9, leaf, true, true)
 	wantErr(t, "unknown template", err, ErrTemplate)
-	_, err = Policy{DripScript: dripScript, MinFeeBPS: 6}.ValidateTapData(TemplateOrder, leaf, true)
+	_, err = Policy{DripScript: dripScript, MinFeeBPS: 6}.ValidateTapData(TemplateOrder, leaf, true, true)
 	wantErr(t, "a higher minimum", err, ErrFeeBPS)
-	_, err = Policy{DripScript: dripScript, MinFeeBPS: 10000}.ValidateTapData(TemplateOrder, leaf, true)
+	_, err = Policy{DripScript: dripScript, MinFeeBPS: 10000}.ValidateTapData(TemplateOrder, leaf, true, true)
 	wantErr(t, "a minimum of the whole", err, ErrPolicy)
-	_, err = Policy{}.ValidateTapData(TemplateOrder, leaf, true)
+	_, err = Policy{}.ValidateTapData(TemplateOrder, leaf, true, true)
 	wantErr(t, "no drip script", err, ErrPolicy)
 }
 
@@ -237,10 +241,14 @@ func TestValidateDisclosure(t *testing.T) {
 		{"wallet script on a restricted asset", hooked, build(p2wpkh, [32]byte{}, 0), false, ErrPayoutScript},
 		{"key-only P2TR on a restricted asset", hooked, build(p2tr, internal, 0), false, ErrRestrictedPayout},
 	} {
-		got, err := c.p.ValidateDisclosure(c.d, c.fee)
+		got, err := c.p.ValidateDisclosure(c.d, true, c.fee)
 		wantErr(t, c.name, err, c.want)
 		if (got == nil) != (err != nil) {
 			t.Errorf("%s: terms %v with error %v", c.name, got, err)
 		}
 	}
+	poolNoPair := disclosure(TemplatePool)
+	poolNoPair.PairVout = NoPair
+	_, err := policy().ValidateDisclosure(poolNoPair, true, true)
+	wantErr(t, "pool with sentinel pair vout", err, ErrPairVout)
 }

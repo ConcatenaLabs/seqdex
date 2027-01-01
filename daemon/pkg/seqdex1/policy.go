@@ -39,12 +39,13 @@ type Policy struct {
 
 // ValidateTapData decodes a data leaf and judges its terms.
 //
-// assetBRequiresFee is false only when the payment asset is restricted by
-// OpenDAMP or OpenAMP, whose rules bar an output to the keyless drip script; the
-// order must then commit FEE_BPS = 0. A consensus-supervised asset requires the
-// fee. A pool is paid in both of its assets, so it takes the fee-bearing rule or
-// is refused.
-func (p Policy) ValidateTapData(id TemplateID, raw []byte, assetBRequiresFee bool) (*TapData, error) {
+// assetARequiresFee and assetBRequiresFee are false only when the respective
+// asset is restricted by OpenDAMP or OpenAMP, whose rules bar an output to the
+// keyless drip script. When AssetB is restricted an order must commit
+// FEE_BPS = 0. A consensus-supervised asset requires the fee. A pool holds and
+// is paid in both of its assets, so it refuses any restricted asset on either
+// side.
+func (p Policy) ValidateTapData(id TemplateID, raw []byte, assetARequiresFee, assetBRequiresFee bool) (*TapData, error) {
 	t, err := DecodeTapData(id, raw)
 	if err != nil {
 		return nil, err
@@ -59,10 +60,10 @@ func (p Policy) ValidateTapData(id TemplateID, raw []byte, assetBRequiresFee boo
 	case t.MinLot == 0:
 		return nil, fmt.Errorf("%w: MIN_LOT is zero", ErrTerms)
 	}
+	if id == TemplatePool && (!assetARequiresFee || !assetBRequiresFee) {
+		return nil, ErrRestrictPool
+	}
 	if !assetBRequiresFee {
-		if id == TemplatePool {
-			return nil, ErrRestrictPool
-		}
 		if t.FeeBPS != 0 {
 			return nil, fmt.Errorf("%w: %d on a restricted payment asset, which cannot pay it", ErrFeeBPS, t.FeeBPS)
 		}
@@ -94,14 +95,14 @@ func (p Policy) checkFee(t *TapData) error {
 	}
 	// The fee is taken from the payment, so the floor is on what a fill of
 	// MIN_LOT pays, which is not MIN_LOT itself when AssetB is the payment. A
-	// round pays at least its limit. A pool is paid in QUOTE when it sells and, as
-	// MIN_LOT floors the BASE it takes in, in at least MIN_LOT of BASE when it
+	// round pays at least its limit. A pool is paid in QUOTE when it sells and,
+	// when its bid is enabled (BidNum > 0), in at least MIN_LOT of BASE when it
 	// buys.
 	payment := covenant.CeilPrice(t.MinLot, t.RateNum, t.RateDen)
 	if feeAtoms(payment, t.FeeBPS) == 0 {
 		return fmt.Errorf("%w: it pays %d atoms of the payment asset at %d bps", ErrMinLot, payment, t.FeeBPS)
 	}
-	if t.Template == TemplatePool && feeAtoms(t.MinLot, t.FeeBPS) == 0 {
+	if t.Template == TemplatePool && t.BidNum > 0 && feeAtoms(t.MinLot, t.FeeBPS) == 0 {
 		return fmt.Errorf("%w: a buy pays %d atoms of BASE at %d bps", ErrMinLot, t.MinLot, t.FeeBPS)
 	}
 	return nil
@@ -122,11 +123,11 @@ func feeAtoms(payment, bps uint64) uint64 {
 //
 // It does not see the transaction: that the output at Vout is the template's
 // output for these terms is the caller's to check.
-func (p Policy) ValidateDisclosure(d *Disclosure, assetBRequiresFee bool) (*TapData, error) {
+func (p Policy) ValidateDisclosure(d *Disclosure, assetARequiresFee, assetBRequiresFee bool) (*TapData, error) {
 	if err := d.check(); err != nil {
 		return nil, err
 	}
-	t, err := p.ValidateTapData(d.Template, d.TapData, assetBRequiresFee)
+	t, err := p.ValidateTapData(d.Template, d.TapData, assetARequiresFee, assetBRequiresFee)
 	if err != nil {
 		return nil, err
 	}

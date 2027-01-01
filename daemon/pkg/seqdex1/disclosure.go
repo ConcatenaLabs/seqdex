@@ -77,6 +77,9 @@ func (d *Disclosure) check() error {
 		return fmt.Errorf("%w: %d bytes for template 0x%02x, not %d", ErrTapDataLen, len(d.TapData), uint8(d.Template), n)
 	}
 	if d.Template == TemplatePool {
+		if d.PairVout == NoPair {
+			return fmt.Errorf("%w: a pool requires a paired output, not %d", ErrPairVout, NoPair)
+		}
 		if d.PairVout == d.Vout {
 			return fmt.Errorf("%w: a pool's two coins are both output %d", ErrPairVout, d.Vout)
 		}
