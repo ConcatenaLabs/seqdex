@@ -46,6 +46,7 @@ import (
 	"github.com/aejkcs50/seqdex/daemon/internal/seqob/session"
 	"github.com/aejkcs50/seqdex/daemon/internal/seqob/validator"
 	"github.com/aejkcs50/seqdex/daemon/internal/seqob/watcher"
+	"github.com/aejkcs50/seqdex/daemon/pkg/perpfeed"
 )
 
 // splitHostPort parses "host:port" for the node RPC endpoint.
@@ -241,6 +242,17 @@ func main() {
 		if err := followRelayView(srv, path, stop, logger); err != nil {
 			logger.Fatalf("relay view: %v", err)
 		}
+	}
+	// SEQOB_PERP_FEED optionally names a JSON perpfeed.Config: the oracle committee,
+	// its logs, and the keys whose crossings are put on the trade tape.
+	if path := os.Getenv("SEQOB_PERP_FEED"); path != "" {
+		feed, err := perpfeed.Load(path)
+		if err != nil {
+			logger.Fatalf("perp feed: %v", err)
+		}
+		srv.SetPerpFeed(feed)
+		feed.Follow(stop, logger)
+		logger.Printf("perpetuals prices, candles and trades enabled")
 	}
 	go store.RunExpirySweeper(*expirySweep, stop)
 	go router.RunDeadlineSweeper(*sessionSweep, stop)

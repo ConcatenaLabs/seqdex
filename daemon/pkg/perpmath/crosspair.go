@@ -103,6 +103,15 @@ func CrossEntry(base Fill, btcPrice int64, btcRole Role) ([]Fill, error) {
 	return []Fill{base, btc}, nil
 }
 
+// Ratio is the price of a market in BTC, in parts of 1/scale bitcoin, rounded
+// half away from zero. A scale of USD gives satoshis.
+func Ratio(basePrice, btcPrice, scale int64) (*big.Int, error) {
+	if !validPrice(basePrice) || !validPrice(btcPrice) || scale <= 0 {
+		return nil, errPrice
+	}
+	return roundHalfAway(mul(i(basePrice), i(scale)), i(btcPrice)), nil
+}
+
 // CrossPnL returns the exact continuous ratio PnL and the discrete
 // two-leg PnL in USD atoms, before per-position floors and funding.
 func CrossPnL(id int, delta, baseEntry, btcEntry, baseMark, btcMark int64) (continuous, discrete *big.Rat, err error) {
