@@ -192,13 +192,13 @@ func TestBrowserListeners(t *testing.T) {
 }
 
 // Use unfiltered peers at both ends so the middle relay is the only validator.
-func barePeer(t *testing.T, mid *Mesh) (*pubsub.Topic, *pubsub.Subscription) {
+func barePeer(t *testing.T, mid *Mesh, opts ...pubsub.Option) (*pubsub.Topic, *pubsub.Subscription) {
 	t.Helper()
 	h, err := newHost(Config{})
 	check(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(func() { cancel(); check(t, h.Close()) })
-	ps, err := pubsub.NewGossipSub(ctx, h)
+	ps, err := pubsub.NewGossipSub(ctx, h, opts...)
 	check(t, err)
 	topic, err := ps.Join(locks.String())
 	check(t, err)

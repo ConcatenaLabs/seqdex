@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"slices"
 	"sort"
 	"time"
 
@@ -19,7 +20,7 @@ const (
 	maxBridgeRetry  = 10 * time.Minute
 	bridgeQueue     = 1024
 	lockEnvelopeTTL = 60 * 60 // seconds, renewed while seqobd lists the notice
-	maxWithdrawn    = 16384   // per topic
+	maxWithdrawn    = 16384   // records per topic
 )
 
 // bridge keeps the records of one seqobd and the mesh in step.
@@ -60,13 +61,15 @@ type bridgeTopic struct {
 	lastError string
 	envelopes map[[32]byte]bridgeEnvelope // by envelope ID
 	posts     map[[32]byte]postState      // by record ID
-	// withdrawn holds the latest withdrawn record of each record slot until its
-	// cancellation expires. A maker cancels an envelope, but the bridge withdraws
-	// the record in it: no other envelope, whoever signed it, brings back that
-	// record or one it replaced, in either direction. To list again, the maker
-	// signs a record that supersedes it. Past maxWithdrawn, those that expire
-	// first go.
-	withdrawn map[[32]byte]withdrawal
+	// withdrawn holds the withdrawn records of each record slot, each until its
+	// own cancellation expires. A maker cancels an envelope, but the bridge
+	// withdraws the record in it: no other envelope, whoever signed it, brings
+	// back that record or one it replaced, in either direction. To list again,
+	// the maker signs a record that supersedes it. An older record is kept only
+	// if it stays withdrawn for longer than every newer one, so a slot runs from
+	// its latest record and first expiry to its oldest record and last expiry.
+	// Past maxWithdrawn, those that expire first go.
+	withdrawn map[[32]byte][]withdrawal
 }
 
 type withdrawal struct {
@@ -106,7 +109,7 @@ func bridgeTopics(topics []relaymesh.Topic) ([]*bridgeTopic, error) {
 		}
 		out = append(out, &bridgeTopic{
 			topic: t, path: path, envelopes: make(map[[32]byte]bridgeEnvelope),
-			posts: make(map[[32]byte]postState), withdrawn: make(map[[32]byte]withdrawal),
+			posts: make(map[[32]byte]postState), withdrawn: make(map[[32]byte][]withdrawal),
 		})
 	}
 	if len(out) == 0 {
@@ -224,34 +227,69 @@ func (t *bridgeTopic) withdraw(cancels map[envelopeSlot]bridgeEnvelope) {
 		if !ok || env.nonce >= c.nonce || r == nil || r.maker != env.slot.maker {
 			continue
 		}
-		w := t.withdrawn[r.slot]
-		if w.until <= now {
-			w = withdrawal{}
+		if c.expires > now {
+			t.withdrawn[r.slot] = addWithdrawal(t.withdrawn[r.slot], withdrawal{r, c.expires})
 		}
-		if r.supersedes(w.record) {
-			w.record = r
-		}
-		w.until = max(w.until, c.expires)
-		t.withdrawn[r.slot] = w
 	}
-	excess := len(t.withdrawn) - maxWithdrawn
+	type expiry struct {
+		slot  [32]byte
+		until uint64
+	}
+	var all []expiry
+	for slot, list := range t.withdrawn {
+		for _, w := range list {
+			all = append(all, expiry{slot, w.until})
+		}
+	}
+	excess := len(all) - maxWithdrawn
 	if excess <= 0 {
 		return
 	}
-	slots := make([][32]byte, 0, len(t.withdrawn))
-	for slot := range t.withdrawn {
-		slots = append(slots, slot)
+	sort.Slice(all, func(i, j int) bool { return all[i].until < all[j].until })
+	for _, e := range all[:excess] {
+		// The first of a slot expires first.
+		t.keepWithdrawn(e.slot, t.withdrawn[e.slot][1:])
 	}
-	sort.Slice(slots, func(i, j int) bool { return t.withdrawn[slots[i]].until < t.withdrawn[slots[j]].until })
-	for _, slot := range slots[:excess] {
+}
+
+// covers reports whether w withholds all that o does, for at least as long.
+func (w withdrawal) covers(o withdrawal) bool {
+	return !o.record.supersedes(w.record) && w.until >= o.until
+}
+
+// addWithdrawal keeps the order that bridgeTopic.withdrawn describes. No record
+// lends its expiry to another.
+func addWithdrawal(list []withdrawal, w withdrawal) []withdrawal {
+	if slices.ContainsFunc(list, func(o withdrawal) bool { return o.covers(w) }) {
+		return list
+	}
+	list = append(slices.DeleteFunc(list, w.covers), w)
+	sort.Slice(list, func(i, j int) bool { return list[i].until < list[j].until })
+	return list
+}
+
+func (t *bridgeTopic) keepWithdrawn(slot [32]byte, list []withdrawal) {
+	if len(list) == 0 {
 		delete(t.withdrawn, slot)
+		return
 	}
+	t.withdrawn[slot] = list
+}
+
+// latestWithdrawn returns the latest record of a slot that is still withdrawn, or
+// nil. It withholds all that the older ones do.
+func (t *bridgeTopic) latestWithdrawn(slot [32]byte, now uint64) *record {
+	for _, w := range t.withdrawn[slot] {
+		if w.until > now {
+			return w.record
+		}
+	}
+	return nil
 }
 
 // withheld reports whether r or a record that replaced it is withdrawn.
 func (t *bridgeTopic) withheld(r *record, now uint64) bool {
-	w, ok := t.withdrawn[r.slot]
-	return ok && w.until > now && !r.supersedes(w.record)
+	return !r.supersedes(t.latestWithdrawn(r.slot, now))
 }
 
 // load returns the latest record on the mesh for each slot. byID leaves out the
@@ -278,10 +316,8 @@ func (t *bridgeTopic) load(store *relaymesh.Store) (byID, bySlot map[[32]byte]*r
 	// seqobd cannot withdraw a record. Do not pass one on, either way, that its
 	// maker has taken off the mesh.
 	t.withdraw(cancels)
-	for slot, w := range t.withdrawn {
-		if w.until <= now {
-			delete(t.withdrawn, slot)
-		}
+	for slot, list := range t.withdrawn {
+		t.keepWithdrawn(slot, slices.DeleteFunc(list, func(w withdrawal) bool { return w.until <= now }))
 	}
 	t.envelopes = live
 
@@ -295,9 +331,9 @@ func (t *bridgeTopic) load(store *relaymesh.Store) (byID, bySlot map[[32]byte]*r
 			bySlot[r.slot] = r
 		}
 	}
-	for slot, w := range t.withdrawn {
-		if w.record.supersedes(bySlot[slot]) {
-			bySlot[slot] = w.record
+	for slot := range t.withdrawn {
+		if r := t.latestWithdrawn(slot, now); r != nil && r.supersedes(bySlot[slot]) {
+			bySlot[slot] = r
 		}
 	}
 	byID = make(map[[32]byte]*record, len(bySlot))

@@ -13,6 +13,7 @@ import (
 	"github.com/aejkcs50/seqdex/daemon/pkg/perprelay"
 	"github.com/aejkcs50/seqdex/daemon/pkg/relaymesh"
 	"github.com/aejkcs50/seqdex/daemon/pkg/relayp2p"
+	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
@@ -261,5 +262,12 @@ func lockWitness(signature []byte) bool {
 	if count == 1 {
 		return len(sig) == schnorr.SignatureSize || len(sig) == schnorr.SignatureSize+1 && all
 	}
-	return all && len(key) == 33 && (key[0] == 2 || key[0] == 3)
+	return all && len(key) == 33 && (key[0] == 2 || key[0] == 3) && canonicalDER(sig[:len(sig)-1])
+}
+
+// canonicalDER applies the signature encoding rules of txscript. The parser alone
+// would let trailing bytes and a high S pass, which encoding it again does not.
+func canonicalDER(der []byte) bool {
+	sig, err := ecdsa.ParseDERSignature(der)
+	return err == nil && bytes.Equal(sig.Serialize(), der)
 }

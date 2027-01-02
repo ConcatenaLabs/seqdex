@@ -27,6 +27,7 @@ import (
 	"github.com/aejkcs50/seqdex/daemon/pkg/relaymesh"
 	"github.com/aejkcs50/seqdex/daemon/pkg/relayp2p"
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
@@ -886,11 +887,81 @@ func TestBridgeWithdrawalExpiry(t *testing.T) {
 	r, err := offerRecord(topic.topic, newSigner(t).offer(t, 1), unix())
 	must(t, err)
 	for want, until := range []uint64{unix() + 60, unix()} {
-		topic.withdrawn[r.slot] = withdrawal{r, until}
+		topic.withdrawn[r.slot] = []withdrawal{{r, until}}
 		must(t, n.post(context.Background(), topic, r))
 		if c := s.count("POST /v1/perp/makers"); c != want {
 			t.Fatalf("%d posts, want %d", c, want)
 		}
+	}
+}
+
+// Each withdrawal lasts as long as its own cancellation, whatever other records of
+// the slot are withdrawn and in whatever order the bridge learns of it.
+func TestBridgeWithdrawalsExpireSeparately(t *testing.T) {
+	ctx := context.Background()
+	makers := relaymesh.PerpMakersTopic(chainID(t))
+	type step struct {
+		seq   int
+		until uint64 // after the start
+	}
+	for _, test := range []struct {
+		name  string
+		steps []step
+		// held is the highest seq withheld at the start, and after 100 and 200.
+		held [3]int
+	}{
+		{"newer for shorter", []step{{1, 200}, {2, 100}}, [3]int{2, 1, 0}},
+		{"newer for shorter, seen first", []step{{2, 100}, {1, 200}}, [3]int{2, 1, 0}},
+		{"newer for longer", []step{{1, 100}, {2, 200}}, [3]int{2, 2, 0}},
+		{"newer for longer, seen first", []step{{2, 200}, {1, 100}}, [3]int{2, 2, 0}},
+		{"same record again", []step{{2, 100}, {2, 200}}, [3]int{2, 2, 0}},
+		{"three records", []step{{2, 150}, {1, 200}, {3, 100}}, [3]int{3, 2, 0}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			topics, err := bridgeTopics([]relaymesh.Topic{makers})
+			must(t, err)
+			topic, maker, start := topics[0], newSigner(t), unix()+1000
+			var records [5]*record
+			for seq := 1; seq < len(records); seq++ {
+				records[seq], err = offerRecord(makers, maker.offer(t, uint64(seq)), unix())
+				must(t, err)
+			}
+			for i, s := range test.steps {
+				slot := envelopeSlot{maker.pub, [32]byte{byte(i)}}
+				topic.envelopes[[32]byte{byte(i)}] = bridgeEnvelope{slot: slot, nonce: 1, record: records[s.seq]}
+				topic.withdraw(map[envelopeSlot]bridgeEnvelope{
+					slot: {slot: slot, nonce: 2, cancel: true, expires: start + s.until},
+				})
+			}
+			for i, held := range test.held {
+				for seq := 1; seq < len(records); seq++ {
+					if got := topic.withheld(records[seq], start+100*uint64(i)); got != (seq <= held) {
+						t.Errorf("after %d: offer %d withheld: %v", 100*i, seq, got)
+					}
+				}
+			}
+		})
+	}
+
+	// Through the bridge, the newer offer returns once its own cancellation has
+	// expired, and the older one does not.
+	s := newSeqobd(t, chain)
+	n := newNode(t, bridgeOptions(t, s.URL), false)
+	topic, maker, relay := n.byTopic[makers], newSigner(t), newSigner(t)
+	older, err := offerRecord(makers, maker.offer(t, 1), unix())
+	must(t, err)
+	newer, err := offerRecord(makers, maker.offer(t, 2), unix())
+	must(t, err)
+	topic.withdrawn[older.slot] = []withdrawal{{newer, unix()}, {older, unix() + 600}}
+	n.put(t, relay.envelope(t, makers, 1, older.payload))
+	n.reconcile(ctx)
+	if c := s.count("POST /v1/perp/makers"); c != 0 {
+		t.Fatalf("%d posts of the older offer", c)
+	}
+	n.put(t, relay.envelope(t, makers, 2, newer.payload))
+	n.reconcile(ctx)
+	if !strings.Contains(s.get(t, "/v1/perp/makers"), `"SeqNo":2`) {
+		t.Fatal("held back the newer offer after its cancellation expired")
 	}
 }
 
@@ -995,13 +1066,23 @@ func TestStaticRecordChecks(t *testing.T) {
 		}
 		return b
 	}
+	// DER with R = S = 1, or with another S, and a hash type.
+	der := func(hashType byte, s ...byte) []byte {
+		b := append([]byte{0x30, byte(5 + len(s)), 2, 1, 1, 2, byte(len(s))}, s...)
+		return append(b, hashType)
+	}
+	key, err := btcec.NewPrivateKey()
+	must(t, err)
+	signed := append(ecdsa.Sign(key, make([]byte, 32)).Serialize(), 1)
+	highS := new(big.Int).Sub(btcec.S256().N, big.NewInt(1)).Bytes()
 	ending := func(n int, last byte) []byte { return append(make([]byte, n-1), last) }
 	pub := append([]byte{2}, make([]byte, 32)...)
 	good, _ := lock(t, 1)
 	for name, change := range map[string]func(*griefing.LockNotice){
 		"unchanged":     func(*griefing.LockNotice) {},
 		"explicit ALL":  func(n *griefing.LockNotice) { n.Signature = stack(ending(65, 1)) },
-		"P2WPKH":        func(n *griefing.LockNotice) { n.Signature = stack(ending(72, 1), pub) },
+		"P2WPKH":        func(n *griefing.LockNotice) { n.Signature = stack(signed, pub) },
+		"P2WPKH short":  func(n *griefing.LockNotice) { n.Signature = stack(der(1, 1), pub) },
 		"last deadline": func(n *griefing.LockNotice) { n.Deadline = maxLockDeadline },
 	} {
 		n := good
@@ -1021,8 +1102,14 @@ func TestStaticRecordChecks(t *testing.T) {
 		"three items":      func(n *griefing.LockNotice) { n.Signature = stack(ending(64, 1), pub, pub) },
 		"short item":       func(n *griefing.LockNotice) { n.Signature = stack(ending(63, 1)) },
 		"other hash type":  func(n *griefing.LockNotice) { n.Signature = stack(ending(65, 2)) },
-		"P2WPKH hash type": func(n *griefing.LockNotice) { n.Signature = stack(ending(72, 2), pub) },
-		"P2WPKH key":       func(n *griefing.LockNotice) { n.Signature = stack(ending(72, 1), pub[:32]) },
+		"P2WPKH hash type": func(n *griefing.LockNotice) { n.Signature = stack(der(2, 1), pub) },
+		"P2WPKH key":       func(n *griefing.LockNotice) { n.Signature = stack(der(1, 1), pub[:32]) },
+		"P2WPKH not DER":   func(n *griefing.LockNotice) { n.Signature = stack(ending(72, 1), pub) },
+		"P2WPKH no DER":    func(n *griefing.LockNotice) { n.Signature = stack([]byte{1}, pub) },
+		"P2WPKH zero S":    func(n *griefing.LockNotice) { n.Signature = stack(der(1, 0), pub) },
+		"P2WPKH padded S":  func(n *griefing.LockNotice) { n.Signature = stack(der(1, 0, 1), pub) },
+		"P2WPKH high S":    func(n *griefing.LockNotice) { n.Signature = stack(der(1, append([]byte{0}, highS...)...), pub) },
+		"P2WPKH trailing":  func(n *griefing.LockNotice) { n.Signature = stack(append(der(1, 1), 1), pub) },
 		"cut short":        func(n *griefing.LockNotice) { n.Signature = good.Signature[:60] },
 		"trailing byte":    func(n *griefing.LockNotice) { n.Signature = append(bytes.Clone(good.Signature), 0) },
 	} {

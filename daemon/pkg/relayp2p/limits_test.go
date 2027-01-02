@@ -156,20 +156,28 @@ func TestInvalidDeliveryPenalty(t *testing.T) {
 	h, err := newHost(Config{})
 	check(t, err)
 	defer h.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	name := locks.String()
-	penalized := make(chan struct{}, 1)
+	var scored, penalized atomic.Bool
 	inspect := pubsub.PeerScoreInspectFn(func(scores map[peer.ID]float64) {
 		for _, score := range scores {
+			scored.Store(true)
 			if score < -2 {
-				select {
-				case penalized <- struct{}{}:
-				default:
-				}
+				penalized.Store(true)
 			}
 		}
 	})
+	wait := func(what string, ok func() bool) {
+		t.Helper()
+		for !ok() {
+			select {
+			case <-ctx.Done():
+				t.Fatal(what)
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
 	ps, err := pubsub.NewGossipSub(ctx, h, peerScore([]string{name}), pubsub.WithPeerScoreInspect(inspect, 20*time.Millisecond))
 	check(t, err)
 	m := mesh(t, config())
@@ -179,15 +187,17 @@ func TestInvalidDeliveryPenalty(t *testing.T) {
 	sub, err := topic.Subscribe()
 	check(t, err)
 	defer sub.Cancel()
-	src, _ := barePeer(t, &Mesh{host: h})
+	// The first rejection makes the score negative, which costs the sender its
+	// place in the mesh. Flood publishing needs only the subscription.
+	src, _ := barePeer(t, &Mesh{host: h}, pubsub.WithFloodPublish(true))
+	wait("missing subscription", func() bool { return slices.Contains(src.ListPeers(), h.ID()) })
+	// GossipSub can announce its subscriptions to a peer, and get messages back,
+	// before it starts to score that peer. Those would go unpunished.
+	wait("the sender is not scored", scored.Load)
 	for i := range 3 {
-		check(t, src.Publish(ctx, []byte{byte(i)}, pubsub.WithReadiness(pubsub.MinTopicSize(1))))
+		check(t, src.Publish(ctx, []byte{byte(i)}))
 	}
-	select {
-	case <-penalized:
-	case <-ctx.Done():
-		t.Fatal("repeated invalid deliveries did not reduce the score")
-	}
+	wait("repeated invalid deliveries did not reduce the score", penalized.Load)
 }
 
 func TestSyncSkipsCapacityAndTTL(t *testing.T) {
