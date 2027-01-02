@@ -87,8 +87,8 @@ type bridgeEnvelope struct {
 	record  *record // nil if unusable
 }
 
-// postState holds back a record that seqobd already has or has refused. A refusal
-// need not be final, as its relay view may lag behind the mesh.
+// postState holds back a record that seqobd already has, has replaced or has
+// refused. A refusal need not be final, as its relay view may lag behind the mesh.
 type postState struct {
 	next  time.Time
 	delay time.Duration
@@ -410,7 +410,8 @@ func (b *bridge) drain(ctx context.Context, busy []*bridgeTopic, queues map[*bri
 }
 
 // compare finds the difference for one topic. It announces what only seqobd holds
-// and returns what only the mesh holds, which an error does not invalidate.
+// and returns what only the mesh holds, which an error does not invalidate. What
+// seqobd is seen to have replaced is not returned.
 func (b *bridge) compare(ctx context.Context, t *bridgeTopic) ([]*record, error) {
 	ours, bySlot := t.load(b.mesh.Store())
 	have, more, err := b.client.missing(ctx, t.topic, ours)
@@ -446,7 +447,31 @@ func (b *bridge) compare(ctx context.Context, t *bridgeTopic) ([]*record, error)
 	if err != nil {
 		return queue, err
 	}
-	return queue, b.announce(ctx, t, listed, ours, bySlot)
+	return t.dropSuperseded(queue, listed, b.interval), b.announce(ctx, t, listed, ours, bySlot)
+}
+
+// dropSuperseded takes those records off the queue that seqobd lists itself or has
+// replaced, as it would only refuse them. It also holds them back for an interval,
+// since gossip that is still to be handled may carry them too.
+func (t *bridgeTopic) dropSuperseded(queue, listed []*record, interval time.Duration) []*record {
+	listedBySlot := make(map[[32]byte]*record, len(listed))
+	for _, r := range listed {
+		if r.supersedes(listedBySlot[r.slot]) {
+			listedBySlot[r.slot] = r
+		}
+	}
+	next := time.Now().Add(interval)
+	return slices.DeleteFunc(queue, func(r *record) bool {
+		if r.supersedes(listedBySlot[r.slot]) {
+			return false
+		}
+		// A longer delay after a refusal stands.
+		if state := t.posts[r.id]; state.next.Before(next) {
+			state.next = next
+			t.posts[r.id] = state
+		}
+		return true
+	})
 }
 
 // announce publishes the listed records that are new to the mesh, in the order of
