@@ -1,0 +1,766 @@
+{
+ "/v1/perp/market/0/candles?interval=3600\u0026limit=218": {
+  "candles": [
+   {
+    "t": 1799996400,
+    "o": "6000000000000",
+    "h": "6000000000000",
+    "l": "5900000000000",
+    "c": "5900000000000",
+    "v": "0"
+   },
+   {
+    "t": 1800000000,
+    "o": "6000000000000",
+    "h": "6000000000000",
+    "l": "6000000000000",
+    "c": "6000000000000",
+    "v": "5000000"
+   }
+  ],
+  "interval": 3600,
+  "market_id": 0,
+  "price_decimals": 8,
+  "priced_in": "USD"
+ },
+ "/v1/perp/market/0/trades?limit=60": {
+  "market_id": 0,
+  "price_decimals": 8,
+  "priced_in": "USD",
+  "trades": [
+   {
+    "price": "6000000000000",
+    "size": "5000000",
+    "side": "sell",
+    "ts": 1800000000
+   }
+  ]
+ },
+ "/v1/perp/market/1/candles?interval=3600\u0026limit=218": {
+  "candles": [
+   {
+    "t": 1799996400,
+    "o": "299000000000",
+    "h": "301000000000",
+    "l": "299000000000",
+    "c": "301000000000",
+    "v": "0"
+   },
+   {
+    "t": 1800000000,
+    "o": "300000000000",
+    "h": "300000000000",
+    "l": "300000000000",
+    "c": "300000000000",
+    "v": "200000000"
+   }
+  ],
+  "interval": 3600,
+  "market_id": 1,
+  "price_decimals": 8,
+  "priced_in": "USD"
+ },
+ "/v1/perp/market/1/candles?interval=60\u0026limit=1000": {
+  "candles": [
+   {
+    "t": 1799999880,
+    "o": "299000000000",
+    "h": "299000000000",
+    "l": "299000000000",
+    "c": "299000000000",
+    "v": "0"
+   },
+   {
+    "t": 1799999940,
+    "o": "301000000000",
+    "h": "301000000000",
+    "l": "301000000000",
+    "c": "301000000000",
+    "v": "0"
+   },
+   {
+    "t": 1800000000,
+    "o": "300000000000",
+    "h": "300000000000",
+    "l": "300000000000",
+    "c": "300000000000",
+    "v": "200000000"
+   }
+  ],
+  "interval": 60,
+  "market_id": 1,
+  "price_decimals": 8,
+  "priced_in": "USD"
+ },
+ "/v1/perp/market/1/candles?interval=60\u0026limit=2\u0026priced_in=BTC": {
+  "candles": [
+   {
+    "t": 1799999940,
+    "o": "51016949153",
+    "h": "51016949153",
+    "l": "51016949153",
+    "c": "51016949153",
+    "v": "0"
+   },
+   {
+    "t": 1800000000,
+    "o": "50000000000",
+    "h": "50000000000",
+    "l": "50000000000",
+    "c": "50000000000",
+    "v": "100000000"
+   }
+  ],
+  "interval": 60,
+  "market_id": 1,
+  "price_decimals": 12,
+  "priced_in": "BTC"
+ },
+ "/v1/perp/market/1/trades?limit=1": {
+  "market_id": 1,
+  "price_decimals": 8,
+  "priced_in": "USD",
+  "trades": [
+   {
+    "price": "300000000000",
+    "size": "100000000",
+    "side": "buy",
+    "ts": 1800000000
+   }
+  ]
+ },
+ "/v1/perp/market/1/trades?limit=60": {
+  "market_id": 1,
+  "price_decimals": 8,
+  "priced_in": "USD",
+  "trades": [
+   {
+    "price": "300000000000",
+    "size": "100000000",
+    "side": "buy",
+    "ts": 1800000000
+   },
+   {
+    "price": "300000000000",
+    "size": "100000000",
+    "side": "buy",
+    "ts": 1800000000
+   }
+  ]
+ },
+ "/v1/perp/market/1/trades?priced_in=BTC": {
+  "market_id": 1,
+  "price_decimals": 12,
+  "priced_in": "BTC",
+  "trades": [
+   {
+    "price": "50000000000",
+    "size": "100000000",
+    "side": "buy",
+    "ts": 1800000000
+   }
+  ]
+ },
+ "/v1/perp/market/2/trades": {
+  "market_id": 2,
+  "price_decimals": 8,
+  "priced_in": "USD",
+  "trades": []
+ },
+ "/v1/perp/market/9/candles": {
+  "candles": [],
+  "interval": 3600,
+  "market_id": 9,
+  "price_decimals": 8,
+  "priced_in": "USD"
+ },
+ "/v1/perp/markets": {
+  "markets": [
+   {
+    "market_id": 0,
+    "mark": "6000000000000",
+    "twap60": "6000000000000",
+    "funding": "0",
+    "funding_rate_e8": "1250",
+    "open_24h": "6000000000000",
+    "high_24h": "6000000000000",
+    "low_24h": "5900000000000",
+    "volume_usd_24h": "300000000000",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 1,
+    "mark": "300000000000",
+    "twap60": "300000000000",
+    "funding": "-53024287126712221696",
+    "funding_rate_e8": "-30000",
+    "open_24h": "299000000000",
+    "high_24h": "301000000000",
+    "low_24h": "299000000000",
+    "volume_usd_24h": "600000000000",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 2,
+    "mark": "10000000000",
+    "twap60": "10000000000",
+    "funding": "0",
+    "funding_rate_e8": "1250",
+    "open_24h": "10000000000",
+    "high_24h": "10000000000",
+    "low_24h": "10000000000",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 3,
+    "mark": "10000000000",
+    "twap60": "10000000000",
+    "funding": "0",
+    "funding_rate_e8": "1250",
+    "open_24h": "10000000000",
+    "high_24h": "10000000000",
+    "low_24h": "10000000000",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 4,
+    "mark": "10000000000",
+    "twap60": "10000000000",
+    "funding": "0",
+    "funding_rate_e8": "1250",
+    "open_24h": "10000000000",
+    "high_24h": "10000000000",
+    "low_24h": "10000000000",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 5,
+    "mark": "10000000000",
+    "twap60": "10000000000",
+    "funding": "0",
+    "funding_rate_e8": "1250",
+    "open_24h": "10000000000",
+    "high_24h": "10000000000",
+    "low_24h": "10000000000",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 6,
+    "mark": "10000000000",
+    "twap60": "10000000000",
+    "funding": "0",
+    "funding_rate_e8": "1250",
+    "open_24h": "10000000000",
+    "high_24h": "10000000000",
+    "low_24h": "10000000000",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 7,
+    "mark": "10000000000",
+    "twap60": "10000000000",
+    "funding": "0",
+    "funding_rate_e8": "1250",
+    "open_24h": "10000000000",
+    "high_24h": "10000000000",
+    "low_24h": "10000000000",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 8,
+    "mark": "10000000000",
+    "twap60": "10000000000",
+    "funding": "0",
+    "funding_rate_e8": "1250",
+    "open_24h": "10000000000",
+    "high_24h": "10000000000",
+    "low_24h": "10000000000",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 9,
+    "mark": "10000000000",
+    "twap60": "10000000000",
+    "funding": "0",
+    "funding_rate_e8": "0",
+    "volume_usd_24h": "0",
+    "session_open": false,
+    "halted": false
+   },
+   {
+    "market_id": 10,
+    "mark": "10000000000",
+    "twap60": "10000000000",
+    "funding": "0",
+    "funding_rate_e8": "1250",
+    "open_24h": "10000000000",
+    "high_24h": "10000000000",
+    "low_24h": "10000000000",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 11,
+    "mark": "10000000000",
+    "twap60": "10000000000",
+    "funding": "0",
+    "funding_rate_e8": "1250",
+    "open_24h": "10000000000",
+    "high_24h": "10000000000",
+    "low_24h": "10000000000",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 12,
+    "mark": "10000000000",
+    "twap60": "10000000000",
+    "funding": "0",
+    "funding_rate_e8": "1250",
+    "open_24h": "10000000000",
+    "high_24h": "10000000000",
+    "low_24h": "10000000000",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 13,
+    "mark": "10000000000",
+    "twap60": "10000000000",
+    "funding": "0",
+    "funding_rate_e8": "1250",
+    "open_24h": "10000000000",
+    "high_24h": "10000000000",
+    "low_24h": "10000000000",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 14,
+    "mark": "10000000000",
+    "twap60": "10000000000",
+    "funding": "0",
+    "funding_rate_e8": "1250",
+    "open_24h": "10000000000",
+    "high_24h": "10000000000",
+    "low_24h": "10000000000",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 15,
+    "mark": "10000000000",
+    "twap60": "10000000000",
+    "funding": "0",
+    "funding_rate_e8": "1250",
+    "open_24h": "10000000000",
+    "high_24h": "10000000000",
+    "low_24h": "10000000000",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 16,
+    "mark": "10000000000",
+    "twap60": "10000000000",
+    "funding": "0",
+    "funding_rate_e8": "1250",
+    "open_24h": "10000000000",
+    "high_24h": "10000000000",
+    "low_24h": "10000000000",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 17,
+    "mark": "10000000000",
+    "twap60": "10000000000",
+    "funding": "0",
+    "funding_rate_e8": "1250",
+    "open_24h": "10000000000",
+    "high_24h": "10000000000",
+    "low_24h": "10000000000",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 18,
+    "mark": "10000000000",
+    "twap60": "10000000000",
+    "funding": "0",
+    "funding_rate_e8": "1250",
+    "open_24h": "10000000000",
+    "high_24h": "10000000000",
+    "low_24h": "10000000000",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 19,
+    "mark": "10000000000",
+    "twap60": "10000000000",
+    "funding": "0",
+    "funding_rate_e8": "1250",
+    "open_24h": "10000000000",
+    "high_24h": "10000000000",
+    "low_24h": "10000000000",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 20,
+    "mark": "10000000000",
+    "twap60": "10000000000",
+    "funding": "0",
+    "funding_rate_e8": "1250",
+    "open_24h": "10000000000",
+    "high_24h": "10000000000",
+    "low_24h": "10000000000",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 21,
+    "mark": "10000000000",
+    "twap60": "10000000000",
+    "funding": "0",
+    "funding_rate_e8": "1250",
+    "open_24h": "10000000000",
+    "high_24h": "10000000000",
+    "low_24h": "10000000000",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 22,
+    "mark": "10000000000",
+    "twap60": "10000000000",
+    "funding": "0",
+    "funding_rate_e8": "0",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": true
+   },
+   {
+    "market_id": 23,
+    "mark": "10000000000",
+    "twap60": "10000000000",
+    "funding": "0",
+    "funding_rate_e8": "1250",
+    "open_24h": "10000000000",
+    "high_24h": "10000000000",
+    "low_24h": "10000000000",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 24,
+    "mark": "10000000000",
+    "twap60": "10000000000",
+    "funding": "0",
+    "funding_rate_e8": "1250",
+    "open_24h": "10000000000",
+    "high_24h": "10000000000",
+    "low_24h": "10000000000",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   }
+  ],
+  "price_decimals": 8,
+  "priced_in": "USD"
+ },
+ "/v1/perp/markets?priced_in=BTC": {
+  "markets": [
+   {
+    "market_id": 1,
+    "mark": "50000000000",
+    "twap60": "50000000000",
+    "open_24h": "49833333333",
+    "high_24h": "51016949153",
+    "low_24h": "49833333333",
+    "volume_usd_24h": "300000000000",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 2,
+    "mark": "1666666667",
+    "twap60": "1666666667",
+    "open_24h": "1666666667",
+    "high_24h": "1694915254",
+    "low_24h": "1666666667",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 3,
+    "mark": "1666666667",
+    "twap60": "1666666667",
+    "open_24h": "1666666667",
+    "high_24h": "1694915254",
+    "low_24h": "1666666667",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 4,
+    "mark": "1666666667",
+    "twap60": "1666666667",
+    "open_24h": "1666666667",
+    "high_24h": "1694915254",
+    "low_24h": "1666666667",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 5,
+    "mark": "1666666667",
+    "twap60": "1666666667",
+    "open_24h": "1666666667",
+    "high_24h": "1694915254",
+    "low_24h": "1666666667",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 6,
+    "mark": "1666666667",
+    "twap60": "1666666667",
+    "open_24h": "1666666667",
+    "high_24h": "1694915254",
+    "low_24h": "1666666667",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 7,
+    "mark": "1666666667",
+    "twap60": "1666666667",
+    "open_24h": "1666666667",
+    "high_24h": "1694915254",
+    "low_24h": "1666666667",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 8,
+    "mark": "1666666667",
+    "twap60": "1666666667",
+    "open_24h": "1666666667",
+    "high_24h": "1694915254",
+    "low_24h": "1666666667",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 9,
+    "mark": "1666666667",
+    "twap60": "1666666667",
+    "volume_usd_24h": "0",
+    "session_open": false,
+    "halted": false
+   },
+   {
+    "market_id": 10,
+    "mark": "1666666667",
+    "twap60": "1666666667",
+    "open_24h": "1666666667",
+    "high_24h": "1694915254",
+    "low_24h": "1666666667",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 11,
+    "mark": "1666666667",
+    "twap60": "1666666667",
+    "open_24h": "1666666667",
+    "high_24h": "1694915254",
+    "low_24h": "1666666667",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 12,
+    "mark": "1666666667",
+    "twap60": "1666666667",
+    "open_24h": "1666666667",
+    "high_24h": "1694915254",
+    "low_24h": "1666666667",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 13,
+    "mark": "1666666667",
+    "twap60": "1666666667",
+    "open_24h": "1666666667",
+    "high_24h": "1694915254",
+    "low_24h": "1666666667",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 14,
+    "mark": "1666666667",
+    "twap60": "1666666667",
+    "open_24h": "1666666667",
+    "high_24h": "1694915254",
+    "low_24h": "1666666667",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 15,
+    "mark": "1666666667",
+    "twap60": "1666666667",
+    "open_24h": "1666666667",
+    "high_24h": "1694915254",
+    "low_24h": "1666666667",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 16,
+    "mark": "1666666667",
+    "twap60": "1666666667",
+    "open_24h": "1666666667",
+    "high_24h": "1694915254",
+    "low_24h": "1666666667",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 17,
+    "mark": "1666666667",
+    "twap60": "1666666667",
+    "open_24h": "1666666667",
+    "high_24h": "1694915254",
+    "low_24h": "1666666667",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 18,
+    "mark": "1666666667",
+    "twap60": "1666666667",
+    "open_24h": "1666666667",
+    "high_24h": "1694915254",
+    "low_24h": "1666666667",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 19,
+    "mark": "1666666667",
+    "twap60": "1666666667",
+    "open_24h": "1666666667",
+    "high_24h": "1694915254",
+    "low_24h": "1666666667",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 20,
+    "mark": "1666666667",
+    "twap60": "1666666667",
+    "open_24h": "1666666667",
+    "high_24h": "1694915254",
+    "low_24h": "1666666667",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 21,
+    "mark": "1666666667",
+    "twap60": "1666666667",
+    "open_24h": "1666666667",
+    "high_24h": "1694915254",
+    "low_24h": "1666666667",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 22,
+    "mark": "1666666667",
+    "twap60": "1666666667",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": true
+   },
+   {
+    "market_id": 23,
+    "mark": "1666666667",
+    "twap60": "1666666667",
+    "open_24h": "1666666667",
+    "high_24h": "1694915254",
+    "low_24h": "1666666667",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   },
+   {
+    "market_id": 24,
+    "mark": "1666666667",
+    "twap60": "1666666667",
+    "open_24h": "1666666667",
+    "high_24h": "1694915254",
+    "low_24h": "1666666667",
+    "volume_usd_24h": "0",
+    "session_open": true,
+    "halted": false
+   }
+  ],
+  "price_decimals": 12,
+  "priced_in": "BTC"
+ }
+}

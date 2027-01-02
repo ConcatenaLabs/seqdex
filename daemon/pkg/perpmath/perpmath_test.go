@@ -961,3 +961,21 @@ func TestReviewFixRegressions(t *testing.T) {
 		t.Fatalf("expected zero-sat bid dropped, got %+v", cb.Bids)
 	}
 }
+
+func TestRatio(t *testing.T) {
+	for _, c := range []struct{ base, btc, scale, want int64 }{
+		{3000 * USD, 60000 * USD, USD, 5_000_000}, {1, 2, 1, 1}, {1, 3, 1, 0}, {2, 3, 1_000_000_000_000, 666_666_666_667},
+	} {
+		if got, err := Ratio(c.base, c.btc, c.scale); err != nil || got.Cmp(big.NewInt(c.want)) != 0 {
+			t.Errorf("%+v: %v, %v", c, got, err)
+		}
+	}
+	if got, err := Ratio(MaxPrice, 1, 1_000_000_000_000); err != nil || got.String() != "1"+strings.Repeat("0", 28) {
+		t.Errorf("largest: %v, %v", got, err)
+	}
+	for _, c := range [][3]int64{{0, 1, 1}, {1, 0, 1}, {MaxPrice + 1, 1, 1}, {1, -1, 1}, {1, 1, 0}} {
+		if _, err := Ratio(c[0], c[1], c[2]); err == nil {
+			t.Errorf("%v accepted", c)
+		}
+	}
+}

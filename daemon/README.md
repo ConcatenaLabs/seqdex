@@ -152,6 +152,41 @@ shows their trades with its own, one per id; a trade a followed relay retracts i
 gone at its next answer. Follow only transparent relays: a confidential relay's
 trades stay off the public view.
 
+`SEQOB_PERP_FEED` names a JSON file that turns on the perpetuals' prices, candles
+and trades. Without it their endpoints answer 503 and nothing else changes.
+
+```json
+{
+  "committee": ["<seven x-only keys, in committee order>"],
+  "chain_id": "<64 hex digits>", "epoch": 0, "seq_asset": "<as the node prints it>",
+  "sources": ["https://signer-1.example/perp-rounds.log", "/var/lib/oracle/perp-certs.log"],
+  "trade_signers": ["<x-only key of a clearing maker>"]
+}
+```
+
+The first four are as the oracle's own daemons have them. `sources` are paths or
+URLs (the server must honour `Range`) of the signers' round logs, of which at least
+five are needed, and of the watcher's certificate log, which adds the funding rate.
+A price is the median of five signers' openings of one minute, each checked against
+its signed Format 3 root. Whether a signer's beacon coin is live is not checked.
+
+| endpoint | answer |
+|---|---|
+| `GET /v1/perp/markets` | `{markets: [{market_id, mark, twap60, funding, funding_rate_e8, open_24h, high_24h, low_24h, volume_usd_24h, session_open, halted}]}`; 503 once the last price is over 180 seconds old |
+| `GET /v1/perp/market/{id}/candles?interval=&limit=` | `{candles: [{t, o, h, l, c, v}]}`, oldest first; intervals of 60, 300, 900, 3600, 14400, 86400 and 604800 seconds |
+| `GET /v1/perp/market/{id}/trades?limit=` | `{trades: [{price, size, side, ts}]}`, newest first |
+
+Prices are whole numbers of 1/10^8 USD in strings and sizes are base atoms. With
+`priced_in=BTC` each serves the pair of a market and BTC instead, in 1/10^12 BTC.
+Each of its prices is the ratio of two marks of one minute, rounded once. A figure
+that is not known is left out.
+
+A trade is a crossing completed at `POST /v1/perp/cross`. Anyone can complete one
+between two vaults of their own, so it is recorded only when one of its legs is
+signed by a key in `trade_signers`, and once. A fill a maker settles without the
+relay is not seen. All of this is held in memory: after a restart candles are built
+again from the last 48 MiB of each log, about a day, and trades start empty.
+
 With `-node-rpc`, a covenant offer is admitted only when its outpoint is
 unspent, pays the program its signed terms derive, holds asset A explicitly,
 and holds at least `min_lot` and at most `offer_amount`; the relay lists the

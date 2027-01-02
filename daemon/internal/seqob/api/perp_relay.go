@@ -14,7 +14,6 @@ import (
 	"net/netip"
 	"reflect"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -259,7 +258,9 @@ func (s *Server) registerPerpRelay(mux *http.ServeMux) {
 		panic(err) // fixed book configuration
 	}
 	mux.HandleFunc("/v1/perp/makers", s.handlePerpMakers)
+	mux.HandleFunc("/v1/perp/markets", s.handlePerpMarkets)
 	mux.HandleFunc("/v1/perp/markets/", s.handlePerpQuotes)
+	mux.HandleFunc("/v1/perp/market/", s.handlePerpMarket)
 	mux.HandleFunc("/v1/perp/cross", s.handlePerpCross)
 	mux.HandleFunc("/v1/locks", s.handleLocks)
 	mux.HandleFunc("/v1/relay/sync", s.handleRelaySync)
@@ -438,14 +439,14 @@ func (s *Server) handlePerpQuotes(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, http.StatusNotFound, "expected /v1/perp/markets/{market_id}/quotes")
 		return
 	}
-	id, err := strconv.ParseUint(parts[0], 10, 8)
-	if err != nil || id >= uint64(perpmath.MarketCount) || strconv.FormatUint(id, 10) != parts[0] {
-		relayError(w, perprelay.ErrMarket)
+	id, err := perpMarketID(parts[0])
+	if err != nil {
+		relayError(w, err)
 		return
 	}
 	p := &s.relay
 	if r.Method == http.MethodGet {
-		quotes, err := p.quotes(uint8(id), uint64(s.now().Unix()))
+		quotes, err := p.quotes(id, uint64(s.now().Unix()))
 		if err != nil {
 			relayError(w, err)
 			return
@@ -457,7 +458,7 @@ func (s *Server) handlePerpQuotes(w http.ResponseWriter, r *http.Request) {
 	if !s.relayPost(w, r, &q, "GET, POST") {
 		return
 	}
-	if q.MarketID != uint8(id) {
+	if q.MarketID != id {
 		relayError(w, perprelay.ErrMarket)
 		return
 	}
@@ -476,7 +477,8 @@ type crossRequest struct {
 }
 
 // Crossing is stateless. Terms alone return the digests. Both adaptor
-// signatures lock the exchange, and a completed A also completes B.
+// signatures lock the exchange, and a completed A also completes B. Only then
+// may the trade feed keep the fills (perpfeed.Store.RecordCross).
 func (s *Server) handlePerpCross(w http.ResponseWriter, r *http.Request) {
 	var req crossRequest
 	if !s.relayPost(w, r, &req, "POST") {
@@ -537,6 +539,9 @@ func (s *Server) handlePerpCross(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		out["completed_b"] = completed
+		if f := s.perpFeed.Load(); f != nil {
+			f.RecordCross(&t, a, b, int64(now))
+		}
 	}
 	out["state"] = session.State(now).String()
 	writeJSON(w, out)

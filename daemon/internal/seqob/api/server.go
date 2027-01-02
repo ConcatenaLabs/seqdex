@@ -15,6 +15,8 @@
 //	                                             one's live size, active_amount)
 //	POST /v1/lift                                open a lift session (StartLift)
 //	GET  /v1/ws                                  WebSocket (To/From)
+//	GET  /v1/perp/markets                        perpetuals prices (perp_feed.go)
+//	GET  /v1/perp/market/{market_id}/{candles|trades}
 //
 // The relay is NON-CUSTODIAL: it stores signed text, serves the book, and
 // couriers OPAQUE encrypted SwapMsg frames between peers. It never holds keys or
@@ -30,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -42,11 +45,13 @@ import (
 	"github.com/aejkcs50/seqdex/daemon/internal/seqob/offerstore"
 	"github.com/aejkcs50/seqdex/daemon/internal/seqob/session"
 	"github.com/aejkcs50/seqdex/daemon/internal/seqob/validator"
+	"github.com/aejkcs50/seqdex/daemon/pkg/perpfeed"
 )
 
 // Server wires the store, validator, matcher, and session router behind HTTP.
 type Server struct {
 	relay     perpRelay
+	perpFeed  atomic.Pointer[perpfeed.Store] // nil without an oracle source
 	store     *offerstore.Store
 	validator *validator.Validator
 	matcher   *matcher.Matcher
