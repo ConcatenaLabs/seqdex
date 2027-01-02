@@ -30,18 +30,29 @@ type options struct {
 	mesh     relayp2p.Config
 	httpAddr string
 	mounts   map[string]*url.URL
+
+	bridge         *url.URL // seqobd origin, nil without a bridge
+	bridgeInterval time.Duration
 }
 
 var mountPath = regexp.MustCompile(`^(/[a-zA-Z0-9_-]+)+$`)
+
+func parseOrigin(origin string) (*url.URL, error) {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || (u.EscapedPath() != "" && u.EscapedPath() != "/") || strings.ContainsAny(origin, "?#") {
+		return nil, errors.New("expected an HTTP(S) origin")
+	}
+	return u, nil
+}
 
 func (opts *options) addMount(mapping string) error {
 	mount, origin, ok := strings.Cut(mapping, "=")
 	if !ok || !mountPath.MatchString(mount) || mount == "/v1/p2p/status" {
 		return errors.New("expected /mount=origin")
 	}
-	u, err := url.Parse(origin)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || (u.EscapedPath() != "" && u.EscapedPath() != "/") || strings.ContainsAny(origin, "?#") {
-		return errors.New("expected an HTTP(S) origin")
+	u, err := parseOrigin(origin)
+	if err != nil {
+		return err
 	}
 	if opts.mounts[mount] != nil {
 		return fmt.Errorf("duplicate mount %q", mount)
@@ -57,9 +68,14 @@ func parseOptions(args []string) (options, error) {
 	f.StringVar(&opts.httpAddr, "http", "127.0.0.1:9946", "HTTP status and proxy listen address")
 	identityFile := f.String("identity-file", "", "load or create a private Ed25519 identity (default ephemeral)")
 	f.IntVar(&opts.mesh.MakerPerMinute, "maker-per-minute", relayp2p.DefaultMakerPerMinute, "maker records per minute")
-	f.IntVar(&opts.mesh.PeerPerMinute, "peer-per-minute", relayp2p.DefaultPeerPerMinute, "combined gossip and sync records per peer per minute")
+	f.IntVar(&opts.mesh.PeerPerMinute, "peer-per-minute", relayp2p.DefaultPeerPerMinute, "new gossip and sync records per peer per minute, with room for 4 gossip duplicates each")
 	f.Func("seqob-mount", "/mount=http(s)://origin with prefix stripped (repeatable)", opts.addMount)
 	f.Func("seqob-upstream", "shorthand for -seqob-mount=/seqob=origin", func(origin string) error { return opts.addMount("/seqob=" + origin) })
+	f.Func("seqob-bridge", "http(s)://origin of a seqobd whose locks, perp makers and perp quotes are kept in step with the mesh", func(origin string) (err error) {
+		opts.bridge, err = parseOrigin(origin)
+		return err
+	})
+	f.DurationVar(&opts.bridgeInterval, "bridge-interval", 30*time.Second, "interval between reconciliations with -seqob-bridge")
 	cert := f.String("tls-cert", "", "WSS certificate chain file")
 	key := f.String("tls-key", "", "WSS private key file")
 	f.DurationVar(&opts.mesh.SyncInterval, "sync-interval", relayp2p.DefaultSyncInterval, "Negentropy interval (negative disables)")
@@ -97,6 +113,14 @@ func parseOptions(args []string) (options, error) {
 	opts.mesh.Store.Policy.Genesis = g
 	if len(opts.mesh.Topics) == 0 {
 		opts.mesh.Topics = []relaymesh.Topic{relaymesh.LocksTopic(g), relaymesh.PerpMakersTopic(g)}
+	}
+	if opts.bridge != nil {
+		if opts.bridgeInterval <= 0 {
+			return opts, errors.New("-bridge-interval must be positive")
+		}
+		if _, err := bridgeTopics(opts.mesh.Topics); err != nil {
+			return opts, fmt.Errorf("-seqob-bridge: %w", err)
+		}
 	}
 	if *cert != "" || *key != "" {
 		pair, err := tls.LoadX509KeyPair(*cert, *key)
@@ -167,11 +191,30 @@ func handler(m *relayp2p.Mesh, opts options) http.Handler {
 
 func run(ctx context.Context, opts options, listener net.Listener) error {
 	defer listener.Close()
+	var b *bridge
+	if opts.bridge != nil {
+		var err error
+		if b, err = newBridge(opts); err != nil {
+			return err
+		}
+		opts.mesh.Deliver = b.deliver
+	}
 	m, err := relayp2p.New(ctx, opts.mesh)
 	if err != nil {
 		return err
 	}
 	defer m.Close()
+	if b != nil {
+		// Stop the bridge before closing the mesh it publishes to.
+		bridgeCtx, stop := context.WithCancel(ctx)
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			b.run(bridgeCtx, m)
+		}()
+		defer func() { stop(); <-stopped }()
+		log.Printf("bridging %d topics with %s", len(b.topics), opts.bridge)
+	}
 	log.Printf("peer ID %s", m.ID())
 	for _, addr := range m.Addrs() {
 		log.Printf("listen %s/p2p/%s", addr, m.ID())

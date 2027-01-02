@@ -35,7 +35,7 @@ const (
 type Config struct {
 	Bootstrap      []peer.AddrInfo
 	MakerPerMinute int                   // zero selects the default, ignored with a custom store limiter
-	PeerPerMinute  int                   // shared by gossip and sync, zero selects the default
+	PeerPerMinute  int                   // new records, shared by gossip and sync, zero selects the default
 	Listen         []string              // multiaddrs, default loopback TCP
 	Identity       crypto.PrivKey        // nil generates a fresh identity
 	WSSTLS         *tls.Config           // server certificate for /wss or /tls/ws
@@ -43,12 +43,19 @@ type Config struct {
 	Topics         []relaymesh.Topic
 	SyncInterval   time.Duration // zero selects 30s, negative disables periodic sync
 	SyncTimeout    time.Duration // total per stream, default 10s
+	// Deliver, if set, receives every envelope accepted from gossip or Publish,
+	// but not those from sync. Calls for one topic are sequential. It must not
+	// block: a slow receiver misses envelopes, which remain in the store.
+	Deliver func(*relaymesh.Envelope)
 }
 
 // Mesh owns the libp2p host and the store shared by both protocols.
 type Mesh struct {
 	host        host.Host
-	peerLimiter *relaymesh.WindowLimiter
+	peerLimiter *relaymesh.WindowLimiter // new records
+	rpcLimiter  *relaymesh.WindowLimiter // gossip publishes, duplicates included
+	seen        *seenCache
+	deliver     func(*relaymesh.Envelope)
 	store       *relaymesh.Store
 	topics      map[relaymesh.Topic]*pubsub.Topic
 	ctx         context.Context
@@ -107,7 +114,7 @@ func New(parent context.Context, cfg Config) (*Mesh, error) {
 		cfg.SyncInterval = DefaultSyncInterval
 	}
 	if cfg.Store.Policy.Verifier == nil {
-		cfg.Store.Policy.Verifier = relaymesh.VerifierFunc(verify)
+		cfg.Store.Policy.Verifier = relaymesh.VerifierFunc(VerifySchnorr)
 	}
 	if cfg.Store.Limiter == nil {
 		if cfg.MakerPerMinute == 0 {
@@ -123,6 +130,10 @@ func New(parent context.Context, cfg Config) (*Mesh, error) {
 		cfg.PeerPerMinute = DefaultPeerPerMinute
 	}
 	peerLimiter, err := relaymesh.NewWindowLimiter(cfg.PeerPerMinute, 60, 4096)
+	if err != nil {
+		return nil, err
+	}
+	rpcLimiter, err := relaymesh.NewWindowLimiter(gossipBudget(cfg.PeerPerMinute), 60, 4096)
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +157,8 @@ func New(parent context.Context, cfg Config) (*Mesh, error) {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	m := &Mesh{
-		host: h, store: store, peerLimiter: peerLimiter,
+		host: h, store: store, peerLimiter: peerLimiter, rpcLimiter: rpcLimiter,
+		seen: newSeenCache(maxSeen, seenTTL), deliver: cfg.Deliver,
 		inboundByPeer: make(map[peer.ID]int),
 		topics:        make(map[relaymesh.Topic]*pubsub.Topic),
 		ctx:           ctx, cancel: cancel, timeout: cfg.SyncTimeout,
@@ -249,8 +261,15 @@ func (m *Mesh) subscribe(ps *pubsub.PubSub, t relaymesh.Topic) error {
 		defer m.wg.Done()
 		defer sub.Cancel()
 		for {
-			if _, err := sub.Next(m.ctx); err != nil {
+			msg, err := sub.Next(m.ctx)
+			if err != nil {
 				return
+			}
+			if m.deliver == nil {
+				continue
+			}
+			if e, err := DecodeEnvelope(msg.Data); err == nil {
+				m.deliver(e)
 			}
 		}
 	}()
@@ -265,21 +284,38 @@ func benign(err error) bool {
 		errors.Is(err, relaymesh.ErrTooManyTopics) || errors.Is(err, relaymesh.ErrExpired) || errors.Is(err, relaymesh.ErrTTL)
 }
 
+// Peer IDs have variable length. Key the windows by the full forwarding ID.
+func peerKey(id peer.ID) [32]byte { return sha256.Sum256([]byte(id)) }
+
 func (m *Mesh) allowPeer(id peer.ID) bool {
-	// Peer IDs have variable length. Key the window by the full forwarding ID.
-	return m.peerLimiter.Allow(sha256.Sum256([]byte(id)), now())
+	return m.peerLimiter.Allow(peerKey(id), now())
 }
 
 // GossipSub marks IDs seen before topic validation. Trim excess publishes
 // here so another peer can deliver them and mixed RPCs keep their control
 // messages and subscriptions.
+//
+// A copy of a stored envelope is dropped without charging the record budget, so
+// neighbors that deliver the same records do not use up each other's room. The
+// content decides, because a replay can carry a fresh GossipSub ID that would cost
+// a signature check and a place in the GossipSub cache. Every publish first counts
+// against a larger budget, which bounds the hashing a peer can cause.
 func (m *Mesh) inspectRPC(from peer.ID, rpc *pubsub.RPC) error {
-	for i := range rpc.Publish {
-		if !m.allowPeer(from) {
-			rpc.Publish = rpc.Publish[:i]
+	kept := rpc.Publish[:0]
+	for _, msg := range rpc.Publish {
+		if !m.rpcLimiter.Allow(peerKey(from), now()) {
 			break
 		}
+		if m.seen.has(sha256.Sum256(msg.GetData()), now()) {
+			continue
+		}
+		if !m.allowPeer(from) {
+			break
+		}
+		kept = append(kept, msg)
 	}
+	clear(rpc.Publish[len(kept):])
+	rpc.Publish = kept
 	return nil
 }
 
@@ -288,7 +324,7 @@ func (m *Mesh) validate(_ context.Context, _ peer.ID, msg *pubsub.Message) pubsu
 	if err != nil || e.Topic.String() != msg.GetTopic() {
 		return pubsub.ValidationReject
 	}
-	_, err = m.store.Put(e, now())
+	err = m.put(e, msg.Data)
 	switch {
 	case err == nil:
 		return pubsub.ValidationAccept

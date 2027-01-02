@@ -331,7 +331,7 @@ func (m *Mesh) receiveRecords(r io.Reader, from peer.ID, t relaymesh.Topic, want
 		if !allowed {
 			continue
 		}
-		_, err = m.store.Put(e, now())
+		err = m.put(e, h, payload)
 		// Concurrent gossip and cancellations can change either snapshot.
 		if err != nil && !benign(err) {
 			return err
