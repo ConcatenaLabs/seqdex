@@ -8,9 +8,13 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"math/big"
 	"os"
+	"reflect"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
@@ -59,12 +63,96 @@ func readRequest(path string, dst any) error {
 		return perprelay.ErrEncoding
 	}
 	data = bytes.TrimSpace(data)
-	if len(data) == 0 || data[0] != '{' || !json.Valid(data) {
+	if len(data) == 0 || data[0] != '{' || !utf8.Valid(data) || !json.Valid(data) {
 		return perprelay.ErrEncoding
 	}
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
-	return d.Decode(dst)
+	if err := d.Decode(dst); err != nil {
+		return err
+	}
+	shape := json.NewDecoder(bytes.NewReader(data))
+	shape.UseNumber()
+	if !requestShape(shape, reflect.TypeOf(dst).Elem()) {
+		return perprelay.ErrEncoding
+	}
+	return nil
+}
+
+// After typed decoding, reject ambiguities encoding/json otherwise accepts.
+// In particular, fixed byte arrays must never be silently padded or truncated.
+func requestShape(d *json.Decoder, typ reflect.Type) bool {
+	token, err := d.Token()
+	if err != nil {
+		return false
+	}
+	if token == nil {
+		return typ.Kind() == reflect.Slice && typ.Elem().Kind() != reflect.Uint8
+	}
+	if typ.Kind() == reflect.Ptr {
+		typ = typ.Elem()
+	}
+	switch token {
+	case json.Delim('{'):
+		// The saved admission view also contains a map keyed by market ID.
+		if typ.Kind() == reflect.Map {
+			seen := make(map[string]bool)
+			for d.More() {
+				key, err := d.Token()
+				if err != nil {
+					return false
+				}
+				name := key.(string)
+				id, err := strconv.Atoi(name)
+				if err != nil || strconv.Itoa(id) != name || seen[name] || !requestShape(d, typ.Elem()) {
+					return false
+				}
+				seen[name] = true
+			}
+			break
+		}
+		if typ.Kind() != reflect.Struct {
+			return false
+		}
+		fields := make(map[string]reflect.Type)
+		for _, field := range reflect.VisibleFields(typ) {
+			name := strings.Split(field.Tag.Get("json"), ",")[0]
+			if name == "" {
+				name = field.Name
+			}
+			fields[strings.ToLower(name)] = field.Type
+		}
+		for d.More() {
+			key, err := d.Token()
+			if err != nil {
+				return false
+			}
+			name := strings.ToLower(key.(string))
+			field := fields[name]
+			if field == nil || !requestShape(d, field) {
+				return false
+			}
+			delete(fields, name)
+		}
+	case json.Delim('['):
+		if typ.Kind() != reflect.Array && typ.Kind() != reflect.Slice {
+			return false
+		}
+		n := 0
+		for d.More() {
+			if !requestShape(d, typ.Elem()) {
+				return false
+			}
+			n++
+		}
+		if typ.Kind() == reflect.Array && n != typ.Len() {
+			return false
+		}
+	default:
+		return true
+	}
+	_, err = d.Token()
+	return err == nil
 }
 
 func (a relayAction) run(ctx context.Context, c perpmakerd.Config, g *chainGuard, out io.Writer) error {
@@ -147,23 +235,18 @@ func (a relayAction) submit(ctx context.Context, c perpmakerd.Config, g *chainGu
 	if err := readRequest(a.cross, &req); err != nil {
 		return err
 	}
-	if (req.AdaptorA == nil) != (req.AdaptorB == nil) || (req.CompletedA != nil && req.AdaptorA == nil) || (req.CompletedA != nil) != (a.other != "") {
+	localA := req.Terms.A.Vault.Domain.VaultID == g.local.VaultID
+	if (req.AdaptorB != nil && req.AdaptorA == nil) || (req.AdaptorA != nil && req.AdaptorB == nil && !localA) {
 		return perprelay.ErrLegOrder
 	}
-	var other [64]byte
-	if req.CompletedA != nil {
-		if len(a.other) != 128 {
-			return perprelay.ErrSignature
-		}
-		if _, err := hex.Decode(other[:], []byte(a.other)); err != nil {
-			return perprelay.ErrSignature
-		}
-	}
-	if err := c.Validate(); err != nil {
+	hold, err := heldPair(g.hold, req, localA)
+	if err != nil {
 		return err
 	}
-	hold, err := heldPair(g.hold, req)
-	if err != nil {
+	if hold.At != 0 {
+		hold.Policy.apply(&c)
+	}
+	if err := c.Validate(); err != nil {
 		return err
 	}
 	at, view := hold.At, hold.View
@@ -180,8 +263,6 @@ func (a relayAction) submit(ctx context.Context, c perpmakerd.Config, g *chainGu
 			return err
 		}
 		at = unixNow()
-	} else if req.CompletedA == nil {
-		return perpmaker.ErrBusy
 	}
 	e, err := crossEngine(c, g.local)
 	if err != nil {
@@ -200,22 +281,63 @@ func (a relayAction) submit(ctx context.Context, c perpmakerd.Config, g *chainGu
 		Checkpoint *perprelay.Checkpoint `json:"checkpoint,omitempty"`
 	}
 	if req.AdaptorA != nil {
-		legB := func([32]byte, perprelay.AdaptorPoint) (perprelay.AdaptorSig, error) {
-			return *req.AdaptorB, nil
+		local := req.Terms.B
+		if localA {
+			local = req.Terms.A
 		}
-		if err = e.LockCross(x, *req.AdaptorA, legB, at); err != nil {
+		digest, err := local.Next.Commitment(local.Vault.Domain)
+		if err != nil {
 			return err
 		}
+		if hold.At != 0 && hold.Successor != digest {
+			return perprelay.ErrCheckpoint
+		}
+		// Persist a verified local A before any operation involving B. A
+		// remote A alone cannot reserve the local vault across restarts.
+		if localA && !(adaptorOps{}).VerifyAdaptor(local.Signer, digest, req.Terms.Point, *req.AdaptorA) {
+			return perprelay.ErrAdaptor
+		}
+		if !localA {
+			if err := lockPair(e, x, req, at); err != nil {
+				return err
+			}
+		}
 		if hold.At == 0 {
-			hold.View, hold.At = view, at
+			hold.View, hold.At, hold.Successor, hold.Policy = view, at, digest, policyFor(c)
 			hold.View.Evidence = nil
 			if err := hold.save(g.hold); err != nil {
 				return err
 			}
 		}
+		if req.AdaptorB == nil {
+			if req.CompletedA != nil || a.other != "" {
+				return perprelay.ErrLegOrder
+			}
+			if relayErr != nil {
+				return relayErr
+			}
+			result.State = "held"
+			result.DigestA = hex.EncodeToString(digest[:])
+			return json.NewEncoder(out).Encode(result)
+		}
+		if localA {
+			if err := lockPair(e, x, req, at); err != nil {
+				return err
+			}
+		}
+	}
+	if (req.CompletedA != nil && req.AdaptorB == nil) || (req.CompletedA != nil) != (a.other != "") {
+		return perprelay.ErrLegOrder
 	}
 	var completedB [64]byte
 	if req.CompletedA != nil {
+		var other [64]byte
+		if len(a.other) != 128 {
+			return perprelay.ErrSignature
+		}
+		if _, err := hex.Decode(other[:], []byte(a.other)); err != nil {
+			return perprelay.ErrSignature
+		}
 		cp, b, err := e.CommitCross(x, *req.CompletedA, other, unixNow())
 		if err != nil {
 			return err
@@ -240,6 +362,12 @@ func (a relayAction) submit(ctx context.Context, c perpmakerd.Config, g *chainGu
 	return errors.Join(err, json.NewEncoder(out).Encode(result))
 }
 
+func lockPair(e *perpmaker.Engine, x *perpmaker.CrossHold, req perpmakerd.CrossRequest, at uint64) error {
+	return e.LockCross(x, *req.AdaptorA, func([32]byte, perprelay.AdaptorPoint) (perprelay.AdaptorSig, error) {
+		return *req.AdaptorB, nil
+	}, at)
+}
+
 // For a synthetic quote the BTC leg executes at the mark and the spread
 // applies to the ratio. Both USD prices are fixed by QuoteFills.
 func checkTerms(c perpmakerd.Config, id [32]byte, t perprelay.CrossTerms, inv *perpmaker.Inventory, view perpmakerd.View, now uint64) error {
@@ -248,6 +376,14 @@ func checkTerms(c perpmakerd.Config, id [32]byte, t perprelay.CrossTerms, inv *p
 	}
 	if len(view.Feeds) != perpmath.MarketCount {
 		return perprelay.ErrFeed
+	}
+	// Match the daemon's signed Q32 funding domain for every market.
+	limit := new(big.Int).Lsh(new(big.Int).Mul(big.NewInt(10_000_000_000), big.NewInt(10_000_000_000)), 32)
+	for m := 0; m < perpmath.MarketCount; m++ {
+		f := view.Feeds[m]
+		if f.Mark <= 0 || f.Mark > perpmath.MaxPrice || f.TWAP <= 0 || f.TWAP > perpmath.MaxPrice || f.Funding == nil || f.Funding.CmpAbs(limit) > 0 {
+			return perprelay.ErrFeed
+		}
 	}
 	if view.ExpiresAt <= now || t.ExpiresAt <= now {
 		return perprelay.ErrExpired
@@ -295,14 +431,14 @@ func checkTerms(c perpmakerd.Config, id [32]byte, t perprelay.CrossTerms, inv *p
 		if f.Role != perpmath.Taker || f.Delta == 0 {
 			return perpmaker.ErrRefused
 		}
+		if f.Delta > c.SizeAtoms || f.Delta < -c.SizeAtoms {
+			return perprelay.ErrSize
+		}
 		if t.PricedInBTC && f.MarketID == 0 {
 			if f.Price != view.Feeds[0].Mark {
 				return perprelay.ErrPrice
 			}
 			continue
-		}
-		if f.Delta > c.SizeAtoms || f.Delta < -c.SizeAtoms {
-			return perprelay.ErrSize
 		}
 		q := perprelay.PerpQuote{MarketID: t.MarketID, PricedInBTC: t.PricedInBTC, Side: perprelay.Ask, PriceE8: prices.Ask}
 		size := f.Delta
@@ -316,6 +452,9 @@ func checkTerms(c perpmakerd.Config, id [32]byte, t perprelay.CrossTerms, inv *p
 		if (f.Delta > 0 && f.Price < limit[0].Price) || (f.Delta < 0 && f.Price > limit[0].Price) {
 			return perprelay.ErrPrice
 		}
+	}
+	if t.PricedInBTC {
+		return perpmaker.CheckQuotedCross(step.Fills)
 	}
 	return nil
 }

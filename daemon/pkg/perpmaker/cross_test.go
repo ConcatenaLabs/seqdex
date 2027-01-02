@@ -83,13 +83,13 @@ func TestSignedCrossSurvivesExpiry(t *testing.T) {
 			return perprelay.AdaptorSig{}, failed
 		}, now0)
 		wantErr(t, err, failed)
+		late := now0 + 100
+		e.Expire(late)
 		wantErr(t, e.AbortCross(x), ErrBusy)
 		err = e.LockCross(x, perprelay.AdaptorSig{a}, func([32]byte, perprelay.AdaptorPoint) (perprelay.AdaptorSig, error) {
 			return perprelay.AdaptorSig{b}, nil
-		}, now0)
+		}, late)
 		wantErr(t, err, nil)
-		late := now0 + 100
-		e.Expire(late)
 		local := terms.A
 		if !localA {
 			local = terms.B

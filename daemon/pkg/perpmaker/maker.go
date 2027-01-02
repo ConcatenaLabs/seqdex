@@ -338,6 +338,12 @@ func QuoteFills(q perprelay.PerpQuote, size int64, o perpmath.Oracle) ([]perpmat
 	return perpmath.CrossEntry(base, btc.Mark, perpmath.Taker)
 }
 
+// CheckQuotedCross requires the exact hedge even on a close. Only that
+// quantity is priced by the synthetic spread when BTC executes at the mark.
+func CheckQuotedCross(fills []perpmath.Fill) error {
+	return checkCross(nil, fills)
+}
+
 // CheckCross holds a step to one atomic synthetic trade against the state before it:
 // exactly one fill each of a market and of BTC, with opposite signs, which is also
 // the shape that pays the single composite fee.
@@ -347,6 +353,10 @@ func QuoteFills(q perprelay.PerpQuote, size int64, o perpmath.Oracle) ([]perpmat
 // ratio has moved by the time of a close, so a close instead strictly reduces both
 // positions.
 func CheckCross(s perpmath.VaultState, fills []perpmath.Fill) error {
+	return checkCross(&s, fills)
+}
+
+func checkCross(closeAgainst *perpmath.VaultState, fills []perpmath.Fill) error {
 	if len(fills) != 2 {
 		return fmt.Errorf("%w: %d fills", ErrHedge, len(fills))
 	}
@@ -367,7 +377,8 @@ func CheckCross(s perpmath.VaultState, fills []perpmath.Fill) error {
 	if _, err := btc.TakerNotional(); err != nil {
 		return fmt.Errorf("%w: %v", ErrHedge, err)
 	}
-	closes := growth(held(s, base.MarketID), base.Delta) == 0 && growth(held(s, 0), btc.Delta) == 0
+	closes := closeAgainst != nil && growth(held(*closeAgainst, base.MarketID), base.Delta) == 0 &&
+		growth(held(*closeAgainst, 0), btc.Delta) == 0
 	if btc.Delta != want && !closes {
 		return fmt.Errorf("%w: %d sat, want %d", ErrHedge, btc.Delta, want)
 	}

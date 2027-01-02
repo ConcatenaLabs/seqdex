@@ -29,12 +29,14 @@
 // The command verifies operator-supplied signatures and writes the result
 // to stdout. Keep the returned checkpoint even on relay errors.
 //
-// Use a stable chain_file path in a private writable directory. A signed
-// pair creates chain_file.VAULT.EPOCH.SEQ.cross before the POST. Keep this
-// file and the request across restarts. To finish a locked pair, repeat its
-// terms and adaptors with completed_a. After expiry this recovers the local
-// checkpoint without posting again. Restore the co-signed successor in the
-// vault configuration before publishing again.
+// Use a stable chain_file path in a private writable directory. Before
+// releasing local leg A, run --cross with terms and adaptor_a only. Wait
+// for "held". This saves chain_file.VAULT.EPOCH.SEQ.cross without a POST.
+// Keep the request and hold across restarts, including after any error.
+// Submit both adaptors to lock or retry the same pair. Add completed_a
+// and --cosignature to recover the checkpoint, even after expiry (no POST).
+// Restore the matching co-signed successor or a later co-signed state in
+// the vault configuration before publishing again. Keep the hold in place.
 package main
 
 import (

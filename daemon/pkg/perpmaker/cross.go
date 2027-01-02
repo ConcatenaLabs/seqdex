@@ -1,7 +1,7 @@
 package perpmaker
 
 import (
-	"reflect"
+	"slices"
 
 	"github.com/aejkcs50/seqdex/daemon/pkg/perpmath"
 	"github.com/aejkcs50/seqdex/daemon/pkg/perprelay"
@@ -23,6 +23,13 @@ type crossReservation struct {
 	adaptorA            perprelay.AdaptorSig
 }
 
+// The state commitment does not include the vault's accounting parameters.
+func sameVault(a, b perpmath.Vault) bool {
+	return a.Domain == b.Domain && a.SettleScale == b.SettleScale && a.FeeBPS == b.FeeBPS &&
+		a.Total == b.Total && a.FeeFloor == b.FeeFloor && a.LiquidationBond == b.LiquidationBond &&
+		a.Pledge == b.Pledge && slices.Equal(a.Aux, b.Aux)
+}
+
 // BeginCross reserves the local vault's entire step. The other vault must
 // exchange the same quantities at the same prices, including both BTC legs.
 // The caller supplies the trusted local trader key and signature checks.
@@ -38,9 +45,11 @@ func (e *Engine) BeginCross(id, trader [32]byte, t perprelay.CrossTerms, o perpm
 	if local.Vault.Domain.VaultID != id {
 		local = t.B
 	}
+	prev, err := local.Prev.Commitment(local.Vault.Domain)
+	current, currentErr := l.state.Commitment(l.vault.Domain)
 	if id == [32]byte{} || trader == [32]byte{} || trader == e.cfg.Maker ||
 		(local.Signer != trader && local.Signer != e.cfg.Maker) ||
-		!reflect.DeepEqual(local.Vault, l.vault) || !reflect.DeepEqual(local.Prev, l.state) {
+		!sameVault(local.Vault, l.vault) || err != nil || currentErr != nil || prev != current {
 		return nil, ErrVault
 	}
 	if t.ExpiresAt > now && t.ExpiresAt-now > e.cfg.FillTTL {
@@ -52,7 +61,7 @@ func (e *Engine) BeginCross(id, trader [32]byte, t perprelay.CrossTerms, o perpm
 	}
 	if t.PricedInBTC {
 		for _, leg := range []*perprelay.Leg{&t.A, &t.B} {
-			if err := CheckCross(leg.Prev, leg.Step.Fills); err != nil {
+			if err := CheckQuotedCross(leg.Step.Fills); err != nil {
 				return nil, err
 			}
 		}
@@ -104,7 +113,8 @@ func (e *Engine) AbortCross(x *CrossHold) error {
 
 // LockCross verifies A before requesting B. A remote A alone cannot pin B.
 // Once local signing starts, even an error may mean a signature escaped.
-// Supply the same A on retry. signB and the verifier must not call the engine.
+// Supply the same A on retry. After expiry signB must only return an existing
+// signature for recovery. Neither callback may call the engine.
 func (e *Engine) LockCross(handle *CrossHold, a perprelay.AdaptorSig, signB func([32]byte, perprelay.AdaptorPoint) (perprelay.AdaptorSig, error), now uint64) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -114,7 +124,10 @@ func (e *Engine) LockCross(handle *CrossHold, a perprelay.AdaptorSig, signB func
 		return err
 	}
 	x := l.fill.cross
-	if now >= l.fill.proposal.ExpiresAt {
+	if x.pinned {
+		// The first attempt may already have released a signature.
+		now = x.lockedAt
+	} else if now >= l.fill.proposal.ExpiresAt {
 		return perprelay.ErrExpired
 	}
 	if !x.session.AdaptorLocked() {
@@ -122,7 +135,7 @@ func (e *Engine) LockCross(handle *CrossHold, a perprelay.AdaptorSig, signB func
 			e.abort(l)
 			return err
 		}
-		x.pinned = x.localA
+		x.pinned, x.lockedAt = x.localA, now
 		x.adaptorA = a
 	} else if a != x.adaptorA {
 		return perprelay.ErrAdaptor
@@ -130,12 +143,8 @@ func (e *Engine) LockCross(handle *CrossHold, a perprelay.AdaptorSig, signB func
 	if signB == nil {
 		return perprelay.ErrLegOrder
 	}
-	x.pinned = true
-	if err := x.session.LockLegB(signB, now); err != nil {
-		return err
-	}
-	x.lockedAt = now
-	return nil
+	x.pinned, x.lockedAt = true, now
+	return x.session.LockLegB(signB, now)
 }
 
 // CommitCross verifies both completions and the other local co-signature.

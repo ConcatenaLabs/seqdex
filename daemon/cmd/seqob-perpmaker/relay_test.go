@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -95,7 +96,7 @@ func funded(t *testing.T) (perpmakerd.Config, *btcec.PrivateKey, *btcec.PrivateK
 	must(t, err)
 	maker, _ := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{0x45}, 32))
 	trader := testKey(t)
-	c.SizeAtoms = perpmath.USD
+	c.SizeAtoms = 2 * perpmath.USD
 	c.ChainFile = writeJSON(t, perpmakerd.ChainView{Genesis: c.Genesis})
 	c.Vault = &perpmakerd.VaultConfig{ID: fmt.Sprintf("%x", [32]byte{1}), Epoch: 1, TraderKey: fmt.Sprintf("%x", pub(trader)), State: perpmath.VaultState{Reserve: c.ReserveAtoms, Trader: 100_000_000, Time: uint32(unixNow() - 1)}}
 	return c, maker, trader
@@ -207,8 +208,18 @@ func TestLiveRelay(t *testing.T) {
 	if !errors.Is(err, perprelay.ErrCross) || output.Len() != 0 {
 		t.Fatalf("partial pair: %v %s", err, output.String())
 	}
+	early := req
+	early.AdaptorB, early.CompletedA = nil, nil
+	early.Terms.A.Prev.Positions = []perpmath.Position{}
+	early.Terms.A.Prev.Aux = []perpmath.Auxiliary{}
+	early.Terms.A.Vault.Aux = []perpmath.Collateral{}
+	invoke(&result, "--cross", writeJSON(t, early))
+	if result.State != "held" || result.Checkpoint != nil {
+		t.Fatal("local A was not held before release")
+	}
 	locked := req
 	locked.CompletedA = nil
+	invoke(&result, "--cross", writeJSON(t, locked))
 	invoke(&result, "--cross", writeJSON(t, locked))
 	if result.State != "locked" || result.Checkpoint != nil {
 		t.Fatal("unexpected locked result")
@@ -225,8 +236,11 @@ func TestLiveRelay(t *testing.T) {
 		t.Fatal("incomplete settlement")
 	}
 
-	// A failed retry still returns the verified checkpoint.
+	// Recovery uses the signed pair's original admission policy even
+	// when live terms have changed and the relay is unavailable.
 	srv.Close()
+	c.SizeAtoms, c.HalfSpreadBPS, c.TTLSeconds = 1, 200, 1
+	c.FeeBPS++
 	output.Reset()
 	err = run(ctx, []string{"--config", writeJSON(t, c), "--cross", writeJSON(t, req), "--cosignature", hex.EncodeToString(other[:])}, &output)
 	if err == nil {
@@ -242,4 +256,140 @@ func TestLiveRelay(t *testing.T) {
 	if !errors.Is(err, perpmaker.ErrBusy) {
 		t.Fatalf("advertised over signed hold: %v", err)
 	}
+}
+
+func TestLocalB(t *testing.T) {
+	ctx := context.Background()
+	c, maker, trader := funded(t)
+	view, err := perpmakerd.FileFeed(c.OracleFile).Snapshot(ctx)
+	must(t, err)
+	s := api.New(offerstore.New(nil), validator.New(validator.DefaultConfig(), nil), session.NewRouter(session.Options{}), nil)
+	must(t, s.SetRelayView(api.RelayView{Genesis: c.Genesis, ExpiresAt: view.ExpiresAt, Feeds: view.Feeds}))
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+	c.RelayURL = srv.URL
+	req, remote, other := signedCross(t, c, perpmath.Oracle{Feeds: view.Feeds}, maker, trader)
+	local := *req.CompletedA
+	req.Terms.A, req.Terms.B = req.Terms.B, req.Terms.A
+	req.AdaptorA, req.AdaptorB, req.CompletedA = req.AdaptorB, req.AdaptorA, &remote
+	var out bytes.Buffer
+	must(t, run(ctx, []string{"--config", writeJSON(t, c), "--cross", writeJSON(t, req), "--cosignature", hex.EncodeToString(other[:])}, &out))
+	var result struct {
+		perpmakerd.CrossResult
+		Checkpoint *perprelay.Checkpoint
+	}
+	must(t, json.Unmarshal(out.Bytes(), &result))
+	cp := result.Checkpoint
+	if cp == nil || result.CompletedB == nil || *result.CompletedB != local || cp.SigL != local || cp.SigT != other || cp.VaultID != req.Terms.B.Vault.Domain.VaultID {
+		t.Fatal("missing local B checkpoint")
+	}
+
+	// Only the pinned successor or a strictly later signed state can
+	// publish again. Never remove the old hold to resume publication.
+	restore := func(state perpmath.VaultState) error {
+		digest, err := state.Commitment(req.Terms.B.Vault.Domain)
+		must(t, err)
+		c.Vault.State, c.Vault.SigT, c.Vault.SigL = state, sign(t, trader, digest), sign(t, maker, digest)
+		g, err := newGuard(c)
+		must(t, err)
+		_, err = g.Observe(ctx)
+		must(t, err)
+		_, err = g.Snapshot(ctx)
+		return err
+	}
+	must(t, restore(cp.State))
+	conflict := cp.State
+	conflict.MinHeight++
+	if err := restore(conflict); !errors.Is(err, perprelay.ErrCheckpoint) {
+		t.Fatalf("restored a conflicting successor: %v", err)
+	}
+	conflict.Seq++
+	must(t, restore(conflict))
+}
+
+func TestFailedLegBRetainsHold(t *testing.T) {
+	ctx := context.Background()
+	c, maker, trader := funded(t)
+	c.RelayURL = "http://127.0.0.1:1"
+	view, err := perpmakerd.FileFeed(c.OracleFile).Snapshot(ctx)
+	must(t, err)
+	req, _, _ := signedCross(t, c, perpmath.Oracle{Feeds: view.Feeds}, maker, trader)
+	req.CompletedA = nil
+	bad := req
+	bad.AdaptorB = &perprelay.AdaptorSig{}
+	var out bytes.Buffer
+	submit := func(r perpmakerd.CrossRequest) error {
+		return run(ctx, []string{"--config", writeJSON(t, c), "--cross", writeJSON(t, r)}, &out)
+	}
+	if err := submit(bad); !errors.Is(err, perprelay.ErrAdaptor) {
+		t.Fatalf("invalid B: %v", err)
+	}
+	path := holdPath(c)
+	var h signedHold
+	must(t, readRequest(path, &h))
+	digest, err := req.Terms.A.Next.Commitment(req.Terms.A.Vault.Domain)
+	must(t, err)
+	if h.At == 0 || h.Successor != digest || h.Policy != policyFor(c) {
+		t.Fatal("lost signed A")
+	}
+	bad.Terms.ExpiresAt++
+	if err := submit(bad); !errors.Is(err, perpmaker.ErrBusy) {
+		t.Fatalf("replaced hold: %v", err)
+	}
+	must(t, os.Truncate(path, 12))
+	if err := submit(req); !errors.Is(err, perprelay.ErrEncoding) {
+		t.Fatalf("retried with truncated hold: %v", err)
+	}
+	if err := run(ctx, []string{"--config", writeJSON(t, c), "--once"}, &out); !errors.Is(err, perpmaker.ErrBusy) {
+		t.Fatalf("published with truncated hold: %v", err)
+	}
+}
+
+func TestRequestEncoding(t *testing.T) {
+	for _, raw := range []string{
+		`{"terms":{"A":{"Prev":{"Seq":1,"seq":1}}}}`,
+		`{"terms":{"B":{"Signer":[1]}}}`,
+		`{"adaptor_a":[` + strings.Repeat("0,", 65) + `0]}`,
+		`{"completed_a":null}`,
+	} {
+		var req perpmakerd.CrossRequest
+		if err := readRequest(writeJSON(t, json.RawMessage(raw)), &req); !errors.Is(err, perprelay.ErrEncoding) {
+			t.Fatalf("accepted ambiguous request %s: %v", raw, err)
+		}
+	}
+}
+
+func TestCrossLimits(t *testing.T) {
+	c, maker, trader := funded(t)
+	view, err := perpmakerd.FileFeed(c.OracleFile).Snapshot(context.Background())
+	must(t, err)
+	req, _, _ := signedCross(t, c, perpmath.Oracle{Feeds: view.Feeds}, maker, trader)
+	g, err := newGuard(c)
+	must(t, err)
+	engine, err := crossEngine(c, g.local)
+	must(t, err)
+	check := func(want error) {
+		t.Helper()
+		err := checkTerms(c, g.local.VaultID, req.Terms, engine.Inventory(), view, unixNow())
+		if !errors.Is(err, want) {
+			t.Fatalf("got %v, want %v", err, want)
+		}
+	}
+	check(nil)
+	last := perpmath.MarketCount - 1
+	feed := view.Feeds[last]
+	view.Feeds[last] = perpmath.Feed{Mark: feed.Mark, TWAP: feed.TWAP}
+	check(perprelay.ErrFeed)
+	view.Feeds[last] = feed
+	// Both deltas reduce existing positions, but the BTC leg trades
+	// much more than the synthetic quote covers at the raw mark.
+	fills := req.Terms.A.Step.Fills
+	fills[0].Delta = 1_000
+	fills[1].Delta = -c.SizeAtoms - 1
+	open := perpmath.VaultState{Positions: []perpmath.Position{{MarketID: 0, Quantity: -fills[1].Delta}, {MarketID: 1, Quantity: -fills[0].Delta}}}
+	must(t, perpmaker.CheckCross(open, fills))
+	check(perprelay.ErrSize)
+	fills[1].Delta++
+	must(t, perpmaker.CheckCross(open, fills))
+	check(perpmaker.ErrHedge)
 }
