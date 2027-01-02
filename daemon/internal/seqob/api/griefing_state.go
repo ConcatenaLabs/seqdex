@@ -21,6 +21,10 @@ import (
 // before the relay acts on a change, so a crash leaves a state that held. It has
 // the private token keys, so only its owner can read it.
 //
+// Once the new file is in place the change stands, even if syncing its directory
+// then fails: undoing it in memory would contradict what a restart reads back.
+// Until a later save succeeds, a power loss may still bring back the old file.
+//
 // Open grants keep their signed notice and the evidence that admitted it, so the
 // lock book can hold them again before the first relay view. That view must still
 // carry current evidence before the lift can open. Inventory proofs and notices
@@ -66,10 +70,12 @@ type savedCompletion struct {
 	Owner []byte   `json:"owner"`
 }
 
-// save writes the state file, if there is one. The caller holds p.mu.
-func (a *liftAdmission) save(p *perpRelay) error {
+// save writes the state file, if there is one. On an error, replaced reports
+// whether the file already has the new state. If so the caller must keep its
+// change, and a.unsaved makes the next view save again. The caller holds p.mu.
+func (a *liftAdmission) save(p *perpRelay) (replaced bool, err error) {
 	if a.policy.StatePath == "" {
-		return nil
+		return false, nil
 	}
 	a.unsaved = true
 	keys := a.keys.export()
@@ -89,24 +95,25 @@ func (a *liftAdmission) save(p *perpRelay) error {
 	}
 	data, err := json.Marshal(st)
 	if err == nil {
-		err = writeFileAtomic(a.policy.StatePath, data)
+		replaced, err = writeFileAtomic(a.policy.StatePath, data, a.syncDir)
 	}
 	if err != nil {
-		a.log.Printf("lift state: %v", err) // the path is not for the requester
-		return errLiftState
+		a.log.Printf("lift state (file replaced: %t): %v", replaced, err) // the path is not for the requester
+		return replaced, errLiftState
 	}
 	a.keys.markSaved(keys)
 	a.unsaved = false
-	return nil
+	return replaced, nil
 }
 
 // writeFileAtomic leaves the old file or the new one, never half of one, and
-// returns once the new one survives a crash. Only the owner can read it.
-func writeFileAtomic(path string, data []byte) error {
+// returns once the new one survives a crash. Only the owner can read it. If only
+// syncDir fails, replaced is true: path is the new file, but may not survive.
+func writeFileAtomic(path string, data []byte, syncDir func(string) error) (replaced bool, err error) {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp") // mode 0600
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer os.Remove(tmp.Name())
 	_, err = tmp.Write(data)
@@ -114,11 +121,15 @@ func writeFileAtomic(path string, data []byte) error {
 		err = tmp.Sync()
 	}
 	if err = errors.Join(err, tmp.Close()); err != nil {
-		return err
+		return false, err
 	}
 	if err := os.Rename(tmp.Name(), path); err != nil {
-		return err
+		return false, err
 	}
+	return true, syncDir(dir)
+}
+
+func syncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
 		return err

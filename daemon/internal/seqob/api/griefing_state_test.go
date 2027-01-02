@@ -277,6 +277,95 @@ func TestLiftAdmissionStateUnavailable(t *testing.T) {
 	e.lift(b[1], lot, 200)
 }
 
+// Once the state file is replaced, a directory that cannot be synced undoes
+// nothing: the relay, its replies and a restart agree on every change.
+func TestLiftAdmissionDirectorySyncFailure(t *testing.T) {
+	t.Parallel()
+	e := newAdmissionEnv(t)
+	b := e.takers(6)
+	e.start()
+	e.admitted(b[:4]...)
+	e.closeLock(b[0], true)
+
+	type state struct {
+		ledger    griefing.LedgerState
+		opened    map[[32]byte]bool // every grant, by lock digest
+		lifts     int
+		completed map[[32]byte]completion
+	}
+	snapshot := func(s *Server) state {
+		a := s.relay.admission
+		st := state{a.ledger.Snapshot(), make(map[[32]byte]bool), len(a.lifts), make(map[[32]byte]completion)}
+		for lock, g := range a.grants {
+			st.opened[lock] = g.opened
+		}
+		for lock, c := range a.completed {
+			st.completed[lock] = *c
+		}
+		return st
+	}
+	a := e.s.relay.admission
+	failures := 0
+	// agree checks that the last change met the failure, and restarts beside e.
+	agree := func(change string) {
+		t.Helper()
+		if failures == 0 || !a.unsaved {
+			t.Fatalf("%s: %d failed syncs, unsaved %t", change, failures, a.unsaved)
+		}
+		failures = 0
+		restarted := *e
+		if err := restarted.boot(); err != nil {
+			t.Fatalf("%s: %v", change, err)
+		}
+		if got, want := snapshot(restarted.s), snapshot(e.s); !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: a restart has %+v, the relay %+v", change, got, want)
+		}
+	}
+	fail := func(string) error {
+		failures++
+		return errors.New("injected directory sync failure")
+	}
+	a.syncDir = fail
+
+	// No token is blinded for a new key until the key is sure to survive.
+	e.refused("GET", tokensURL, nil, 503, errLiftState)
+	a.syncDir, failures = syncDir, 0
+	e.blind(2)
+	a.syncDir = fail
+
+	token := e.token(b[0], 2)
+	agree("issue")
+	if got := a.ledger.Snapshot(); got.EpochIssued != 1 || len(a.completed) != 0 {
+		t.Fatalf("issued %d tokens, %d completions left", got.EpochIssued, len(a.completed))
+	}
+	e.refused("POST", tokensURL, e.tokenRequest(b[0], e.blind(2)), 409, griefing.ErrCompletion)
+
+	e.admitted(b[4])
+	agree("admit")
+	e.notices(b[5])
+	e.call("POST", admissionURL, e.withToken(b[5], token), 200)
+	agree("redeem")
+	e.refused("POST", admissionURL, e.withToken(b[5], token), 409, errAdmitted)
+
+	e.lift(b[1], lot, 200)
+	agree("open")
+
+	// The next view saves again.
+	a.syncDir = syncDir
+	e.refresh()
+	if a.unsaved {
+		t.Fatal("the next view did not save the state")
+	}
+	if err := e.boot(); err != nil {
+		t.Fatal(err)
+	}
+	e.start()
+	e.refused("POST", tokensURL, e.tokenRequest(b[0], e.blind(2)), 409, griefing.ErrCompletion)
+	e.refused("POST", admissionURL, e.request(b[5], lot), 409, errAdmitted)
+	e.liftRefused(b[1], errAdmitted)
+	e.lift(b[5], lot, 200)
+}
+
 func TestLiftAdmissionRequestTerms(t *testing.T) {
 	t.Parallel()
 	e := newAdmissionEnv(t)

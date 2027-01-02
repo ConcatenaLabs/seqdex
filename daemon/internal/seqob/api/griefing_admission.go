@@ -202,7 +202,8 @@ type liftAdmission struct {
 	grants    map[[32]byte]*liftGrant // by lock digest
 	lifts     map[liftKey]*liftGrant
 	completed map[[32]byte]*completion // by lock digest, until credited
-	unsaved   bool                     // the state file is behind
+	unsaved   bool                     // the state file is behind, or its directory is not synced
+	syncDir   func(string) error       // syncDir, except in tests
 	log       *log.Logger
 }
 
@@ -234,7 +235,7 @@ func (s *Server) SetLiftPolicy(policy LiftPolicy) error {
 		return fmt.Errorf("%w: set it once, before the relay view", errLiftPolicy)
 	}
 	a := &liftAdmission{
-		policy: policy, ledger: ledger, keys: keys, log: s.log,
+		policy: policy, ledger: ledger, keys: keys, syncDir: syncDir, log: s.log,
 		proofs:    make(map[griefing.Outpoint]griefing.InventoryProof),
 		grants:    make(map[[32]byte]*liftGrant),
 		lifts:     make(map[liftKey]*liftGrant),
@@ -244,7 +245,7 @@ func (s *Server) SetLiftPolicy(policy LiftPolicy) error {
 		return fmt.Errorf("lift state %s: %w", policy.StatePath, err)
 	}
 	// Writing it now finds an unusable path before any lift depends on it.
-	if err := a.save(p); err != nil {
+	if _, err := a.save(p); err != nil {
 		return err
 	}
 	p.admission = a
@@ -259,8 +260,8 @@ func (s *Server) registerLiftAdmission(mux *http.ServeMux) {
 }
 
 // update takes over a new view. The caller holds p.mu and has set p.height and
-// pruned p.locks at that height. On an error the view is in use, but the state
-// file is behind until the next save.
+// pruned p.locks at that height. On an error the view is in use, and the next one
+// saves the state file again.
 func (a *liftAdmission) update(p *perpRelay, view *admissionState, now int64) error {
 	if a == nil {
 		return nil
@@ -301,7 +302,8 @@ func (a *liftAdmission) update(p *perpRelay, view *admissionState, now int64) er
 	// On ErrClock the serials are only kept for longer.
 	_ = a.ledger.Prune(now)
 	if changed {
-		return a.save(p)
+		_, err := a.save(p)
+		return err
 	}
 	return nil
 }
@@ -531,7 +533,7 @@ func (s *Server) admitLift(r *admissionRequest) (griefing.Quote, error) {
 		}
 	}
 	a.grants[lock], a.lifts[g.key] = g, g
-	if err := a.save(p); err != nil {
+	if replaced, err := a.save(p); err != nil && !replaced {
 		delete(a.grants, lock)
 		delete(a.lifts, g.key)
 		if before != nil {
@@ -584,7 +586,7 @@ func (s *Server) openAdmittedLift(req session.OpenReq) error {
 		return griefing.ErrFunding
 	}
 	g.opened = true
-	if err := a.save(p); err != nil {
+	if replaced, err := a.save(p); err != nil && !replaced {
 		g.opened = false
 		return err
 	}
@@ -778,7 +780,7 @@ func (s *Server) creditToken(r *tokenRequest, c *completion) error {
 		return err
 	}
 	delete(a.completed, r.Lock)
-	if err := a.save(p); err != nil {
+	if replaced, err := a.save(p); err != nil && !replaced {
 		a.completed[r.Lock] = c
 		return errors.Join(err, a.ledger.Restore(before))
 	}
@@ -795,7 +797,7 @@ func (s *Server) tokenKey(class griefing.TokenClass, now int64) (*rsa.PrivateKey
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if err := p.admission.save(p); err != nil {
+	if _, err := p.admission.save(p); err != nil {
 		return nil, err
 	}
 	return key, nil
