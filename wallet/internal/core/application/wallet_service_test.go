@@ -54,6 +54,7 @@ func TestMain(m *testing.M) {
 	mockedMnemonicCypher.On("Decrypt", h2b(encryptedMnemonic), []byte(newPassword)).Return([]byte(strings.Join(mnemonic, " ")), nil)
 	mockedMnemonicCypher.On("Decrypt", mock.Anything, mock.Anything).Return(nil, fmt.Errorf("invalid password"))
 	domain.MnemonicCypher = mockedMnemonicCypher
+	domain.MnemonicStore = newInMemoryMnemonicStore()
 
 	os.Exit(m.Run())
 }
