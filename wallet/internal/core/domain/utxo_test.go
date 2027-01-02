@@ -1,12 +1,15 @@
 package domain_test
 
 import (
+	"encoding/binary"
 	"encoding/hex"
+	"math"
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
+	"github.com/btcsuite/btcd/btcutil"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSpendUtxo(t *testing.T) {
@@ -63,4 +66,47 @@ func TestLockUnlockUtxo(t *testing.T) {
 
 	u.Unlock()
 	require.False(t, u.IsLocked())
+}
+
+func TestUtxoKeyHashSerializesFullUint32VOut(t *testing.T) {
+	t.Parallel()
+
+	txBytes := make([]byte, 32)
+	for i := range txBytes {
+		txBytes[i] = byte(i + 1)
+	}
+	txid := hex.EncodeToString(txBytes)
+
+	vouts := []uint32{
+		0,
+		1,
+		255,
+		256,
+		257,
+		512,
+		65535,
+		65536,
+		65537,
+		1 << 24,
+		(1 << 24) | 1,
+		0x00ffffff,
+		math.MaxUint32,
+	}
+
+	seen := make(map[string]uint32, len(vouts))
+	for _, vout := range vouts {
+		key := domain.UtxoKey{TxID: txid, VOut: vout}
+		got := key.Hash()
+		require.Len(t, got, 40)
+
+		var expectedPreimage [36]byte
+		copy(expectedPreimage[:32], txBytes)
+		binary.LittleEndian.PutUint32(expectedPreimage[32:], vout)
+		want := hex.EncodeToString(btcutil.Hash160(expectedPreimage[:]))
+		require.Equal(t, want, got, "vout=%d", vout)
+
+		prev, exists := seen[got]
+		require.False(t, exists, "vout %d collided with vout %d", vout, prev)
+		seen[got] = vout
+	}
 }

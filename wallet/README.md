@@ -108,7 +108,9 @@ Elements code, untouched. What changed:
   (more wait their turn, and leave when their caller does). A build without the
   unspent-coin index or materialized balances writes coins without updating
   those keys, so after one has run on a store, start this build once with
-  `OCEAN_REBUILD_ACCOUNT_INDEX=true`.
+  `OCEAN_REBUILD_ACCOUNT_INDEX=true`. Pre-upgrade builds (1-byte `VOut` keys)
+  must not be run against an upgraded Badger store without resetting and
+  rescanning; outputs already lost to pre-fix collisions also require a rescan.
 - **Memory bounded whatever the store holds**: the wallet is loaded from its
   store once and kept; each request works on a copy that costs the number of
   accounts, not the number of addresses, and every committed write updates what

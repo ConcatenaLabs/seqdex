@@ -44,6 +44,8 @@ func testUtxoRepository(t *testing.T, repo domain.UtxoRepository) {
 	testSpendUtxos(t, repo)
 
 	testConfirmSpentUtxos(t, repo)
+
+	testHighVOutSameTxUtxos(t, repo)
 }
 
 func testAddAndGetUtxos(t *testing.T, repo domain.UtxoRepository) {
@@ -302,6 +304,50 @@ func testConfirmSpentUtxos(t *testing.T, repo domain.UtxoRepository) {
 		utxoBalance, err := repo.GetBalanceForAccount(ctx, accountName)
 		require.NoError(t, err)
 		require.Empty(t, utxoBalance)
+	})
+}
+
+func testHighVOutSameTxUtxos(t *testing.T, repo domain.UtxoRepository) {
+	t.Run("high_vout_same_tx_utxos", func(t *testing.T) {
+		highAccount := "high_vout_acct"
+		sharedTxID := randomHex(32)
+		asset := randomHex(32)
+		vouts := []uint32{0, 1, 256, 257, 65536}
+		coins := make([]*domain.Utxo, 0, len(vouts))
+		keys := make([]domain.UtxoKey, 0, len(vouts))
+		var expectedTotal uint64
+		for i, vout := range vouts {
+			val := uint64(1000 * (i + 1))
+			key := domain.UtxoKey{TxID: sharedTxID, VOut: vout}
+			coins = append(coins, &domain.Utxo{
+				UtxoKey:         key,
+				Value:           val,
+				Asset:           asset,
+				ValueCommitment: randomValueCommitment(),
+				AssetCommitment: randomAssetCommitment(),
+				ValueBlinder:    randomBytes(32),
+				AssetBlinder:    randomBytes(32),
+				Script:          randomScript(),
+				Nonce:           randomBytes(33),
+				AccountName:     highAccount,
+			})
+			keys = append(keys, key)
+			expectedTotal += val
+		}
+
+		added, err := repo.AddUtxos(ctx, coins)
+		require.NoError(t, err)
+		require.Equal(t, len(vouts), added)
+
+		got, err := repo.GetUtxosByKey(ctx, keys)
+		require.NoError(t, err)
+		require.Len(t, got, len(vouts))
+
+		bal, err := repo.GetBalanceForAccount(ctx, highAccount)
+		require.NoError(t, err)
+		require.Equal(t, expectedTotal, bal[asset].Unconfirmed)
+
+		require.NoError(t, repo.DeleteUtxosForAccount(ctx, highAccount))
 	})
 }
 
