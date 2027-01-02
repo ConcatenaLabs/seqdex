@@ -11,6 +11,7 @@ import (
 	pb "github.com/aejkcs50/seqdex/wallet/api-spec/protobuf/gen/go/ocean/v1"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/application"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
+	"github.com/aejkcs50/seqdex/wallet/internal/core/ports"
 	store "github.com/aejkcs50/seqdex/wallet/internal/infrastructure/mnemonic-store/in-memory"
 	dbbadger "github.com/aejkcs50/seqdex/wallet/internal/infrastructure/storage/db/badger"
 	"github.com/aejkcs50/seqdex/wallet/pkg/seqnet"
@@ -40,6 +41,13 @@ func (plainCypher) Decrypt(encrypted, _ []byte) ([]byte, error) { return encrypt
 // A wallet with one account holding two locked coins: the one a swap selected
 // (mine) and one an earlier swap selected.
 func newSignHandler(t *testing.T) (pb.TransactionServiceServer, *domain.Utxo, *domain.Utxo) {
+	t.Helper()
+	return newHandlerWithScanner(t, nil)
+}
+
+func newHandlerWithScanner(
+	t *testing.T, scanner ports.BlockchainScanner,
+) (pb.TransactionServiceServer, *domain.Utxo, *domain.Utxo) {
 	t.Helper()
 	ctx := context.Background()
 	domain.MnemonicCypher = plainCypher{}
@@ -77,7 +85,7 @@ func newSignHandler(t *testing.T) (pb.TransactionServiceServer, *domain.Utxo, *d
 	)
 	require.NoError(t, err)
 
-	svc := application.NewTransactionService(rm, nil, &net, time.Hour, 450)
+	svc := application.NewTransactionService(rm, scanner, &net, time.Hour, 450)
 	return NewTransactionHandler(svc), coins[0], coins[1]
 }
 
