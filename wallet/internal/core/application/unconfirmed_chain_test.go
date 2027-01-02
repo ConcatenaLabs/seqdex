@@ -60,8 +60,38 @@ func chainTxHex(t *testing.T, prevTxID string, seq uint32) (string, string) {
 	return tx.TxHash().String(), h
 }
 
-func TestSelectUtxosCapsUnconfirmedChainDepth(t *testing.T) {
+// useAES128Cypher installs the real mnemonic cypher for the duration of the test
+// and puts the previous one back afterwards: its key derivation is slow and
+// takes 1 GiB per call, which the other tests of the package must not pay.
+func useAES128Cypher(t *testing.T) {
+	t.Helper()
+	prev := domain.MnemonicCypher
+	t.Cleanup(func() { domain.MnemonicCypher = prev })
 	domain.MnemonicCypher = cypher_aes128.NewAES128Cypher()
+}
+
+// unlockAndWait unlocks the wallet and returns once the unlock event has been
+// handed to its handlers. Services created afterwards do not receive it, so none
+// of their handlers is left reading domain.MnemonicStore in the background when
+// the next test replaces it.
+func unlockAndWait(t *testing.T, repoMgr ports.RepoManager, ws *WalletService, password string) {
+	t.Helper()
+	dispatched := make(chan struct{})
+	repoMgr.RegisterHandlerForWalletEvent(
+		domain.WalletUnlocked, func(domain.WalletEvent) { close(dispatched) },
+	)
+	if err := ws.Unlock(context.Background(), password); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-dispatched:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no unlock event")
+	}
+}
+
+func TestSelectUtxosCapsUnconfirmedChainDepth(t *testing.T) {
+	useAES128Cypher(t)
 	domain.MnemonicStore = mnemonicstore.NewInMemoryMnemonicStore()
 	repoMgr := inmemory.NewRepoManager()
 	scannerStub := &ancestorScannerStub{ancestors: map[string]int{}}
@@ -75,9 +105,7 @@ func TestSelectUtxosCapsUnconfirmedChainDepth(t *testing.T) {
 	if err := ws.CreateWallet(ctx, mnemonic, "pass"); err != nil {
 		t.Fatal(err)
 	}
-	if err := ws.Unlock(ctx, "pass"); err != nil {
-		t.Fatal(err)
-	}
+	unlockAndWait(t, repoMgr, ws, "pass")
 	acctSvc := NewAccountService(repoMgr, scannerStub)
 	acctInfo, err := acctSvc.CreateAccountBIP44(ctx, "maker", false)
 	if err != nil {
@@ -178,7 +206,7 @@ func TestSelectUtxosCapsUnconfirmedChainDepth(t *testing.T) {
 // Both SelectUtxos and Transfer must refuse to combine them, while still allowing
 // one 12-deep coin paired with a confirmed coin.
 func TestSelectUtxosAndTransferCapCombinedMultiInputUnconfirmedChains(t *testing.T) {
-	domain.MnemonicCypher = cypher_aes128.NewAES128Cypher()
+	useAES128Cypher(t)
 	domain.MnemonicStore = mnemonicstore.NewInMemoryMnemonicStore()
 	repoMgr := inmemory.NewRepoManager()
 	scannerStub := &ancestorScannerStub{ancestors: map[string]int{}}
@@ -192,9 +220,7 @@ func TestSelectUtxosAndTransferCapCombinedMultiInputUnconfirmedChains(t *testing
 	if err := ws.CreateWallet(ctx, mnemonic, "pass"); err != nil {
 		t.Fatal(err)
 	}
-	if err := ws.Unlock(ctx, "pass"); err != nil {
-		t.Fatal(err)
-	}
+	unlockAndWait(t, repoMgr, ws, "pass")
 	acctSvc := NewAccountService(repoMgr, scannerStub)
 	acctInfo, err := acctSvc.CreateAccountBIP44(ctx, "trader", false)
 	if err != nil {
@@ -282,5 +308,23 @@ func TestSelectUtxosAndTransferCapCombinedMultiInputUnconfirmedChains(t *testing
 	}
 	if unconfCount > 1 {
 		t.Fatalf("selected %d unconfirmed 12-deep coins, want at most 1", unconfCount)
+	}
+}
+
+// Runs after the tests above, so it also fails if one of them leaves the real
+// cypher in place.
+func TestUseAES128CypherRestoresPreviousCypher(t *testing.T) {
+	prev := domain.MnemonicCypher
+	if _, ok := prev.(*cypher_aes128.Cypher); ok {
+		t.Fatal("an earlier test left the real mnemonic cypher in place")
+	}
+	t.Run("real cypher", func(t *testing.T) {
+		useAES128Cypher(t)
+		if _, ok := domain.MnemonicCypher.(*cypher_aes128.Cypher); !ok {
+			t.Fatalf("cypher = %T, want the real one", domain.MnemonicCypher)
+		}
+	})
+	if domain.MnemonicCypher != prev {
+		t.Fatalf("cypher after the test = %T, want the previous %T", domain.MnemonicCypher, prev)
 	}
 }
