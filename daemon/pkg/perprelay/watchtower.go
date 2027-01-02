@@ -134,11 +134,9 @@ type watch struct {
 	best          *Checkpoint
 	// contest is the last transition seen, or nil.
 	contest *L1Event
-	// emitted is the winning state last sent against each (state, hop).
-	emitted map[contestPoint]uint64
+	// Keep the current branch by hop so a replay cannot rewind the tip.
+	events map[uint64]L1Event
 }
-
-type contestPoint struct{ seq, hop uint64 }
 
 // NewWatchtower returns a watchtower for one chain.
 func NewWatchtower(genesis [32]byte, cosig CosigVerifier) (*Watchtower, error) {
@@ -170,7 +168,7 @@ func (w *Watchtower) Watch(v VaultEpoch) error {
 		}
 		return nil
 	}
-	epochs[v.Epoch] = &watch{trader: v.TraderKey, clear: v.ClearKey, emitted: make(map[contestPoint]uint64)}
+	epochs[v.Epoch] = &watch{trader: v.TraderKey, clear: v.ClearKey, events: make(map[uint64]L1Event)}
 	return nil
 }
 
@@ -261,8 +259,8 @@ func (w *Watchtower) Latest(vaultID [32]byte, epoch uint64) (Checkpoint, bool) {
 }
 
 // ObserveL1Event returns the challenge to post against the state an event put into
-// contest, or nil if that state is not stale or the same challenge was returned
-// before. Pass events in chain order.
+// contest, or nil for a current state or an exact replay. Pass events in chain
+// order. A different event at a known hop replaces that branch from there on.
 func (w *Watchtower) ObserveL1Event(ev L1Event) (*ChallengeAction, error) {
 	switch ev.Kind {
 	case InitiateExit, InitiateLiquidation:
@@ -282,21 +280,26 @@ func (w *Watchtower) ObserveL1Event(ev L1Event) (*ChallengeAction, error) {
 	if err != nil {
 		return nil, err
 	}
+	if prev, ok := v.events[ev.Hop]; ok {
+		if prev == ev {
+			return nil, nil
+		}
+		for hop := range v.events {
+			if hop > ev.Hop {
+				delete(v.events, hop)
+			}
+		}
+	}
+	v.events[ev.Hop] = ev
 	v.contest = &ev
 	return v.challenge(ev), nil
 }
 
-// challenge returns nil if there is nothing new to post. A state that a later
-// checkpoint beats again is a new challenge, not a repeat.
+// Only a new branch event or a strictly higher checkpoint reaches challenge.
 func (v *watch) challenge(ev L1Event) *ChallengeAction {
 	if v.best == nil || ev.StateSeq >= v.best.StateSeq {
 		return nil
 	}
-	at := contestPoint{ev.StateSeq, ev.Hop}
-	if k, ok := v.emitted[at]; ok && k == v.best.StateSeq {
-		return nil
-	}
-	v.emitted[at] = v.best.StateSeq
 	return &ChallengeAction{
 		VaultID: ev.VaultID, Epoch: ev.Epoch,
 		WinningK:             v.best.StateSeq,

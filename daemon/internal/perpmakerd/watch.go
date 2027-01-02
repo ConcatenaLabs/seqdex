@@ -80,12 +80,11 @@ func (w *challenger) event(e perprelay.L1Event) error {
 	}
 	k := epoch{e.VaultID, e.Epoch}
 	w.contested[k] = true
-	prev := w.pending[k]
+	// The tower suppresses exact replays. A replacement branch can
+	// require a lower hop, or already contain the winning state.
 	if a != nil {
-		if prev == nil || a.NextHop >= prev.NextHop {
-			w.pending[k] = a
-		}
-	} else if prev != nil && (e.Hop >= prev.NextHop || (e.Hop+1 == prev.NextHop && e.StateSeq >= prev.WinningK)) {
+		w.pending[k] = a
+	} else if prev := w.pending[k]; prev != nil && e.StateSeq >= prev.WinningK {
 		delete(w.pending, k)
 	}
 	return nil
