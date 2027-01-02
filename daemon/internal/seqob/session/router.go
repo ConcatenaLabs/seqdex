@@ -109,6 +109,7 @@ type Router struct {
 	reorg       ReorgWatcher
 	onReopen    func(*Session) // re-open the order (reorg orphan / abort / deadline)
 	notifyMaker func(*Session) // notify the maker a taker lifted its offer
+	admit       func(OpenReq) error
 	now         func() time.Time
 	idFn        func() string
 	inboxBuf    int
@@ -119,6 +120,11 @@ type Router struct {
 // this to deliver a From.lift_requested to the maker's WS connection. Set once at
 // startup, before serving.
 func (r *Router) SetNotifyMaker(fn func(*Session)) { r.notifyMaker = fn }
+
+// SetAdmit installs a check that StartLift runs before it opens a session or
+// notifies the maker. An error refuses the lift, whichever transport it came by.
+// Set once at startup, before serving. Without it every lift is admitted.
+func (r *Router) SetAdmit(fn func(OpenReq) error) { r.admit = fn }
 
 // Options configures a Router.
 type Options struct {
@@ -172,6 +178,11 @@ type OpenReq struct {
 func (r *Router) StartLift(req OpenReq) (*Session, error) {
 	if req.OfferID == "" || req.MakerPubkey == "" {
 		return nil, errors.New("start_lift: offer_id and maker_pubkey required")
+	}
+	if r.admit != nil {
+		if err := r.admit(req); err != nil {
+			return nil, err
+		}
 	}
 	s := &Session{
 		ID:                 r.idFn(),

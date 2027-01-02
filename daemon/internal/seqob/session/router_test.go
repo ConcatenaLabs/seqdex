@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -187,5 +188,29 @@ func TestCloseDoesNotReopen(t *testing.T) {
 	}
 	if _, ok := r.Get(s.ID); ok {
 		t.Fatalf("closed session should be removed")
+	}
+}
+
+func TestStartLiftAdmit(t *testing.T) {
+	refused := errors.New("refused")
+	notified := 0
+	r := NewRouter(Options{IDFn: func() string { return "s1" }})
+	r.SetNotifyMaker(func(*Session) { notified++ })
+	r.SetAdmit(func(req OpenReq) error {
+		if req.TakeAmount != 1 {
+			return refused
+		}
+		return nil
+	})
+	req := OpenReq{OfferID: "o", MakerPubkey: "m", TakeAmount: 2}
+	if _, err := r.StartLift(req); err != refused {
+		t.Fatalf("got %v, want the refusal", err)
+	}
+	if _, live := r.Get("s1"); live || notified != 0 {
+		t.Fatal("a refused lift opened a session or reached the maker")
+	}
+	req.TakeAmount = 1
+	if _, err := r.StartLift(req); err != nil || notified != 1 {
+		t.Fatalf("admitted lift: %v, %d notices", err, notified)
 	}
 }
