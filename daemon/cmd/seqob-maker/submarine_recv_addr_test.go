@@ -4,17 +4,22 @@ package main
 // never to quote (seqdex #114): every address asked of the node is a key its wallet keeps
 // for good, and a supervisor starts a maker again at every reprice. These tests run the
 // makers against a relay, a node and a Lightning node that record what is asked of them.
+// A maker that lost its relay dials it until it answers, so a test ends a maker by ending
+// its relay, and the maker's next dial ends its goroutine.
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,14 +47,94 @@ var (
 	addrTestQuote = strings.Repeat("bb", 32)
 )
 
-// countingNode is a node's JSON-RPC: it records every method called on it, gives a new
+// endedRelays holds the host:port of each sessionRelay that has ended.
+var endedRelays sync.Map
+
+// A dial of an ended relay ends the goroutine that dials, which is the one place a maker's
+// loop can be ended from outside. Set before any test runs, as makers of other tests may
+// still be dialing while these run.
+func init() {
+	websocket.DefaultDialer.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if _, ended := endedRelays.Load(addr); ended {
+			runtime.Goexit()
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+}
+
+// liveConns holds the connections a fake server serves and counts the goroutines serving
+// them, so that a test can end them all.
+type liveConns struct {
+	mu    sync.Mutex
+	shut  bool
+	conns []io.Closer
+	wg    sync.WaitGroup
+}
+
+// enter counts the calling server's goroutine in, unless the server has shut. Each enter
+// that returns true needs one wg.Done.
+func (s *liveConns) enter() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.shut {
+		s.wg.Add(1)
+	}
+	return !s.shut
+}
+
+// hold keeps c to be closed when the server shuts, or closes it now if it has.
+func (s *liveConns) hold(c io.Closer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.shut {
+		_ = c.Close()
+		return
+	}
+	s.conns = append(s.conns, c)
+}
+
+// close closes every connection and returns once every goroutine counted in has ended.
+func (s *liveConns) close() {
+	s.mu.Lock()
+	s.shut = true
+	for _, c := range s.conns {
+		_ = c.Close()
+	}
+	s.mu.Unlock()
+	s.wg.Wait()
+}
+
+// rpcCall is one call on the node: its method, and its first parameter if that is a string.
+type rpcCall struct{ method, arg string }
+
+func countCalls(calls []rpcCall, method string) int {
+	c := 0
+	for _, call := range calls {
+		if call.method == method {
+			c++
+		}
+	}
+	return c
+}
+
+// indexCall is the position of the first call of method on arg, or -1.
+func indexCall(calls []rpcCall, method, arg string) int {
+	for i, call := range calls {
+		if call == (rpcCall{method, arg}) {
+			return i
+		}
+	}
+	return -1
+}
+
+// countingNode is a node's JSON-RPC: it records every call made on it, gives a new
 // address per getnewaddress, and holds the HTLC outputs a test funds and the spends a
 // maker broadcasts, each six blocks deep.
 type countingNode struct {
 	srv *httptest.Server
 
 	mu      sync.Mutex
-	calls   []string
+	calls   []rpcCall
 	spks    map[string]string                 // address -> scriptPubKey hex
 	issued  map[string]bool                   // scriptPubKey hex of each address given out
 	funded  map[string]map[string]interface{} // txid -> its one output
@@ -89,7 +174,7 @@ func (n *countingNode) answer(method string, params []json.RawMessage) (interfac
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	n.calls = append(n.calls, method)
+	n.calls = append(n.calls, rpcCall{method, arg})
 	switch method {
 	case "getblockcount":
 		return addrTestTip, 0
@@ -149,16 +234,13 @@ func (n *countingNode) fund(script []byte, asset string, amount uint64) *xchain.
 	return &xchain.FundedHTLC{TxID: txid, Amount: amount, AssetID: asset}
 }
 
-func (n *countingNode) count(method string) int {
+// takeCalls returns the calls made since it was last called.
+func (n *countingNode) takeCalls() []rpcCall {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	c := 0
-	for _, m := range n.calls {
-		if m == method {
-			c++
-		}
-	}
-	return c
+	calls := n.calls
+	n.calls = nil
+	return calls
 }
 
 func (n *countingNode) broadcasts() []string {
@@ -180,26 +262,27 @@ func (n *countingNode) chain(t *testing.T) *xchain.Chain {
 	return xchain.NewChain(rpc, "xmm")
 }
 
-// destination returns the script a raw spend pays, after checking that the node gave it
-// out, so the wallet that owns the node's keys receives the coins.
-func (n *countingNode) destination(t *testing.T, raw string) string {
+// destination returns the txid of a raw spend and the script it pays, after checking that
+// the node gave that out, so the wallet that owns the node's keys receives the coins.
+func (n *countingNode) destination(t *testing.T, raw string) (txid, spk string) {
 	t.Helper()
 	tx, err := transaction.NewTxFromHex(raw)
 	if err != nil {
 		t.Fatalf("spend does not decode: %v", err)
 	}
-	spk := hex.EncodeToString(tx.Outputs[0].Script)
+	spk = hex.EncodeToString(tx.Outputs[0].Script)
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if !n.issued[spk] {
 		t.Fatalf("spend pays script %q, which is no address of the node's wallet", spk)
 	}
-	return spk
+	return tx.TxHash().String(), spk
 }
 
 // fakeLN is a Lightning node's rpc socket. It pays any invoice minted on it.
 type fakeLN struct {
 	path     string
+	live     liveConns
 	mu       sync.Mutex
 	invoices map[string]*fakeInvoice // bolt11 ->
 }
@@ -217,14 +300,27 @@ func newFakeLN(t *testing.T) *fakeLN {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = ln.Close() })
+	t.Cleanup(func() {
+		_ = ln.Close()
+		l.live.close()
+	})
+	l.live.enter()
 	go func() {
+		defer l.live.wg.Done()
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			go l.handle(c)
+			if !l.live.enter() {
+				_ = c.Close()
+				return
+			}
+			l.live.hold(c)
+			go func() {
+				defer l.live.wg.Done()
+				l.handle(c)
+			}()
 		}
 	}()
 	return l
@@ -242,7 +338,6 @@ func (l *fakeLN) handle(c net.Conn) {
 	}
 	resp := map[string]interface{}{"jsonrpc": "2.0", "id": req.ID}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	switch req.Method {
 	case "getinfo":
 		resp["result"] = map[string]interface{}{"id": "02" + strings.Repeat("cc", 32)}
@@ -268,12 +363,16 @@ func (l *fakeLN) handle(c net.Conn) {
 	default:
 		resp["error"] = map[string]interface{}{"code": -32601, "message": "unknown command " + req.Method}
 	}
+	l.mu.Unlock()
 	_ = json.NewEncoder(c).Encode(resp)
 }
 
 // sessionRelay carries one maker's offers and the sealed frames of its lifts.
 type sessionRelay struct {
 	srv    *httptest.Server
+	live   liveConns
+	once   sync.Once
+	done   chan struct{} // closed when the relay ends
 	offers chan *seqobv1.Offer
 
 	mu    sync.Mutex
@@ -283,14 +382,20 @@ type sessionRelay struct {
 
 func newSessionRelay(t *testing.T) *sessionRelay {
 	t.Helper()
-	r := &sessionRelay{offers: make(chan *seqobv1.Offer, 64), inbox: map[string]chan []byte{}}
+	r := &sessionRelay{done: make(chan struct{}), offers: make(chan *seqobv1.Offer, 64), inbox: map[string]chan []byte{}}
 	up := websocket.Upgrader{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/ws", func(w http.ResponseWriter, req *http.Request) {
+		if !r.live.enter() {
+			return
+		}
+		defer r.live.wg.Done()
 		c, err := up.Upgrade(w, req, nil)
 		if err != nil {
 			return
 		}
+		defer c.Close()
+		r.live.hold(c) // hijacked: the server no longer closes it
 		r.mu.Lock()
 		r.conn = c
 		r.mu.Unlock()
@@ -304,22 +409,43 @@ func newSessionRelay(t *testing.T) *sessionRelay {
 				continue
 			}
 			if o := to.GetOfferSubmit(); o != nil {
-				r.offers <- o
+				select {
+				case r.offers <- o:
+				case <-r.done:
+					return
+				}
 			}
 			if m := to.GetSwapMsg(); m != nil {
 				r.mu.Lock()
 				in := r.inbox[m.GetSessionId()]
 				r.mu.Unlock()
 				if in != nil {
-					in <- m.GetCiphertext()
+					select {
+					case in <- m.GetCiphertext():
+					case <-r.done:
+						return
+					}
 				}
 			}
 		}
 	})
 	mux.HandleFunc("/v1/offers/cancel", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "{}") })
 	r.srv = httptest.NewServer(mux)
-	t.Cleanup(r.srv.Close)
+	endedRelays.Delete(r.srv.Listener.Addr().String()) // an earlier relay may have had this port
+	t.Cleanup(func() {
+		r.end()
+		r.srv.Close()
+	})
 	return r
+}
+
+// end drops the maker's connection and waits for its handler. The maker cannot dial again.
+func (r *sessionRelay) end() {
+	r.once.Do(func() {
+		endedRelays.Store(r.srv.Listener.Addr().String(), true)
+		close(r.done)
+		r.live.close()
+	})
 }
 
 func (r *sessionRelay) nextOffer(t *testing.T) *seqobv1.Offer {
@@ -330,8 +456,8 @@ func (r *sessionRelay) nextOffer(t *testing.T) *seqobv1.Offer {
 			t.Fatalf("the maker posted an offer that does not verify: %v", err)
 		}
 		return o
-	case <-time.After(10 * time.Second):
-		t.Fatal("no offer posted within 10 s")
+	case <-time.After(30 * time.Second):
+		t.Fatal("no offer posted within 30 s")
 		return nil
 	}
 }
@@ -377,6 +503,47 @@ func (r *sessionRelay) lift(t *testing.T, o *seqobv1.Offer, maker *btcec.PublicK
 		}
 	}
 	return cr, send, recv
+}
+
+// awaitServing returns once the maker refuses a lift of an offer that is not its own. It
+// does that from its serve loop, so whatever it asks of the node to quote it has asked.
+func (r *sessionRelay) awaitServing(t *testing.T, maker *btcec.PublicKey) {
+	t.Helper()
+	_, _, recv := r.lift(t, &seqobv1.Offer{OfferId: "another-offer"}, maker)
+	if _, err := recv(10 * time.Second); err != nil {
+		t.Fatalf("the maker posted its offer but does not serve: %v", err)
+	}
+}
+
+// startMaker runs a maker of relay r. stop ends the relay and waits until the maker's loop
+// and each of its lifts have ended; the test's cleanup calls it too, before that of any
+// server or directory made earlier.
+func startMaker(t *testing.T, r *sessionRelay, run func()) (stop func()) {
+	t.Helper()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		run()
+	}()
+	stop = func() {
+		r.end()
+		wg.Wait()
+		// The lifts run in goroutines only the maker knows. No other test runs these loops.
+		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(time.Millisecond) {
+			buf := make([]byte, 1<<20)
+			stacks := string(buf[:runtime.Stack(buf, true)])
+			if !strings.Contains(stacks, "seqob-maker.serveSub") {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Errorf("a lift outlived its maker by 30 s:\n%s", stacks)
+				return
+			}
+		}
+	}
+	t.Cleanup(stop)
+	return stop
 }
 
 // submarineTaker funds its asset leg on the counting node and is paid on the fake
@@ -482,23 +649,28 @@ func TestSubmarineAndSubAssetQuotesTakeNoWalletAddress(t *testing.T) {
 		{"subasset-sell for a quote asset", sell(addrTestQuote)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r, n, l, dir := newSessionRelay(t), newCountingNode(t), newFakeLN(t), t.TempDir()
-			const runs = 10
-			for i := 0; i < runs; i++ {
-				go tc.run(r.srv.URL, n, l, dir)
-				r.nextOffer(t)
-			}
-			if got := n.count("getnewaddress"); got != 0 {
-				t.Fatalf("%d quotes took %d wallet addresses, want none", runs, got)
-			}
-			n.mu.Lock()
-			defer n.mu.Unlock()
-			if len(n.calls) < runs {
-				t.Fatalf("the node saw %d calls from %d runs: the makers are not talking to it", len(n.calls), runs)
-			}
-			for _, m := range n.calls {
-				if m != "getblockcount" {
-					t.Fatalf("quoting called %s on the node, want only getblockcount", m)
+			n, l := newCountingNode(t), newFakeLN(t)
+			posted := map[string]bool{}
+			for i := 0; i < 10; i++ {
+				r, dir := newSessionRelay(t), t.TempDir()
+				stop := startMaker(t, r, func() { tc.run(r.srv.URL, n, l, dir) })
+				o := r.nextOffer(t)
+				r.awaitServing(t, mk.PubKey())
+				stop() // one maker at a time, so the calls below are this start's alone
+
+				if posted[o.GetOfferId()] {
+					t.Fatalf("start %d: posted offer %s, which an earlier start posted", i, o.GetOfferId())
+				}
+				posted[o.GetOfferId()] = true
+				if extra := len(r.offers); extra != 0 {
+					t.Fatalf("start %d: posted %d offers, want 1", i, extra+1)
+				}
+				calls := n.takeCalls()
+				if got := countCalls(calls, "getnewaddress"); got != 0 {
+					t.Fatalf("start %d: the quote took %d wallet addresses, want none", i, got)
+				}
+				if got := countCalls(calls, "getblockcount"); got == 0 || got != len(calls) {
+					t.Fatalf("start %d: quoting called %v on the node, want getblockcount and nothing else", i, calls)
 				}
 			}
 		})
@@ -515,11 +687,14 @@ func TestSubmarineFillClaimsToAWalletAddressAndRequotesWithout(t *testing.T) {
 	}
 	pub := mk.PubKey().SerializeCompressed()
 	r, n, l, dir := newSessionRelay(t), newCountingNode(t), newFakeLN(t), t.TempDir()
-	go runSubmarineMaker(submarineMakerConfig{relay: r.srv.URL, makerKey: mk, makerPubHex: hex.EncodeToString(pub), makerPubKey: pub,
-		asset: addrTestAsset, assetAmt: 1_000_000, btcSats: 50_000, expiry: time.Hour, seqRPCURL: n.url(), seqWallet: "xmm",
-		lnSocket: l.path, seqDelta: 1000, subAnchor: 3, onchainCltv: 144, spendFee: 1000, max0conf: 1_000_000, requote: true, stateDir: dir})
+	stop := startMaker(t, r, func() {
+		runSubmarineMaker(submarineMakerConfig{relay: r.srv.URL, makerKey: mk, makerPubHex: hex.EncodeToString(pub), makerPubKey: pub,
+			asset: addrTestAsset, assetAmt: 1_000_000, btcSats: 50_000, expiry: time.Hour, seqRPCURL: n.url(), seqWallet: "xmm",
+			lnSocket: l.path, seqDelta: 1000, subAnchor: 3, onchainCltv: 144, spendFee: 1000, max0conf: 1_000_000, requote: true, stateDir: dir})
+	})
 	o := r.nextOffer(t)
-	if got := n.count("getnewaddress"); got != 0 {
+	r.awaitServing(t, mk.PubKey())
+	if got := countCalls(n.takeCalls(), "getnewaddress"); got != 0 {
 		t.Fatalf("the first quote took %d wallet addresses, want none", got)
 	}
 
@@ -553,76 +728,110 @@ func TestSubmarineFillClaimsToAWalletAddressAndRequotesWithout(t *testing.T) {
 		if len(raws) != i+1 {
 			t.Fatalf("fill %d: %d claims broadcast, want %d", i, len(raws), i+1)
 		}
-		dest := n.destination(t, raws[i])
+		claim, dest := n.destination(t, raws[i])
 		if paid[dest] {
 			t.Fatalf("fill %d: claim pays %s, which an earlier claim paid", i, dest)
 		}
 		paid[dest] = true
 
-		// The claim is the last call that may take an address: none follows its burial check.
-		n.mu.Lock()
-		last := ""
-		for _, m := range n.calls {
-			if m == "getnewaddress" || m == "getrawtransaction" {
-				last = m
+		// From the lift to the quote after it: the claim's destination before its broadcast,
+		// the address Chain.Mine takes after it (to mine a block, which only regtest does),
+		// then the burial check of that very claim, and no address from there on.
+		calls := n.takeCalls()
+		sent, buried := indexCall(calls, "sendrawtransaction", raws[i]), indexCall(calls, "getrawtransaction", claim)
+		if sent < 0 || buried < sent {
+			t.Fatalf("fill %d: no burial check of claim %s after its broadcast: %v", i, claim, calls)
+		}
+		for _, part := range []struct {
+			name  string
+			calls []rpcCall
+			want  int
+		}{
+			{"up to the broadcast of the claim", calls[:sent], 1},
+			{"from the broadcast to the burial check", calls[sent:buried], 1},
+			{"from the burial check to the requote", calls[buried:], 0},
+		} {
+			if got := countCalls(part.calls, "getnewaddress"); got != part.want {
+				t.Fatalf("fill %d: %d wallet addresses taken %s, want %d: %v", i, got, part.name, part.want, calls)
 			}
 		}
-		n.mu.Unlock()
-		if last != "getrawtransaction" {
-			t.Fatalf("fill %d: a wallet address was taken after the claim was buried", i)
-		}
+	}
+	stop() // the last lift has ended, so nothing it did after its requote is missed
+	if got := countCalls(n.takeCalls(), "getnewaddress"); got != 0 {
+		t.Fatalf("the maker took %d wallet addresses after its last requote, want none", got)
 	}
 }
 
 // The other three spends these makers make: the claim of a sub-asset buyer's on-chain leg,
-// and the refunds of a sub-asset seller's and a submarine seller's own locks.
+// and the refunds of a sub-asset seller's and a submarine seller's own locks. No two spends
+// pay the same address, and each takes the same number of them: its destination and, for the
+// two that call Chain.Mine after their broadcast, the one that takes.
 func TestSubAssetAndReverseSubmarineSpendsPayAWalletAddress(t *testing.T) {
 	const locktime, amount, fee = 900, 1_000_000, 1000
-	secret, hash := addrTestSecret(t)
-	claimKey, refundKey := addrTestKey(t), addrTestKey(t)
 	for _, tc := range []struct {
 		name  string
 		asset string
-		spend func(chain *xchain.Chain, leg *xchain.LegLock) error
+		spend func(chain *xchain.Chain, leg *xchain.LegLock, key *xchain.Key, secret, hash []byte) error
+		claim bool // key is the claim key, not the refund key
+		addrs int  // wallet addresses one spend takes
 	}{
-		{"subasset claim", addrTestQuote, func(c *xchain.Chain, leg *xchain.LegLock) error {
+		{"subasset claim", addrTestQuote, func(c *xchain.Chain, leg *xchain.LegLock, key *xchain.Key, secret, hash []byte) error {
 			ops := client.NewLiveSubAssetMakerOpsSeq(c, addrTestQuote, nil, hash)
 			if err := ops.InjectSecret(secret); err != nil {
 				return err
 			}
-			_, err := ops.ClaimBTCLeg(leg, claimKey, fee)
+			_, err := ops.ClaimBTCLeg(leg, key, fee)
 			return err
-		}},
-		{"subasset-sell refund", addrTestQuote, func(c *xchain.Chain, leg *xchain.LegLock) error {
-			_, err := client.NewLiveSubAssetSellMakerOpsSeq(c, addrTestQuote, nil, secret).RefundBTCLeg(leg, refundKey, locktime, fee)
+		}, true, 2},
+		{"subasset-sell refund", addrTestQuote, func(c *xchain.Chain, leg *xchain.LegLock, key *xchain.Key, secret, _ []byte) error {
+			_, err := client.NewLiveSubAssetSellMakerOpsSeq(c, addrTestQuote, nil, secret).RefundBTCLeg(leg, key, locktime, fee)
 			return err
-		}},
-		{"submarine sell refund", addrTestAsset, func(c *xchain.Chain, leg *xchain.LegLock) error {
+		}, false, 2},
+		{"submarine sell refund", addrTestAsset, func(c *xchain.Chain, leg *xchain.LegLock, key *xchain.Key, secret, _ []byte) error {
 			ops := &client.LiveSubReverseMakerOps{Sub: xchain.NewSubmarineSwap(c, nil, xchain.NewHashLock(secret))}
-			raw, err := ops.RefundReverseSEQ(leg, refundKey, locktime, fee)
+			raw, err := ops.RefundReverseSEQ(leg, key, locktime, fee)
 			if err != nil {
 				return err
 			}
 			_, err = c.Broadcast(raw)
 			return err
-		}},
+		}, false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := newCountingNode(t)
 			c := n.chain(t)
-			script, err := xchain.NewSwapAsset(c, tc.asset, xchain.NewHashLockFromHash(hash)).SEQHTLCScript(claimKey.PubKey(), refundKey.PubKey(), locktime)
-			if err != nil {
-				t.Fatal(err)
+			paid := map[string]bool{}
+			for i := 0; i < 2; i++ {
+				secret, hash := addrTestSecret(t)
+				claimKey, refundKey := addrTestKey(t), addrTestKey(t)
+				script, err := xchain.NewSwapAsset(c, tc.asset, xchain.NewHashLockFromHash(hash)).SEQHTLCScript(claimKey.PubKey(), refundKey.PubKey(), locktime)
+				if err != nil {
+					t.Fatal(err)
+				}
+				key := refundKey
+				if tc.claim {
+					key = claimKey
+				}
+				leg := &xchain.LegLock{Script: script, Locktime: locktime, Funded: n.fund(script, tc.asset, amount)}
+				if got := countCalls(n.takeCalls(), "getnewaddress"); got != 0 {
+					t.Fatalf("spend %d: %d wallet addresses taken before it, want none", i, got)
+				}
+				if err := tc.spend(c, leg, key, secret, hash); err != nil {
+					t.Fatalf("spend %d: %v", i, err)
+				}
+				if got := countCalls(n.takeCalls(), "getnewaddress"); got != tc.addrs {
+					t.Fatalf("spend %d took %d wallet addresses, want %d", i, got, tc.addrs)
+				}
+				raws := n.broadcasts()
+				if len(raws) != i+1 {
+					t.Fatalf("spend %d: %d spends broadcast, want %d", i, len(raws), i+1)
+				}
+				_, dest := n.destination(t, raws[i])
+				if paid[dest] {
+					t.Fatalf("spend %d pays %s, which the spend before it paid", i, dest)
+				}
+				paid[dest] = true
 			}
-			leg := &xchain.LegLock{Script: script, Locktime: locktime, Funded: n.fund(script, tc.asset, amount)}
-			if err := tc.spend(c, leg); err != nil {
-				t.Fatal(err)
-			}
-			raws := n.broadcasts()
-			if len(raws) != 1 {
-				t.Fatalf("%d spends broadcast, want 1", len(raws))
-			}
-			n.destination(t, raws[0])
 		})
 	}
 }
