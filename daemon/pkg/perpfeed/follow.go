@@ -131,6 +131,8 @@ func (s *Store) Follow(stop <-chan struct{}, logger *log.Logger) {
 	}
 }
 
+var errLogReplaced = errors.New("the log was replaced, reading it anew")
+
 // tail reads the new lines of an append-only log.
 type tail struct {
 	src     string
@@ -153,17 +155,23 @@ func (t *tail) next(ctx context.Context) (lines [][]byte, more bool, err error) 
 	var data []byte
 	if t.offset == 0 {
 		if data, err = t.read(ctx, 0, maxRead); err != nil {
+			if errors.Is(err, errLogReplaced) {
+				t.started = false
+			}
 			return nil, false, err
 		}
 	} else {
 		// The byte before the offset ended a line. If it does not any more, the
 		// log is another one. Steps already taken are not counted twice.
 		if data, err = t.read(ctx, t.offset-1, maxRead+1); err != nil {
+			if errors.Is(err, errLogReplaced) {
+				t.started = false
+			}
 			return nil, false, err
 		}
 		if len(data) == 0 || !t.inside && data[0] != '\n' {
 			t.started = false
-			return nil, false, errors.New("the log was replaced, reading it anew")
+			return nil, false, errLogReplaced
 		}
 		data = data[1:]
 	}
@@ -218,14 +226,22 @@ func (t *tail) size(ctx context.Context) (int64, error) {
 
 // read returns n bytes from an offset, or fewer at the end of the log. A server may
 // answer a range with its first part only, so the rest is asked for until then.
+// A log that shrinks between the parts is another one, and none of it is kept.
 func (t *tail) read(ctx context.Context, offset, n int64) ([]byte, error) {
 	if isURL(t.src) {
 		var data []byte
+		first := true
+		var firstSize int64
 		for {
 			have := int64(len(data))
 			part, size, err := t.get(ctx, offset+have, n-have)
 			if err != nil {
 				return nil, err
+			}
+			if first {
+				first, firstSize = false, size
+			} else if size < firstSize {
+				return nil, errLogReplaced
 			}
 			data = append(data, part...)
 			have = int64(len(data))
