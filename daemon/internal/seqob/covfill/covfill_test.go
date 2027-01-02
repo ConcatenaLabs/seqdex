@@ -57,12 +57,12 @@ func displayB() string { return displayHex(assetB) }
 // --- scripted elementsd double ----------------------------------------------
 
 type utxoRow struct {
-	Txid          string  `json:"txid"`
-	Vout          uint32  `json:"vout"`
-	Amount        float64 `json:"amount"`
-	Asset         string  `json:"asset"`
-	Spendable     bool    `json:"spendable"`
-	Confirmations int     `json:"confirmations"`
+	Txid          string          `json:"txid"`
+	Vout          uint32          `json:"vout"`
+	Amount        json.RawMessage `json:"amount"`
+	Asset         string          `json:"asset"`
+	Spendable     bool            `json:"spendable"`
+	Confirmations int             `json:"confirmations"`
 }
 
 type scriptedNode struct {
@@ -86,10 +86,15 @@ type scriptedNode struct {
 	failGetAddr bool
 }
 
+// nodeAmount prints atoms as the node does: a bare number with 8 decimals.
+func nodeAmount(atoms uint64) json.RawMessage {
+	return json.RawMessage(fmt.Sprintf("%d.%08d", atoms/100_000_000, atoms%100_000_000))
+}
+
 func fundRow(asset string, atoms uint64, n int) utxoRow {
 	return utxoRow{
 		Txid: strings.Repeat(fmt.Sprintf("%02x", 0xc0+n), 32), Vout: uint32(n),
-		Amount: float64(atoms) / 1e8, Asset: asset, Spendable: true, Confirmations: 3,
+		Amount: nodeAmount(atoms), Asset: asset, Spendable: true, Confirmations: 3,
 	}
 }
 
@@ -102,7 +107,7 @@ func covTxout(t *testing.T, o covenant.Order, locked uint64) map[string]interfac
 	}
 	return map[string]interface{}{
 		"confirmations": 2,
-		"value":         float64(locked) / 1e8,
+		"value":         nodeAmount(locked),
 		"asset":         displayHex(o.AssetA),
 		"scriptPubKey":  map[string]interface{}{"hex": hex.EncodeToString(tap.ScriptPubKey)},
 	}

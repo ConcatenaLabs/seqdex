@@ -107,31 +107,25 @@ func FeeAssetFor(node Node, moved string, exclude map[string]bool) (string, erro
 		}
 	}
 	var utxos []struct {
-		Asset     string      `json:"asset"`
-		Amount    json.Number `json:"amount"`
-		Spendable bool        `json:"spendable"`
+		Txid      string          `json:"txid"`
+		Vout      uint32          `json:"vout"`
+		Asset     string          `json:"asset"`
+		Amount    json.RawMessage `json:"amount"`
+		Spendable bool            `json:"spendable"`
 	}
 	if err := node.Call(&utxos, "listunspent", 1); err != nil {
 		return "", fmt.Errorf("listunspent: %w", err)
 	}
 	coins := make([]FeeCoin, 0, len(utxos))
 	for _, u := range utxos {
-		if u.Spendable {
-			coins = append(coins, FeeCoin{Asset: u.Asset, Atoms: atomsOf(u.Amount)})
+		if !u.Spendable {
+			continue
 		}
+		atoms, err := parseAtoms(u.Amount)
+		if err != nil {
+			return "", fmt.Errorf("listunspent %s:%d: %w", u.Txid, u.Vout, err)
+		}
+		coins = append(coins, FeeCoin{Asset: u.Asset, Atoms: uint64(atoms)})
 	}
 	return PickFeeAsset(moved, rates, coins, exclude)
-}
-
-// atomsOf converts the node's decimal coins to atoms exactly.
-func atomsOf(v json.Number) uint64 {
-	r, ok := new(big.Rat).SetString(v.String())
-	if !ok || r.Sign() <= 0 {
-		return 0
-	}
-	r.Mul(r, big.NewRat(100_000_000, 1))
-	if !r.IsInt() || !r.Num().IsUint64() {
-		return 0
-	}
-	return r.Num().Uint64()
 }

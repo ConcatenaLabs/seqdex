@@ -59,8 +59,8 @@ package covfill
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
-	"math"
 	"sort"
 	"strings"
 
@@ -629,9 +629,9 @@ func alreadyLanded(node Node, covTxid string, covVout uint32, rawHex string) (st
 // on-chain scriptPubKey for the trustless spk equality check.
 func verifyCovenantUTXO(node Node, txid string, vout uint32, assetADisplay string) (uint64, []byte, error) {
 	var utxo *struct {
-		Confirmations int64   `json:"confirmations"`
-		Value         float64 `json:"value"`
-		Asset         string  `json:"asset"`
+		Confirmations int64           `json:"confirmations"`
+		Value         json.RawMessage `json:"value"`
+		Asset         string          `json:"asset"`
 		ScriptPubKey  struct {
 			Hex string `json:"hex"`
 		} `json:"scriptPubKey"`
@@ -652,11 +652,14 @@ func verifyCovenantUTXO(node Node, txid string, vout uint32, assetADisplay strin
 	if err != nil {
 		return 0, nil, fmt.Errorf("bad on-chain spk hex: %w", err)
 	}
-	locked := coinsToAtoms(utxo.Value)
+	locked, err := parseAtoms(utxo.Value)
+	if err != nil {
+		return 0, nil, fmt.Errorf("covenant %s:%d: %w", txid, vout, err)
+	}
 	if locked == 0 {
 		return 0, nil, fmt.Errorf("covenant %s:%d has zero locked value", txid, vout)
 	}
-	return locked, spk, nil
+	return uint64(locked), spk, nil
 }
 
 // funding is a per-asset selection of the taker wallet's own UTXOs.
@@ -680,12 +683,12 @@ type fundUTXO struct {
 // assembler enforces the same).
 func selectFunding(node Node, need map[string]uint64, covs map[string]bool, sold map[string]bool) (*funding, error) {
 	var raw []struct {
-		Txid          string  `json:"txid"`
-		Vout          uint32  `json:"vout"`
-		Amount        float64 `json:"amount"`
-		Asset         string  `json:"asset"`
-		Spendable     bool    `json:"spendable"`
-		Confirmations int     `json:"confirmations"`
+		Txid          string          `json:"txid"`
+		Vout          uint32          `json:"vout"`
+		Amount        json.RawMessage `json:"amount"`
+		Asset         string          `json:"asset"`
+		Spendable     bool            `json:"spendable"`
+		Confirmations int             `json:"confirmations"`
 	}
 	if err := node.Call(&raw, "listunspent", 1); err != nil {
 		return nil, fmt.Errorf("listunspent: %w", err)
@@ -702,7 +705,11 @@ func selectFunding(node Node, need map[string]uint64, covs map[string]bool, sold
 		if _, wanted := need[a]; !wanted {
 			continue
 		}
-		byAsset[a] = append(byAsset[a], fundUTXO{txid: u.Txid, vout: u.Vout, atoms: coinsToAtoms(u.Amount), asset: a})
+		atoms, err := parseAtoms(u.Amount)
+		if err != nil {
+			return nil, fmt.Errorf("listunspent %s:%d: %w", u.Txid, u.Vout, err)
+		}
+		byAsset[a] = append(byAsset[a], fundUTXO{txid: u.Txid, vout: u.Vout, atoms: uint64(atoms), asset: a})
 	}
 
 	sel := &funding{total: map[string]uint64{}}
@@ -801,12 +808,4 @@ func freshUnconfSPK(node Node) ([]byte, error) {
 // displayHex converts a 32-byte internal-order asset id to its display hex.
 func displayHex(internal [32]byte) string {
 	return hex.EncodeToString(elementsutil.ReverseBytes(internal[:]))
-}
-
-// coinsToAtoms converts decimal coins to integer atoms (1e8 per coin).
-func coinsToAtoms(v float64) uint64 {
-	if v <= 0 {
-		return 0
-	}
-	return uint64(math.Round(v * 1e8))
 }

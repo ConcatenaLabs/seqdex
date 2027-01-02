@@ -46,9 +46,9 @@ func TestPickFeeAssetFollowsTheWalletRule(t *testing.T) {
 // FeeAssetFor reads the node's rates and the wallet's coins, decimal amounts exactly.
 func TestFeeAssetForAsksTheNode(t *testing.T) {
 	n := &scriptedNode{unspent: []utxoRow{
-		{Txid: "t1", Amount: 0.2, Asset: eur, Spendable: true},
-		{Txid: "t2", Amount: 0.09, Asset: usd, Spendable: true},
-		{Txid: "t3", Amount: 99, Asset: pol, Spendable: false},
+		{Txid: "t1", Amount: nodeAmount(20000000), Asset: eur, Spendable: true},
+		{Txid: "t2", Amount: nodeAmount(9000000), Asset: usd, Spendable: true},
+		{Txid: "t3", Amount: nodeAmount(9900000000), Asset: pol, Spendable: false},
 	}, rates: map[string]interface{}{usd: 100000000, eur: 50000000, pol: 100000000}}
 	got, err := FeeAssetFor(n, "ff"+usd[2:], nil)
 	if err != nil || got != eur {
@@ -63,8 +63,8 @@ func TestFeeAssetForAsksTheNode(t *testing.T) {
 // id, must still be found accepted (the testnet's every labelled asset was refused before).
 func TestFeeAssetForReadsLabelsBackToIds(t *testing.T) {
 	n := &scriptedNode{unspent: []utxoRow{
-		{Txid: "t1", Amount: 0.2, Asset: gld, Spendable: true},
-		{Txid: "t2", Amount: 0.09, Asset: usd, Spendable: true},
+		{Txid: "t1", Amount: nodeAmount(20000000), Asset: gld, Spendable: true},
+		{Txid: "t2", Amount: nodeAmount(9000000), Asset: usd, Spendable: true},
 	}, rates: map[string]interface{}{"gold": 390000000000, "usdx": 100000000}, labels: map[string]string{"gold": gld, "usdx": usd}}
 	if got, err := FeeAssetFor(n, gld, nil); err != nil || got != gld {
 		t.Fatalf("paying in gold, labelled: %s %v", got, err)
