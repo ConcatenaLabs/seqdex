@@ -3,7 +3,7 @@ package perpmakerd
 import (
 	"context"
 	"errors"
-	"reflect"
+	"slices"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
@@ -226,6 +226,22 @@ func (d *Daemon) expireCross(at uint64) {
 	}
 }
 
+// sameVault compares the accounting parameters, which the state commitment
+// leaves out. Terms arrive as JSON, where an empty list and a missing one
+// differ, so lists compare by their elements as perpmaker.Engine does.
+func sameVault(a, b perpmath.Vault) bool {
+	return a.Domain == b.Domain && a.SettleScale == b.SettleScale && a.FeeBPS == b.FeeBPS &&
+		a.Total == b.Total && a.FeeFloor == b.FeeFloor && a.LiquidationBond == b.LiquidationBond &&
+		a.Pledge == b.Pledge && slices.Equal(a.Aux, b.Aux)
+}
+
+// sameState compares two states by the digest both parties sign.
+func sameState(a, b perpmath.VaultState, d perpmath.Domain) bool {
+	x, errA := a.Commitment(d)
+	y, errB := b.Commitment(d)
+	return errA == nil && errB == nil && x == y
+}
+
 // EvaluateCross checks a two-vault exchange locally before a caller sends
 // adaptor material. No relay response can commit a maker state.
 func (d *Daemon) EvaluateCross(ctx context.Context, t perprelay.CrossTerms, ops perprelay.AdaptorOps) (*perprelay.CrossSession, error) {
@@ -261,7 +277,7 @@ func (d *Daemon) EvaluateCross(ctx context.Context, t perprelay.CrossTerms, ops 
 	if err != nil {
 		return nil, err
 	}
-	if d.vaultID == [32]byte{} || !reflect.DeepEqual(local.Vault, v) || !reflect.DeepEqual(local.Prev, s) ||
+	if d.vaultID == [32]byte{} || !sameVault(local.Vault, v) || !sameState(local.Prev, s, v.Domain) ||
 		(local.Signer != d.trader && local.Signer != d.signer.public) {
 		return nil, perpmaker.ErrVault
 	}

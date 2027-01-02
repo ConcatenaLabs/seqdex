@@ -127,6 +127,59 @@ func TestClientRoutes(t *testing.T) {
 	}
 }
 
+// Terms reach the maker as JSON, where a client may write an empty list as []
+// and Go writes null. Both name the same vault and state, as seqobd and
+// perpmaker.Engine already agree, so only what differs in value is refused.
+func TestEvaluateCrossEmptyLists(t *testing.T) {
+	c, v, trader := fixture(t)
+	ctx := context.Background()
+	d, err := New(c, Options{Feed: StaticFeed(v)})
+	must(t, err)
+	vault, prev, err := d.engine.Vault(d.vaultID)
+	must(t, err)
+	makeLeg := func(vault perpmath.Vault, prev perpmath.VaultState, delta int64, role perpmath.Role, key [32]byte) perprelay.Leg {
+		step := perpmath.Step{Time: uint32(now()), Fills: []perpmath.Fill{{MarketID: 1, Delta: delta, Price: 10010000000, Role: role}}}
+		next, err := vault.ApplyFills(prev, perpmath.Oracle{Feeds: v.Feeds}, step)
+		must(t, err)
+		return perprelay.Leg{Signer: key, Vault: vault, Prev: prev, Next: next, Step: step}
+	}
+	other := vault
+	other.Domain.VaultID[0] ^= 1
+	terms := func(vault perpmath.Vault, prev perpmath.VaultState) perprelay.CrossTerms {
+		t := perprelay.CrossTerms{MarketID: 1, ExpiresAt: now() + 60,
+			A: makeLeg(vault, prev, 100, perpmath.Taker, d.signer.public),
+			B: makeLeg(other, prev, -100, perpmath.Maker, trader.public)}
+		t.Point[0] = 2
+		copy(t.Point[1:], trader.public[:])
+		return t
+	}
+	empty := vault
+	empty.Aux = []perpmath.Collateral{}
+	listed := prev
+	listed.Aux, listed.Positions = []perpmath.Auxiliary{}, []perpmath.Position{}
+	data, err := json.Marshal(terms(empty, listed))
+	must(t, err)
+	if !strings.Contains(string(data), `"Aux":[]`) || !strings.Contains(string(data), `"Positions":[]`) {
+		t.Fatalf("no empty lists in %s", data)
+	}
+	var sent perprelay.CrossTerms
+	must(t, json.Unmarshal(data, &sent))
+	session, err := d.EvaluateCross(ctx, sent, digestOnly{})
+	must(t, err)
+	must(t, d.AbortCross(session))
+
+	bond := vault
+	bond.LiquidationBond++
+	if _, err = d.EvaluateCross(ctx, terms(bond, prev), digestOnly{}); !errors.Is(err, perpmaker.ErrVault) {
+		t.Fatalf("other vault parameters: %v", err)
+	}
+	earlier := prev
+	earlier.Time--
+	if _, err = d.EvaluateCross(ctx, terms(vault, earlier), digestOnly{}); !errors.Is(err, perpmaker.ErrVault) {
+		t.Fatalf("other previous state: %v", err)
+	}
+}
+
 // Digest negotiation never invokes adaptor signing operations.
 type digestOnly struct{ perprelay.AdaptorOps }
 
