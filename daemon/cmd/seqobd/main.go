@@ -238,6 +238,9 @@ func main() {
 	}
 
 	stop := make(chan struct{})
+	if err := enableLiftPolicy(srv, os.Getenv("SEQOB_LIFT_POLICY"), os.Getenv("SEQOB_RELAY_VIEW"), logger); err != nil {
+		logger.Fatalf("lift policy: %v", err)
+	}
 	if path := os.Getenv("SEQOB_RELAY_VIEW"); path != "" {
 		if err := followRelayView(srv, path, stop, logger); err != nil {
 			logger.Fatalf("relay view: %v", err)

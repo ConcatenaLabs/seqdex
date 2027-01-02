@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -39,6 +40,7 @@ type RelayView struct {
 	Feeds     map[int]perpmath.Feed   `json:"feeds"`
 	Height    uint32                  `json:"bitcoin_height"`
 	Evidence  []griefing.LockEvidence `json:"evidence"`
+	Admission *AdmissionView          `json:"admission,omitempty"` // only used with a LiftPolicy
 }
 
 const (
@@ -172,6 +174,8 @@ type perpRelay struct {
 	expires  uint64
 	height   uint32
 	limiter  relayLimiter
+
+	admission *liftAdmission // nil unless SetLiftPolicy was called
 }
 
 // init binds both books to a single network for the life of the server.
@@ -230,6 +234,18 @@ func (s *Server) SetRelayView(v RelayView) error {
 		feeds[id] = feed
 	}
 	p := &s.relay
+	p.mu.RLock()
+	gated, first := p.admission != nil, p.expires == 0
+	p.mu.RUnlock()
+	var admission *admissionState
+	if gated {
+		if first && v.Admission == nil {
+			return fmt.Errorf("%w: lift admission needs it in the first relay view", errAdmissionView)
+		}
+		if admission, err = parseAdmissionView(v.Admission, int64(now)); err != nil {
+			return err
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.init(genesis); err != nil {
@@ -247,7 +263,7 @@ func (s *Server) SetRelayView(v RelayView) error {
 	p.oracle = perpmath.Oracle{Feeds: feeds}
 	p.book.ApplyFeeds(p.oracle, now)
 	p.book.Prune(now)
-	return nil
+	return p.admission.update(p, admission, int64(now))
 }
 
 func (s *Server) registerPerpRelay(mux *http.ServeMux) {
@@ -264,6 +280,9 @@ func (s *Server) registerPerpRelay(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/perp/cross", s.handlePerpCross)
 	mux.HandleFunc("/v1/locks", s.handleLocks)
 	mux.HandleFunc("/v1/relay/sync", s.handleRelaySync)
+	if p.admission != nil {
+		s.registerLiftAdmission(mux)
+	}
 }
 
 func relayError(w http.ResponseWriter, err error) {

@@ -1,9 +1,11 @@
 package griefing
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
 	"math/big"
+	"slices"
 	"sync"
 )
 
@@ -16,6 +18,7 @@ var (
 	ErrToken      = errors.New("invalid, expired or undersized token")
 	ErrReplay     = errors.New("token serial already spent")
 	ErrQuota      = errors.New("token quota exhausted")
+	ErrLedger     = errors.New("inconsistent token ledger state")
 )
 
 const basis = 10000
@@ -232,5 +235,64 @@ func (l *TokenLedger) Prune(now int64) error {
 			delete(l.spent, serial)
 		}
 	}
+	return nil
+}
+
+// LedgerState is a copy of a TokenLedger, for an issuer that keeps its epoch
+// across restarts. Completed and Spent are sorted.
+type LedgerState struct {
+	Now                          int64
+	EpochIssued, EpochRedeemed   uint64
+	WindowIssued, WindowRedeemed uint64
+	Completed                    [][32]byte
+	Spent                        []SpentSerial
+}
+
+// SpentSerial is the hash of a redeemed serial and the window of its token.
+type SpentSerial struct {
+	Hash   [32]byte
+	Window int64
+}
+
+// Snapshot copies the ledger.
+func (l *TokenLedger) Snapshot() LedgerState {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := LedgerState{
+		Now: l.now, EpochIssued: l.epoch.issued, EpochRedeemed: l.epoch.redeemed,
+		WindowIssued: l.window.issued, WindowRedeemed: l.window.redeemed,
+		Completed: make([][32]byte, 0, len(l.completed)), Spent: make([]SpentSerial, 0, len(l.spent)),
+	}
+	for id := range l.completed {
+		s.Completed = append(s.Completed, id)
+	}
+	for hash, window := range l.spent {
+		s.Spent = append(s.Spent, SpentSerial{hash, window})
+	}
+	slices.SortFunc(s.Completed, func(a, b [32]byte) int { return bytes.Compare(a[:], b[:]) })
+	slices.SortFunc(s.Spent, func(a, b SpentSerial) int { return bytes.Compare(a.Hash[:], b.Hash[:]) })
+	return s
+}
+
+// Restore replaces the contents of the ledger with a snapshot taken under the
+// same epoch, window and TTL.
+func (l *TokenLedger) Restore(s LedgerState) error {
+	completed, spent := make(map[[32]byte]bool, len(s.Completed)), make(map[[32]byte]int64, len(s.Spent))
+	for _, id := range s.Completed {
+		completed[id] = true
+	}
+	for _, t := range s.Spent {
+		spent[t.Hash] = t.Window
+	}
+	// Each credit has its own ID, and each redemption its own serial.
+	if s.Now < 0 || len(completed) != len(s.Completed) || len(spent) != len(s.Spent) ||
+		uint64(len(completed)) != s.EpochIssued || uint64(len(spent)) > s.EpochRedeemed ||
+		s.WindowIssued > s.EpochIssued || s.WindowRedeemed > s.EpochRedeemed {
+		return ErrLedger
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.now, l.completed, l.spent = s.Now, completed, spent
+	l.epoch, l.window = counts{s.EpochIssued, s.EpochRedeemed}, counts{s.WindowIssued, s.WindowRedeemed}
 	return nil
 }

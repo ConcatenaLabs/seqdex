@@ -1,6 +1,9 @@
 package session
 
 import (
+	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -187,5 +190,56 @@ func TestCloseDoesNotReopen(t *testing.T) {
 	}
 	if _, ok := r.Get(s.ID); ok {
 		t.Fatalf("closed session should be removed")
+	}
+}
+
+func TestStartLiftAdmit(t *testing.T) {
+	refused := errors.New("refused")
+	notified := 0
+	r := NewRouter(Options{IDFn: func() string { return "s1" }})
+	r.SetNotifyMaker(func(*Session) { notified++ })
+	r.SetAdmit(func(req OpenReq) error {
+		if req.TakeAmount != 1 {
+			return refused
+		}
+		return nil
+	})
+	req := OpenReq{OfferID: "o", MakerPubkey: "m", TakeAmount: 2}
+	if _, err := r.StartLift(req); err != refused {
+		t.Fatalf("got %v, want the refusal", err)
+	}
+	if _, live := r.Get("s1"); live || notified != 0 {
+		t.Fatal("a refused lift opened a session or reached the maker")
+	}
+	req.TakeAmount = 1
+	if _, err := r.StartLift(req); err != nil || notified != 1 {
+		t.Fatalf("admitted lift: %v, %d notices", err, notified)
+	}
+}
+
+func TestStartLiftAdmitConcurrent(t *testing.T) {
+	var used atomic.Bool
+	var notified, opened atomic.Int32
+	r := NewRouter(Options{})
+	r.SetNotifyMaker(func(*Session) { notified.Add(1) })
+	r.SetAdmit(func(OpenReq) error {
+		if !used.CompareAndSwap(false, true) {
+			return errors.New("used")
+		}
+		return nil
+	})
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := r.StartLift(OpenReq{OfferID: "o", MakerPubkey: "m", TakeAmount: 1}); err == nil {
+				opened.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if opened.Load() != 1 || notified.Load() != 1 {
+		t.Fatalf("one admission opened %d lifts and sent %d notices", opened.Load(), notified.Load())
 	}
 }

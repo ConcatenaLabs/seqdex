@@ -7,6 +7,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"reflect"
 	"sync"
 	"testing"
 )
@@ -711,5 +712,70 @@ func TestConcurrentAdmission(t *testing.T) {
 		raceCalls(t, 2, ErrQuota, func(i byte) error {
 			return l.Redeem(testToken(TokenClass{0, 0, 1}, i), 1, 0)
 		})
+	}
+}
+
+func TestTokenLedgerSnapshot(t *testing.T) {
+	policy := TokenPolicy{
+		Scheme: BlindRSA, EpochSeconds: 1000, WindowSeconds: 100, TTLSeconds: 200,
+		IssuePerEpoch: 3, IssuePerWindow: 2, RedeemPerEpoch: 3, RedeemPerWindow: 1,
+	}
+	newLedger := func() *TokenLedger {
+		l, err := NewTokenLedger(policy, func(BlindScheme, TokenClass, [32]byte, []byte) bool { return true })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	token := func(serial byte) Token {
+		return Token{Class: TokenClass{Epoch: 1, Window: 10, Tier: 1}, Serial: [32]byte{serial}, Signature: []byte{1}}
+	}
+	old := newLedger()
+	for i := byte(1); i <= 2; i++ {
+		if _, err := old.Issue([32]byte{i}, 1000, 1, 1010); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := old.Redeem(token(1), 1, 1020); err != nil {
+		t.Fatal(err)
+	}
+	state := old.Snapshot()
+	l := newLedger()
+	if err := l.Restore(state); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.Snapshot(); !reflect.DeepEqual(got, state) {
+		t.Fatalf("restored %+v, want %+v", got, state)
+	}
+	if err := l.Redeem(token(2), 1, 1019); err != ErrClock {
+		t.Errorf("clock: %v", err)
+	}
+	if _, err := l.Issue([32]byte{3}, 1000, 1, 1030); err != ErrQuota {
+		t.Errorf("issue quota: %v", err)
+	}
+	if err := l.Redeem(token(2), 1, 1030); err != ErrQuota {
+		t.Errorf("redeem quota: %v", err)
+	}
+	if _, err := l.Issue([32]byte{1}, 1000, 1, 1100); err != ErrCompletion {
+		t.Errorf("credited twice: %v", err)
+	}
+	if err := l.Redeem(token(1), 1, 1100); err != ErrReplay {
+		t.Errorf("replay: %v", err)
+	}
+	if err := l.Redeem(token(2), 1, 1100); err != nil {
+		t.Errorf("fresh serial: %v", err)
+	}
+	for name, change := range map[string]func(*LedgerState){
+		"time":       func(s *LedgerState) { s.Now = -1 },
+		"completion": func(s *LedgerState) { s.Completed = append(s.Completed, s.Completed[0]) },
+		"serial":     func(s *LedgerState) { s.Spent = append(s.Spent, s.Spent[0]) },
+		"issued":     func(s *LedgerState) { s.EpochIssued = 1 },
+		"redeemed":   func(s *LedgerState) { s.EpochRedeemed = 0 },
+	} {
+		bad := old.Snapshot()
+		change(&bad)
+		if err := l.Restore(bad); err != ErrLedger {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }
