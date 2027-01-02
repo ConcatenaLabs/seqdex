@@ -2,6 +2,8 @@ package session
 
 import (
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -212,5 +214,32 @@ func TestStartLiftAdmit(t *testing.T) {
 	req.TakeAmount = 1
 	if _, err := r.StartLift(req); err != nil || notified != 1 {
 		t.Fatalf("admitted lift: %v, %d notices", err, notified)
+	}
+}
+
+func TestStartLiftAdmitConcurrent(t *testing.T) {
+	var used atomic.Bool
+	var notified, opened atomic.Int32
+	r := NewRouter(Options{})
+	r.SetNotifyMaker(func(*Session) { notified.Add(1) })
+	r.SetAdmit(func(OpenReq) error {
+		if !used.CompareAndSwap(false, true) {
+			return errors.New("used")
+		}
+		return nil
+	})
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := r.StartLift(OpenReq{OfferID: "o", MakerPubkey: "m", TakeAmount: 1}); err == nil {
+				opened.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if opened.Load() != 1 || notified.Load() != 1 {
+		t.Fatalf("one admission opened %d lifts and sent %d notices", opened.Load(), notified.Load())
 	}
 }

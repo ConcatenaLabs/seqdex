@@ -7,15 +7,19 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/sha512"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"math/big"
 	"net/http"
 	"slices"
 	"sort"
 	"sync"
+
+	"github.com/btcsuite/btcd/btcec/v2"
 
 	seqobv1 "github.com/aejkcs50/seqdex/daemon/api-spec/protobuf/gen/seqob/v1"
 	"github.com/aejkcs50/seqdex/daemon/internal/seqob/client"
@@ -34,8 +38,8 @@ import (
 // only for an admitted lift, so neither message changes. A buyer whose lock was
 // paid can have one surge token signed blind at /v1/surge-tokens.
 //
-// All of it is held in memory. A restart forgets admitted lifts and makes new
-// token keys, so no token from before a restart can be spent again.
+// LiftPolicy.StatePath names the file that keeps admitted lifts, completions, the
+// token ledger and the token keys across a restart (see griefing_state.go).
 
 // LiftPolicy is set by the operator of the relay.
 type LiftPolicy struct {
@@ -46,6 +50,9 @@ type LiftPolicy struct {
 	TierSats []uint64 `json:"tier_sats"`
 	// InventoryMaxAge is in Sequentia blocks.
 	InventoryMaxAge uint32 `json:"inventory_max_age"`
+	// StatePath is a file in an existing directory. Without one, a restart forgets
+	// open exposure and the token epoch, so cmd/seqobd requires it.
+	StatePath string `json:"state_path"`
 }
 
 // AdmissionView is the part of RelayView that lift admission needs. Hashes and
@@ -100,6 +107,11 @@ var (
 	errTokenClass    = errors.New("token class is not the current one for this swap")
 	errBlinded       = errors.New("invalid blinded message")
 	errAncestry      = errors.New("bitcoin funding refused")
+	errTake          = errors.New("take_amount is not one this offer allows")
+	errSessionKey    = errors.New("taker_session_pubkey is not a compressed public key")
+	errOfferChanged  = errors.New("offer changed since the lift was admitted")
+	errSigning       = errors.New("blind signing failed")
+	errInFlight      = errors.New("a token is already being signed for this completion")
 )
 
 const (
@@ -121,6 +133,9 @@ type admissionState struct {
 func parseAdmissionView(v *AdmissionView, now int64) (*admissionState, error) {
 	if v == nil {
 		return nil, nil
+	}
+	if v.SequentiaHeight == 0 {
+		return nil, fmt.Errorf("%w: no Sequentia height", errAdmissionView)
 	}
 	a := &admissionState{
 		height: v.SequentiaHeight, blocks: make(map[uint32][32]byte),
@@ -161,19 +176,20 @@ type liftKey struct {
 // liftGrant is one admitted lift. Its lock is unpaid exposure of the maker until
 // it closes or expires, whether or not the lift was opened.
 type liftGrant struct {
-	key      liftKey
-	terms    griefing.LockTerms
-	asset    [32]byte
-	anchor   uint32
-	priceSat uint64
-	owner    []byte
-	opened   bool
+	key       liftKey
+	offerHash [32]byte // the signed offer it was admitted against
+	asset     [32]byte
+	notice    griefing.LockNotice
+	evidence  griefing.LockEvidence // at admission
+	height    uint32                // Bitcoin height at admission
+	opened    bool
 }
 
 type completion struct {
-	at    int64 // when this relay learned of the payment
-	tier  uint64
-	owner []byte
+	at      int64 // when this relay learned of the payment
+	tier    uint64
+	owner   []byte
+	signing bool // reserved by a request that is being signed
 }
 
 // liftAdmission is guarded by perpRelay.mu, except for keys.
@@ -185,7 +201,9 @@ type liftAdmission struct {
 	proofs    map[griefing.Outpoint]griefing.InventoryProof
 	grants    map[[32]byte]*liftGrant // by lock digest
 	lifts     map[liftKey]*liftGrant
-	completed map[[32]byte]completion // by lock digest, until credited
+	completed map[[32]byte]*completion // by lock digest, until credited
+	unsaved   bool                     // the state file is behind
+	log       *log.Logger
 }
 
 // SetLiftPolicy turns lift admission on. Call it before SetRelayView and Handler.
@@ -215,13 +233,21 @@ func (s *Server) SetLiftPolicy(policy LiftPolicy) error {
 	if p.admission != nil || p.expires != 0 {
 		return fmt.Errorf("%w: set it once, before the relay view", errLiftPolicy)
 	}
-	p.admission = &liftAdmission{
-		policy: policy, ledger: ledger, keys: keys,
+	a := &liftAdmission{
+		policy: policy, ledger: ledger, keys: keys, log: s.log,
 		proofs:    make(map[griefing.Outpoint]griefing.InventoryProof),
 		grants:    make(map[[32]byte]*liftGrant),
 		lifts:     make(map[liftKey]*liftGrant),
-		completed: make(map[[32]byte]completion),
+		completed: make(map[[32]byte]*completion),
 	}
+	if err := a.load(p, s.now().Unix()); err != nil {
+		return fmt.Errorf("lift state %s: %w", policy.StatePath, err)
+	}
+	// Writing it now finds an unusable path before any lift depends on it.
+	if err := a.save(p); err != nil {
+		return err
+	}
+	p.admission = a
 	s.sessions.SetAdmit(s.openAdmittedLift)
 	return nil
 }
@@ -233,12 +259,14 @@ func (s *Server) registerLiftAdmission(mux *http.ServeMux) {
 }
 
 // update takes over a new view. The caller holds p.mu and has set p.height and
-// pruned p.locks at that height.
-func (a *liftAdmission) update(p *perpRelay, view *admissionState, now int64) {
+// pruned p.locks at that height. On an error the view is in use, but the state
+// file is behind until the next save.
+func (a *liftAdmission) update(p *perpRelay, view *admissionState, now int64) error {
 	if a == nil {
-		return
+		return nil
 	}
 	a.view = view
+	changed := a.unsaved
 	if view != nil {
 		for _, c := range view.closures {
 			// Closures stay in the view, so most of them were released before.
@@ -248,7 +276,7 @@ func (a *liftAdmission) update(p *perpRelay, view *admissionState, now int64) {
 			delete(p.notices, c.Terms.Bitcoin)
 			digest := c.Terms.Digest()
 			if g := a.grants[digest]; g != nil && c.Paid {
-				a.completed[digest] = completion{now, a.tier(g.priceSat), g.owner}
+				a.completed[digest] = &completion{at: now, tier: a.tier(g.evidence.PriceSat), owner: g.evidence.OwnerScript}
 			}
 		}
 		for out, proof := range a.proofs {
@@ -258,18 +286,24 @@ func (a *liftAdmission) update(p *perpRelay, view *admissionState, now int64) {
 		}
 	}
 	for digest, g := range a.grants {
-		if n, ok := p.notices[g.terms.Bitcoin]; !ok || n.LockTerms != g.terms {
+		if n, ok := p.notices[g.notice.Bitcoin]; !ok || n.LockTerms != g.notice.LockTerms {
 			delete(a.grants, digest)
 			delete(a.lifts, g.key)
+			changed = true
 		}
 	}
 	for digest, c := range a.completed {
 		if c.at/a.policy.Tokens.EpochSeconds != now/a.policy.Tokens.EpochSeconds {
 			delete(a.completed, digest)
+			changed = true
 		}
 	}
 	// On ErrClock the serials are only kept for longer.
 	_ = a.ledger.Prune(now)
+	if changed {
+		return a.save(p)
+	}
+	return nil
 }
 
 // tier is the bucket of a price, or zero above the last one.
@@ -309,7 +343,7 @@ func addSaturating(a, b uint64) uint64 {
 func (a *liftAdmission) quote(g *liftGrant) (griefing.Quote, error) {
 	var inventory, unpaid uint64
 	for _, proof := range a.proofs {
-		if proof.Maker == g.terms.Maker && proof.Asset == g.asset {
+		if proof.Maker == g.notice.Maker && proof.Asset == g.asset {
 			inventory = addSaturating(inventory, proof.Amount)
 		}
 	}
@@ -317,7 +351,7 @@ func (a *liftAdmission) quote(g *liftGrant) (griefing.Quote, error) {
 		return griefing.Quote{}, griefing.ErrInventory
 	}
 	for _, o := range a.grants {
-		if o != g && o.terms.Maker == g.terms.Maker && o.asset == g.asset {
+		if o != g && o.notice.Maker == g.notice.Maker && o.asset == g.asset {
 			unpaid = addSaturating(unpaid, o.key.amount)
 		}
 	}
@@ -330,8 +364,8 @@ func (a *liftAdmission) quote(g *liftGrant) (griefing.Quote, error) {
 // evaluate runs every check that depends on the current view, for a new
 // admission and again when the lift opens. The caller holds p.mu.
 func (a *liftAdmission) evaluate(p *perpRelay, g *liftGrant, now int64) (griefing.Quote, error) {
-	n, ok := p.notices[g.terms.Bitcoin]
-	if !ok || n.LockTerms != g.terms {
+	n, ok := p.notices[g.notice.Bitcoin]
+	if !ok || n.LockTerms != g.notice.LockTerms {
 		return griefing.Quote{}, griefing.ErrNotice
 	}
 	quote, err := a.quote(g)
@@ -343,7 +377,7 @@ func (a *liftAdmission) evaluate(p *perpRelay, g *liftGrant, now int64) (griefin
 	if err != nil {
 		return quote, err
 	}
-	e := p.evidence[g.terms.Bitcoin]
+	e := p.evidence[g.notice.Bitcoin]
 	e.Surge = e.Surge || quote.Surge
 	if err := current.Register(n, e, p.height); err != nil {
 		return quote, err
@@ -351,7 +385,7 @@ func (a *liftAdmission) evaluate(p *perpRelay, g *liftGrant, now int64) (griefin
 	// The view may list this lock among the open ones. It does not bar itself.
 	// Locks admitted here restrict descendants of their coins as well.
 	var restrictions []griefing.Restriction
-	open := map[griefing.Outpoint]bool{g.terms.Bitcoin: true}
+	open := map[griefing.Outpoint]bool{g.notice.Bitcoin: true}
 	for _, r := range a.view.restrictions {
 		if r.CancelTime == 0 {
 			if open[r.Outpoint] {
@@ -362,15 +396,15 @@ func (a *liftAdmission) evaluate(p *perpRelay, g *liftGrant, now int64) (griefin
 		restrictions = append(restrictions, r)
 	}
 	for _, o := range a.grants {
-		if !open[o.terms.Bitcoin] {
-			restrictions = append(restrictions, griefing.Restriction{Outpoint: o.terms.Bitcoin, Height: o.anchor})
+		if !open[o.notice.Bitcoin] {
+			restrictions = append(restrictions, griefing.Restriction{Outpoint: o.notice.Bitcoin, Height: o.evidence.Anchor})
 		}
 	}
 	set, err := griefing.NewTraceSet(restrictions, now)
 	if err != nil {
 		return quote, err
 	}
-	if d := set.Check(g.terms.Bitcoin, e.Created, a.view.graph, e.Surge); !d.Accepted {
+	if d := set.Check(g.notice.Bitcoin, e.Created, a.view.graph, e.Surge); !d.Accepted {
 		return quote, fmt.Errorf("%w: %s", errAncestry, d.Reason)
 	}
 	return quote, nil
@@ -412,6 +446,20 @@ func admissionDigest(genesis, lock [32]byte, r *admissionRequest) [32]byte {
 	return sha256.Sum256(binary.LittleEndian.AppendUint64(b, r.TakeAmount))
 }
 
+// checkTake applies the offer's own size limits, as seqob-maker does. Both are
+// relative to base_amount: an offer without allow_partial is taken whole.
+func checkTake(o *seqobv1.Offer, take uint64) error {
+	if take < o.GetMinFill() || !o.GetAllowPartial() && take != o.GetBaseAmount() {
+		return errTake
+	}
+	return nil
+}
+
+// fundingSats is the least bitcoin price of a take, computed as the maker does.
+func fundingSats(o *seqobv1.Offer, take uint64) uint64 {
+	return client.ProportionalBtc(o.GetWantAmount(), take, o.GetBaseAmount())
+}
+
 func (s *Server) admitLift(r *admissionRequest) (griefing.Quote, error) {
 	var none griefing.Quote
 	entry, ok := s.store.Get(offerstore.Key{MakerPubkey: r.MakerPubkey, OfferID: r.OfferID})
@@ -421,6 +469,18 @@ func (s *Server) admitLift(r *admissionRequest) (griefing.Quote, error) {
 	o := entry.Offer
 	if !paysBitcoin(o) {
 		return none, errNotGated
+	}
+	if err := checkTake(o, r.TakeAmount); err != nil {
+		return none, err
+	}
+	// The maker derives the session cipher from this key (NewMakerCrypterFromLift).
+	if _, err := btcec.ParsePubKey(r.TakerSessionPubkey); err != nil ||
+		len(r.TakerSessionPubkey) != btcec.PubKeyBytesLenCompressed {
+		return none, errSessionKey
+	}
+	offerHash, err := offer.OfferHash(o)
+	if err != nil {
+		return none, err
 	}
 	asset, err := hex.DecodeString(o.GetPair().GetBaseAsset())
 	maker, makerErr := hex.DecodeString(r.MakerPubkey)
@@ -442,9 +502,8 @@ func (s *Server) admitLift(r *admissionRequest) (griefing.Quote, error) {
 	}
 	lock, e := n.Digest(), p.evidence[r.Bitcoin]
 	g := &liftGrant{
-		key:   liftKey{r.OfferID, r.MakerPubkey, string(r.TakerSessionPubkey), r.TakeAmount},
-		terms: n.LockTerms, asset: [32]byte(asset), anchor: e.Anchor, priceSat: e.PriceSat,
-		owner: bytes.Clone(e.OwnerScript),
+		key:       liftKey{r.OfferID, r.MakerPubkey, string(r.TakerSessionPubkey), r.TakeAmount},
+		offerHash: offerHash, asset: [32]byte(asset), notice: n, evidence: e, height: p.height,
 	}
 	if !verifyBIP322(e.OwnerScript, admissionDigest(p.genesis, lock, r), r.Signature) {
 		return none, griefing.ErrSignature
@@ -452,7 +511,7 @@ func (s *Server) admitLift(r *admissionRequest) (griefing.Quote, error) {
 	if a.grants[lock] != nil || a.lifts[g.key] != nil {
 		return none, errAdmitted
 	}
-	if e.PriceSat < client.ProportionalBtc(o.GetWantAmount(), r.TakeAmount, o.GetBaseAmount()) {
+	if e.PriceSat < fundingSats(o, r.TakeAmount) {
 		return none, griefing.ErrFunding
 	}
 	quote, err := a.evaluate(p, g, now)
@@ -460,15 +519,26 @@ func (s *Server) admitLift(r *admissionRequest) (griefing.Quote, error) {
 		return none, err
 	}
 	// Last, so that no other refusal costs the taker its token.
+	var before *griefing.LedgerState
 	if quote.TokenRequired {
 		if r.Token == nil {
 			return none, errTokenNeeded
 		}
+		ledger := a.ledger.Snapshot()
+		before = &ledger
 		if err := a.ledger.Redeem(*r.Token, a.tier(e.PriceSat), now); err != nil {
 			return none, err
 		}
 	}
 	a.grants[lock], a.lifts[g.key] = g, g
+	if err := a.save(p); err != nil {
+		delete(a.grants, lock)
+		delete(a.lifts, g.key)
+		if before != nil {
+			err = errors.Join(err, a.ledger.Restore(*before))
+		}
+		return none, err
+	}
 	return quote, nil
 }
 
@@ -478,8 +548,13 @@ func (s *Server) openAdmittedLift(req session.OpenReq) error {
 	if !ok {
 		return errNoOffer
 	}
-	if !paysBitcoin(entry.Offer) {
+	o := entry.Offer
+	if !paysBitcoin(o) {
 		return nil
+	}
+	offerHash, err := offer.OfferHash(o)
+	if err != nil {
+		return err
 	}
 	p := &s.relay
 	p.mu.Lock()
@@ -495,24 +570,41 @@ func (s *Server) openAdmittedLift(req session.OpenReq) error {
 	if g.opened {
 		return errAdmitted
 	}
+	// The maker may have replaced the offer under the same ID.
+	if offerHash != g.offerHash {
+		return errOfferChanged
+	}
+	if err := checkTake(o, g.key.amount); err != nil {
+		return err
+	}
 	if _, err := a.evaluate(p, g, now); err != nil {
 		return err
 	}
+	if p.evidence[g.notice.Bitcoin].PriceSat < fundingSats(o, g.key.amount) {
+		return griefing.ErrFunding
+	}
 	g.opened = true
+	if err := a.save(p); err != nil {
+		g.opened = false
+		return err
+	}
 	return nil
 }
 
 func admissionError(w http.ResponseWriter, err error) {
 	code := http.StatusForbidden
 	switch {
-	case errors.Is(err, errViewUnavailable), errors.Is(err, griefing.ErrClock):
+	case errors.Is(err, errViewUnavailable), errors.Is(err, griefing.ErrClock), errors.Is(err, errLiftState):
 		code = http.StatusServiceUnavailable
+	case errors.Is(err, errSigning):
+		code = http.StatusInternalServerError
 	case errors.Is(err, errNoOffer):
 		code = http.StatusNotFound
-	case errors.Is(err, errNotGated), errors.Is(err, errBlinded):
+	case errors.Is(err, errNotGated), errors.Is(err, errBlinded),
+		errors.Is(err, errTake), errors.Is(err, errSessionKey):
 		code = http.StatusBadRequest
 	case errors.Is(err, errAdmitted), errors.Is(err, griefing.ErrReplay),
-		errors.Is(err, griefing.ErrCompletion), errors.Is(err, errTokenClass):
+		errors.Is(err, griefing.ErrCompletion), errors.Is(err, errTokenClass), errors.Is(err, errInFlight):
 		code = http.StatusConflict
 	case errors.Is(err, griefing.ErrCapacity), errors.Is(err, griefing.ErrQuota):
 		code = http.StatusTooManyRequests
@@ -608,7 +700,9 @@ func tokenDigest(genesis [32]byte, r *tokenRequest) [32]byte {
 	return sha256.Sum256(append(b, r.Blinded...))
 }
 
-// issueToken spends the completion of a paid lock on one blind signature.
+// issueToken spends the completion of a paid lock on one blind signature. The
+// completion is only reserved while the key is used, so a failure leaves it to be
+// tried again.
 func (s *Server) issueToken(r *tokenRequest) ([]byte, error) {
 	p := &s.relay
 	now := s.now().Unix()
@@ -617,7 +711,7 @@ func (s *Server) issueToken(r *tokenRequest) ([]byte, error) {
 	if r.Class.Tier == 0 || r.Class.Tier > uint64(len(a.policy.TierSats)) || r.Class != a.keys.class(r.Class.Tier, now) {
 		return nil, errTokenClass
 	}
-	key, err := a.keys.get(r.Class, now)
+	key, err := s.tokenKey(r.Class, now)
 	if err != nil {
 		return nil, err
 	}
@@ -625,31 +719,86 @@ func (s *Server) issueToken(r *tokenRequest) ([]byte, error) {
 	if len(r.Blinded) != key.Size() || blinded.Sign() == 0 || blinded.Cmp(key.N) >= 0 {
 		return nil, errBlinded
 	}
-	if err := p.creditToken(r, now); err != nil {
+	c, err := p.reserveCompletion(r)
+	if err != nil {
 		return nil, err
 	}
-	return blindSign(key, blinded)
+	defer p.releaseCompletion(c)
+	sig, err := blindSign(key, blinded)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errSigning, err)
+	}
+	if err := s.creditToken(r, c); err != nil {
+		return nil, err
+	}
+	return sig, nil
 }
 
-func (p *perpRelay) creditToken(r *tokenRequest, now int64) error {
+func (p *perpRelay) reserveCompletion(r *tokenRequest) (*completion, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	a := p.admission
-	c, ok := a.completed[r.Lock]
-	if !ok {
-		return griefing.ErrCompletion
+	c := p.admission.completed[r.Lock]
+	if c == nil {
+		return nil, griefing.ErrCompletion
 	}
 	if !verifyBIP322(c.owner, tokenDigest(p.genesis, r), r.Signature) {
-		return griefing.ErrSignature
+		return nil, griefing.ErrSignature
 	}
 	if c.tier != r.Class.Tier {
+		return nil, errTokenClass
+	}
+	if c.signing {
+		return nil, errInFlight
+	}
+	c.signing = true
+	return c, nil
+}
+
+func (p *perpRelay) releaseCompletion(c *completion) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c.signing = false
+}
+
+// creditToken commits a signed token. Key generation and signing take time, so the
+// class and the completion may have expired since the request came in.
+func (s *Server) creditToken(r *tokenRequest, c *completion) error {
+	p := &s.relay
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	a, now := p.admission, s.now().Unix()
+	if r.Class != a.keys.class(r.Class.Tier, now) {
 		return errTokenClass
 	}
+	if a.completed[r.Lock] != c {
+		return griefing.ErrCompletion
+	}
+	before := a.ledger.Snapshot()
 	if _, err := a.ledger.Issue(r.Lock, c.at, c.tier, now); err != nil {
 		return err
 	}
 	delete(a.completed, r.Lock)
+	if err := a.save(p); err != nil {
+		a.completed[r.Lock] = c
+		return errors.Join(err, a.ledger.Restore(before))
+	}
 	return nil
+}
+
+// tokenKey returns the key of a current class once the state file has it, so that
+// no token is blinded for a key that a restart would lose.
+func (s *Server) tokenKey(class griefing.TokenClass, now int64) (*rsa.PrivateKey, error) {
+	p := &s.relay
+	key, saved, err := p.admission.keys.get(class, now)
+	if err != nil || saved {
+		return key, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.admission.save(p); err != nil {
+		return nil, err
+	}
+	return key, nil
 }
 
 func (s *Server) handleSurgeTokens(w http.ResponseWriter, r *http.Request) {
@@ -664,9 +813,13 @@ func (s *Server) handleSurgeTokens(w http.ResponseWriter, r *http.Request) {
 		keys := make([]publicKey, len(a.policy.TierSats))
 		for i, limit := range a.policy.TierSats {
 			class := a.keys.class(uint64(i+1), now)
-			key, err := a.keys.get(class, now)
+			key, err := s.tokenKey(class, now)
 			if err != nil {
-				httpErr(w, http.StatusInternalServerError, err.Error())
+				code := http.StatusInternalServerError
+				if errors.Is(err, errLiftState) {
+					code = http.StatusServiceUnavailable
+				}
+				httpErr(w, code, err.Error())
 				return
 			}
 			keys[i] = publicKey{class, limit, key.N.Bytes(), key.E}
@@ -695,18 +848,20 @@ type tokenKeys struct {
 }
 
 type tokenKey struct {
-	once sync.Once
-	mu   sync.Mutex // guards key, so that verify never waits for generation
-	key  *rsa.PrivateKey
-	err  error
+	once  sync.Once
+	mu    sync.Mutex // guards the rest, so that verify never waits for generation
+	key   *rsa.PrivateKey
+	pkcs1 []byte
+	saved bool // in the state file
+	err   error
 }
 
 func (k *tokenKeys) class(tier uint64, now int64) griefing.TokenClass {
 	return griefing.TokenClass{Epoch: now / k.policy.EpochSeconds, Window: now / k.policy.WindowSeconds, Tier: tier}
 }
 
-// get returns the key of a current class.
-func (k *tokenKeys) get(class griefing.TokenClass, now int64) (*rsa.PrivateKey, error) {
+// get returns the key of a current class, and whether the state file has it.
+func (k *tokenKeys) get(class griefing.TokenClass, now int64) (*rsa.PrivateKey, bool, error) {
 	k.mu.Lock()
 	for c := range k.keys {
 		if now-c.Window*k.policy.WindowSeconds >= k.policy.TTLSeconds {
@@ -721,13 +876,17 @@ func (k *tokenKeys) get(class griefing.TokenClass, now int64) (*rsa.PrivateKey, 
 	k.mu.Unlock()
 	entry.once.Do(func() {
 		key, err := rsa.GenerateKey(rand.Reader, tokenKeyBits)
+		var pkcs1 []byte
+		if err == nil {
+			pkcs1 = x509.MarshalPKCS1PrivateKey(key)
+		}
 		entry.mu.Lock()
-		entry.key, entry.err = key, err
+		entry.key, entry.pkcs1, entry.err = key, pkcs1, err
 		entry.mu.Unlock()
 	})
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
-	return entry.key, entry.err
+	return entry.key, entry.saved, entry.err
 }
 
 // verify is the ledger's griefing.BlindVerifier. The message is the serial hash.

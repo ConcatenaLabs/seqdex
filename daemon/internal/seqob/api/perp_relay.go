@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -232,11 +233,19 @@ func (s *Server) SetRelayView(v RelayView) error {
 		}
 		feeds[id] = feed
 	}
-	admission, err := parseAdmissionView(v.Admission, int64(now))
-	if err != nil {
-		return err
-	}
 	p := &s.relay
+	p.mu.RLock()
+	gated, first := p.admission != nil, p.expires == 0
+	p.mu.RUnlock()
+	var admission *admissionState
+	if gated {
+		if first && v.Admission == nil {
+			return fmt.Errorf("%w: lift admission needs it in the first relay view", errAdmissionView)
+		}
+		if admission, err = parseAdmissionView(v.Admission, int64(now)); err != nil {
+			return err
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.init(genesis); err != nil {
@@ -251,11 +260,10 @@ func (s *Server) SetRelayView(v RelayView) error {
 		}
 	}
 	p.height, p.evidence, p.expires = v.Height, evidence, v.ExpiresAt
-	p.admission.update(p, admission, int64(now))
 	p.oracle = perpmath.Oracle{Feeds: feeds}
 	p.book.ApplyFeeds(p.oracle, now)
 	p.book.Prune(now)
-	return nil
+	return p.admission.update(p, admission, int64(now))
 }
 
 func (s *Server) registerPerpRelay(mux *http.ServeMux) {

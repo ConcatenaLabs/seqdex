@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -72,6 +73,7 @@ func bip322Sign(t *testing.T, k *btcec.PrivateKey, digest [32]byte) []byte {
 // admissionEnv is a relay with lift admission, one maker and its offer.
 type admissionEnv struct {
 	t      *testing.T
+	policy LiftPolicy
 	s      *Server
 	h      http.Handler
 	view   RelayView
@@ -89,7 +91,8 @@ type taker struct {
 
 func newAdmissionEnv(t *testing.T) *admissionEnv {
 	t.Helper()
-	e := &admissionEnv{t: t, maker: key(t), view: relayView(), now: relayTime}
+	e := &admissionEnv{t: t, policy: liftPolicy(), maker: key(t), view: relayView(), now: relayTime}
+	e.policy.StatePath = filepath.Join(t.TempDir(), "lift-state.json")
 	e.view.ExpiresAt = relayTime + 86400
 	block := [32]byte{0xb1}
 	asset := [32]byte{1, 2, 3}
@@ -116,12 +119,18 @@ func newAdmissionEnv(t *testing.T) *admissionEnv {
 		t.Fatal(err)
 	}
 
-	e.s = relayServer(t, nil)
-	e.s.nowFn = func() time.Time { return time.Unix(e.now, 0) }
-	if err := e.s.SetLiftPolicy(liftPolicy()); err != nil {
+	if err := e.boot(); err != nil {
 		t.Fatal(err)
 	}
 	return e
+}
+
+// boot makes a new server on the same policy and state file, as a restart does.
+func (e *admissionEnv) boot() error {
+	e.h = nil
+	e.s = relayServer(e.t, nil)
+	e.s.nowFn = func() time.Time { return time.Unix(e.now, 0) }
+	return e.s.SetLiftPolicy(e.policy)
 }
 
 // start rests the offer, sets the view and posts the inventory proofs.
@@ -611,7 +620,9 @@ func TestLiftAdmissionTokenReplay(t *testing.T) {
 func TestLiftAdmissionDisabled(t *testing.T) {
 	e := newAdmissionEnv(t)
 	b := e.taker(1, lot*satsPerAtom)
-	e.s = relayServer(t, &e.view) // a view with admission data and no policy
+	// Without a policy the admission data is not read, so a bad one does no harm.
+	e.view.Admission.Coins = append(e.view.Admission.Coins, e.view.Admission.Coins[0])
+	e.s = relayServer(t, &e.view)
 	e.h = e.s.Handler()
 	if _, err := e.s.store.Submit(e.offer); err != nil {
 		t.Fatal(err)
@@ -636,6 +647,15 @@ func TestLiftAdmissionFailsClosed(t *testing.T) {
 		t.Fatalf("lift without a view: %v", err)
 	}
 	data := e.view.Admission
+	for _, bad := range []*AdmissionView{nil, {}} {
+		e.view.Admission = bad
+		if err := e.s.SetRelayView(e.view); !errors.Is(err, errAdmissionView) {
+			t.Fatalf("first view with admission %v: %v", bad, err)
+		}
+	}
+	// A later view may lose its admission data. Lifts are then refused.
+	e.view.Admission = data
+	e.refresh()
 	e.view.Admission = nil
 	e.refresh()
 	e.refused("POST", admissionURL, e.request(b, lot), 503, errViewUnavailable)
