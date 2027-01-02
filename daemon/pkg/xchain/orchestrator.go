@@ -68,9 +68,8 @@ type Swap struct {
 	// Settable via SetVerifyNotSeenWait.
 	verifyNotSeenWait time.Duration
 
-	// spends remembers the raw spend built per (outpoint, kind), so a retry after a
-	// broadcast whose reply was lost re-sends the SAME transaction instead of a new
-	// one to a fresh address that the node would reject as a conflict.
+	// spends caches the destination and raw transaction per (outpoint, kind)
+	// so retries after a lost broadcast reply resend the same transaction.
 	spends spendCache
 }
 

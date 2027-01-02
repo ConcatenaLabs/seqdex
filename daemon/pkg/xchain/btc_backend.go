@@ -49,13 +49,13 @@ type btcBackend interface {
 	) (*VerifiedBTCLeg, error)
 
 	// ClaimBTCLeg spends the HTLC via the redeem/IF branch (revealing the
-	// preimage) to a fresh maker address, broadcasts it, and returns the txid.
+	// preimage) to the maker's address for this claim and returns the broadcast txid.
 	ClaimBTCLeg(leg *LegLock, claimKey *Key, fee uint64) (string, error)
 
-	// RefundBTCLeg spends the HTLC via the refund/ELSE (CLTV) branch back to a
-	// fresh maker address at the given nLockTime, broadcasts it, and returns the
-	// txid. Used by the REVERSE (asset->BTC) maker — which funds the BTC leg — to
-	// reclaim it after btcLocktime if the taker never funds/claims the SEQ leg.
+	// RefundBTCLeg spends the HTLC via the refund/ELSE (CLTV) branch to the
+	// maker's address for this refund at the given nLockTime and returns the
+	// broadcast txid. The reverse (asset->BTC) maker uses it to reclaim the BTC
+	// leg after btcLocktime if the taker never funds/claims the SEQ leg.
 	RefundBTCLeg(leg *LegLock, refundKey *Key, nLockTime uint32, fee uint64) (string, error)
 }
 

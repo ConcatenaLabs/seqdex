@@ -69,23 +69,27 @@ func (rpc *RPC) spendAddress(label string) (string, error) {
 	if err == nil && entries == nil {
 		return "", fmt.Errorf("invalid getaddressesbylabel response for %s", label)
 	}
-	if len(entries) > 1 {
-		return "", fmt.Errorf("multiple destinations for %s", label)
-	}
-	for addr := range entries {
+	// Concurrent allocations can share a label. Pick the smallest owned
+	// address so every process seeing the same entries agrees.
+	var addr string
+	for candidate := range entries {
 		// Wallet labels can also refer to external address-book entries.
 		var info struct {
 			IsMine bool `json:"ismine"`
 		}
-		if err := rpc.Call(&info, "getaddressinfo", addr); err != nil {
+		if err := rpc.Call(&info, "getaddressinfo", candidate); err != nil {
 			return "", err
 		}
-		if !info.IsMine || addr == "" {
+		if info.IsMine && candidate != "" && (addr == "" || candidate < addr) {
+			addr = candidate
+		}
+	}
+	if len(entries) > 0 {
+		if addr == "" {
 			return "", fmt.Errorf("wallet does not own destination for %s", label)
 		}
 		return addr, nil
 	}
-	var addr string
 	if err := rpc.Call(&addr, "getnewaddress", label); err != nil {
 		return "", err
 	}

@@ -729,6 +729,7 @@ func newFakeBuyerBTC(t *testing.T) (*fakeBuyerBTCRPC, *xchain.BitcoinChain) {
 	f.knownWalletTxs[f.fundingInTxid] = true
 	f.utxos[fmt.Sprintf("%s:%d", f.fundingInTxid, f.fundingInVout)] = map[string]interface{}{"confirmations": 10, "value": json.Number("0.01000000")}
 
+	labels := make(map[string]string)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ID     interface{}       `json:"id"`
@@ -811,9 +812,24 @@ func newFakeBuyerBTC(t *testing.T) (*fakeBuyerBTCRPC, *xchain.BitcoinChain) {
 			var rawHex string
 			_ = json.Unmarshal(req.Params[0], &rawHex)
 			reply(map[string]interface{}{"hex": rawHex, "complete": true}, 0, "")
+		case "getaddressesbylabel":
+			var label string
+			_ = json.Unmarshal(req.Params[0], &label)
+			if addr, ok := labels[label]; ok {
+				reply(map[string]any{addr: map[string]string{"purpose": "receive"}}, 0, "")
+			} else {
+				reply(nil, -11, "No addresses with label")
+			}
 		case "getnewaddress":
 			addr, _ := btcutil.NewAddressWitnessPubKeyHash(bytes.Repeat([]byte{0x11}, 20), params)
+			if len(req.Params) > 0 {
+				var label string
+				_ = json.Unmarshal(req.Params[0], &label)
+				labels[label] = addr.EncodeAddress()
+			}
 			reply(addr.EncodeAddress(), 0, "")
+		case "getaddressinfo":
+			reply(map[string]bool{"ismine": true}, 0, "")
 		case "sendrawtransaction":
 			f.broadcastCnt++
 			var rawHex string

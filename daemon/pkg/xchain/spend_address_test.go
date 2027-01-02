@@ -296,6 +296,45 @@ func TestConcurrentSpendAddressRecovery(t *testing.T) {
 	}
 }
 
+func TestSpendAddressMultipleDestinations(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string
+			Params []string
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		var result any
+		switch req.Method {
+		case "getaddressesbylabel":
+			entries := map[string]struct{}{"a-external": {}, "b-external": {}}
+			if req.Params[0] == "mixed" {
+				entries["d-owned"] = struct{}{}
+				entries["c-owned"] = struct{}{}
+			}
+			result = entries
+		case "getaddressinfo":
+			result = map[string]bool{"ismine": strings.HasSuffix(req.Params[0], "-owned")}
+		default:
+			t.Errorf("unexpected RPC %s", req.Method)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": result})
+	}))
+	defer srv.Close()
+
+	rpc := &RPC{url: srv.URL, http: srv.Client()}
+	for range 10 {
+		if addr, err := rpc.spendAddress("mixed"); err != nil || addr != "c-owned" {
+			t.Fatalf("got %q, err=%v, want c-owned", addr, err)
+		}
+	}
+	if addr, err := rpc.spendAddress("external"); err == nil || addr != "" {
+		t.Fatalf("expected rejection of external addresses, got %q, err=%v", addr, err)
+	}
+}
+
 func TestSpendAddressRecoveryErrors(t *testing.T) {
 	var mu sync.Mutex
 	var allocations int
