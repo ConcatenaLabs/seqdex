@@ -67,6 +67,18 @@ func (c Coin) verify(o Opening) error {
 	return nil
 }
 
+// generator returns the asset generator of a wallet-resolved coin, which is
+// H_0 for a fully explicit coin.
+func (c Coin) generator() (Point, error) {
+	if c.explicit() {
+		return Generator(c.Asset)
+	}
+	if _, err := parse(c.AssetGenerator); err != nil {
+		return Point{}, err
+	}
+	return c.AssetGenerator, nil
+}
+
 // valuePoint returns the value commitment of a wallet-resolved coin,
 // including the implicit v*H_0 for a fully explicit coin.
 func (c Coin) valuePoint() (btcec.JacobianPoint, error) {

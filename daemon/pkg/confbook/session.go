@@ -111,6 +111,7 @@ type Session struct {
 	taker       []uint32
 	plans       []Payment
 	inputSum    btcec.JacobianPoint
+	generators  map[Point]bool
 	accepted    SwapAccept
 	signedAt    time.Time
 }
@@ -146,7 +147,8 @@ func NewSession(q Quote, r SwapRequest) (*Session, error) {
 	if err := r.checkQuote(q); err != nil {
 		return nil, err
 	}
-	s := &Session{state: Requested, genesis: q.Genesis, maker: r.MakerReceive, burn: r.BurnVout}
+	s := &Session{state: Requested, genesis: q.Genesis, maker: r.MakerReceive, burn: r.BurnVout,
+		generators: make(map[Point]bool)}
 	balances := make(map[AssetID]uint64)
 	seen := make(map[OutPoint]bool)
 	for i, in := range r.Inputs {
@@ -169,6 +171,11 @@ func NewSession(q Quote, r SwapRequest) (*Session, error) {
 			return nil, err
 		}
 		btcec.AddNonConst(&s.inputSum, &value, &s.inputSum)
+		g, err := in.Coin.generator()
+		if err != nil {
+			return nil, err
+		}
+		s.generators[g] = true
 		s.inputs = append(s.inputs, in.Previous)
 		if in.Taker {
 			s.taker = append(s.taker, uint32(i))
@@ -273,6 +280,12 @@ func (s *Session) Accept(a SwapAccept) error {
 	}
 	if err := independent(a.Outputs[s.maker].Coin, a.Outputs[s.burn].Coin); err != nil {
 		return err
+	}
+	// A surjection proof needs a generator other than those of the inputs.
+	for _, out := range a.Outputs {
+		if !out.explicit() && s.generators[out.AssetGenerator] {
+			return ErrBlinder
+		}
 	}
 	if !sum.Z.IsZero() {
 		return ErrBalance

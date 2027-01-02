@@ -129,8 +129,22 @@ func (t PayLockTerms) checkEntry(e LadderEntry, recipient, escrow []byte) (uint6
 	if len(out) != 4 && len(out) != 5 {
 		return 0, ErrOutputs
 	}
+	// A surjection proof needs a generator other than those of the inputs.
+	creditGen, err := credit.generator()
+	if err != nil {
+		return 0, err
+	}
+	generators := map[Point]bool{t.Lock.AssetGenerator: true, creditGen: true}
+	// Funding that is not explicit is rejected with the fee checks below.
+	if in[2].explicit() {
+		fundingGen, err := in[2].Coin.generator()
+		if err != nil {
+			return 0, ErrFee
+		}
+		generators[fundingGen] = true
+	}
 	if out[0].Amount != t.Lock.Amount || !out[0].confidential() || !validNonce(out[0].Nonce) ||
-		!bytes.Equal(out[0].Script, recipient) || out[0].AssetGenerator == t.Lock.AssetGenerator {
+		!bytes.Equal(out[0].Script, recipient) || generators[out[0].AssetGenerator] {
 		return 0, ErrReblind
 	}
 	if out[1].Coin != credit || !null(out[1].Nonce) || !bytes.Equal(out[1].Script, escrow) {
@@ -141,9 +155,8 @@ func (t PayLockTerms) checkEntry(e LadderEntry, recipient, escrow []byte) (uint6
 	if carrier.Asset != t.Lock.Asset && carrier.Asset != credit.Asset && carrier.Asset != in[2].Asset {
 		return 0, ErrCarrier
 	}
-	// A surjection proof needs a fresh carrier generator even at zero value.
 	if carrier.Supervised || carrier.Value != 0 || !carrier.confidential() ||
-		carrier.AssetGenerator == t.Lock.AssetGenerator || !IsDataFreeBurn(carrier.Script, carrier.Nonce) {
+		generators[carrier.AssetGenerator] || !IsDataFreeBurn(carrier.Script, carrier.Nonce) {
 		return 0, ErrCarrier
 	}
 	if e.ReceiptOpening == nil || out[0].verify(*e.ReceiptOpening) != nil ||

@@ -3,6 +3,7 @@ package confbook
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -121,6 +122,12 @@ func swap(t *testing.T) (*Session, SwapAccept, map[uint32]Opening) {
 	check(t, err, nil)
 	local := make([]Opening, len(r.Outputs))
 	check(t, BlindLast(q, r, local), nil)
+	a, taker := accept(t, s, r, local)
+	return s, a, taker
+}
+
+func accept(t *testing.T, s *Session, r SwapRequest, local []Opening) (SwapAccept, map[uint32]Opening) {
+	t.Helper()
 	a := SwapAccept{Version: 2}
 	for _, in := range r.Inputs {
 		a.Inputs = append(a.Inputs, in.Previous)
@@ -146,7 +153,7 @@ func swap(t *testing.T) (*Session, SwapAccept, map[uint32]Opening) {
 	check(t, err, nil)
 	a.Proof, err = MarshalProof(proof)
 	check(t, err, nil)
-	return s, a, taker
+	return a, taker
 }
 
 func TestExplicitTakerInput(t *testing.T) {
@@ -240,6 +247,53 @@ func TestAcceptRejections(t *testing.T) {
 			if s.State() != Requested {
 				t.Fatal("transitioned after rejection")
 			}
+		})
+	}
+}
+
+func TestReusedInputGenerator(t *testing.T) {
+	q, r := request(t)
+	honest := make([]Opening, len(r.Outputs))
+	check(t, BlindLast(q, r, honest), nil)
+	// The taker sees only the commitments of the maker's input.
+	view := r
+	view.Inputs = append([]SwapInput(nil), r.Inputs...)
+	view.Inputs[1].Opening = nil
+	for _, tc := range []struct {
+		out  int
+		s    byte
+		want error
+	}{
+		// The taker receipt against the explicit input of its asset.
+		{1, 0, ErrBlinder},
+		// The others against the blinded inputs of their assets.
+		{0, 1, ErrBlinder}, {0, 3, ErrBlinder},
+		{2, 2, ErrBlinder},
+		{3, 2, ErrBlinder},
+		{4, 1, ErrBlinder}, {4, 3, ErrBlinder},
+		{0, 40, nil}, {1, 40, nil}, {2, 40, nil}, {3, 40, nil}, {4, 40, nil},
+	} {
+		t.Run(fmt.Sprintf("output %d blinder %d", tc.out, tc.s), func(t *testing.T) {
+			// Move the value blinder so that the commitments still balance.
+			v := r.Outputs[tc.out].Value
+			o := Opening{S: scalar(tc.s)}
+			rest, used := honest[tc.out].contribution(v), o.contribution(v)
+			rest.Add(used.Negate())
+			rest.PutBytes(&o.R)
+			local := append([]Opening(nil), honest...)
+			local[tc.out] = o
+
+			s, err := NewSession(q, view)
+			check(t, err, nil)
+			a, taker := accept(t, s, r, local)
+			check(t, s.Accept(a), tc.want)
+			if tc.want != nil {
+				if s.State() != Requested {
+					t.Fatal("transitioned after rejection")
+				}
+				return
+			}
+			check(t, s.TakerSign(time.Time{}, taker, func(SwapAccept, []uint32) error { return nil }), nil)
 		})
 	}
 }
