@@ -44,6 +44,7 @@ type chainGuard struct {
 	contiguous   uint64
 	previousHold string
 	blocked      error
+	reorgErr     error
 	hold         string
 }
 
@@ -201,29 +202,21 @@ func (g *chainGuard) eventLocked(ev perprelay.L1Event) (bool, error) {
 		return false, err
 	}
 	n := uint64(len(h.events))
-	if ev.Hop < n {
-		prev := h.events[ev.Hop]
-		if prev == ev {
-			return false, nil
-		}
-		// A reorg can replace a winning exit with a stale one. Keep the
-		// accepted history intact and block publication, but let the
-		// daemon challenge a lower, well-formed replacement at this hop.
-		init := ev.Hop == 0 && (ev.Kind == perprelay.InitiateExit || ev.Kind == perprelay.InitiateLiquidation)
-		challenge := ev.Hop > 0 && ev.Kind == perprelay.ChallengeHigherState && ev.StateSeq > h.events[ev.Hop-1].StateSeq
-		return ev.StateSeq < prev.StateSeq && (init || challenge), perprelay.ErrEvent
+	if ev.Hop < n && h.events[ev.Hop] == ev {
+		return false, nil
 	}
-	if n == 0 {
-		if ev.Hop != 0 {
-			return false, perprelay.ErrEvent
-		}
-	} else if prev := h.events[n-1]; !perpmaker.NextSequence(prev.Hop, ev.Hop) || ev.StateSeq <= prev.StateSeq {
+	if ev.Hop > n || (ev.Hop > 0 && ev.StateSeq <= h.events[ev.Hop-1].StateSeq) {
 		return false, perprelay.ErrEvent
 	}
 	if _, err := g.tower.ObserveL1Event(ev); err != nil {
 		return false, err
 	}
-	h.events = append(h.events, ev)
+	// Keep publication blocked after a conflict, but validate and forward
+	// the replacement branch from its last common predecessor.
+	if ev.Hop < n {
+		g.reorgErr = perprelay.ErrEvent
+	}
+	h.events = append(h.events[:ev.Hop], ev)
 	return true, nil
 }
 
@@ -235,7 +228,7 @@ func (g *chainGuard) Observe(ctx context.Context) (perpmakerd.ChainView, error) 
 		err = relaymesh.ErrWrongGenesis
 	}
 	if err != nil {
-		g.blocked = err
+		g.blocked = errors.Join(err, g.reorgErr)
 		return perpmakerd.ChainView{}, err
 	}
 	for _, k := range v.Watches {
@@ -271,7 +264,7 @@ func (g *chainGuard) Observe(ctx context.Context) (perpmakerd.ChainView, error) 
 		}
 	}
 	v.Events = events
-	g.blocked = err
+	g.blocked = errors.Join(err, g.reorgErr)
 	// Keep forwarding valid contest events even when a checkpoint is bad.
 	// Snapshot returns the error to the publication loop.
 	return v, nil

@@ -92,7 +92,7 @@ func TestCheckpointGuard(t *testing.T) {
 	stale.Hop++
 	malformed := higher
 	malformed.Kind, malformed.Hop, malformed.StateSeq = perprelay.InitiateExit, 2, 2
-	for _, ev := range []perprelay.L1Event{reorg, jump, stale, malformed} {
+	for _, ev := range []perprelay.L1Event{jump, stale, malformed} {
 		if err := poll(nil, ev); !errors.Is(err, perprelay.ErrEvent) {
 			t.Fatalf("invalid contest %+v: %v", ev, err)
 		}
@@ -104,6 +104,9 @@ func TestCheckpointGuard(t *testing.T) {
 	must(t, poll([]perprelay.Checkpoint{cp(3)}))
 	if !strings.Contains(logs.String(), "seq=3 hop=2 bond_usd_cents=1000") {
 		t.Fatalf("lost stronger pending challenge: %s", logs.String())
+	}
+	if err := poll(nil, reorg); !errors.Is(err, perprelay.ErrEvent) || !strings.Contains(logs.String(), "seq=3 hop=1 bond_usd_cents=0") {
+		t.Fatalf("replacement did not lower pending hop: %v %s", err, logs.String())
 	}
 	c.ChainFile = writeJSON(t, perpmakerd.ChainView{Genesis: c.Genesis, Checkpoints: []perprelay.Checkpoint{cp(3)}})
 	if err := run(ctx, []string{"--config", writeJSON(t, c), "--once"}, io.Discard); !errors.Is(err, perprelay.ErrStaleSeq) {
@@ -153,8 +156,80 @@ func TestGapChallenge(t *testing.T) {
 			t.Fatalf("missing challenge for local=%t: %s", local, logs.String())
 		}
 		_, err = g.Snapshot(ctx)
-		if local && !errors.Is(err, perprelay.ErrStaleSeq) || !local && err != nil {
+		if !errors.Is(err, perprelay.ErrEvent) || errors.Is(err, perprelay.ErrStaleSeq) != local {
 			t.Fatalf("publication guard for local=%t: %v", local, err)
+		}
+	}
+}
+
+type challengeRecorder []perprelay.ChallengeAction
+
+func (r *challengeRecorder) Broadcast(_ context.Context, a perprelay.ChallengeAction) error {
+	*r = append(*r, a)
+	return nil
+}
+
+func TestReorgChallenges(t *testing.T) {
+	c, maker, trader := funded(t)
+	c.RelayURL = "http://127.0.0.1:1"
+	genesis, err := relaymesh.ParseGenesis(c.Genesis)
+	must(t, err)
+	id, err := relaymesh.ParseGenesis(c.Vault.ID)
+	must(t, err)
+	c.Vault.State.Seq = 5
+	digest, err := c.Vault.State.Commitment(perpmath.Domain{Genesis: genesis, VaultID: id, Epoch: c.Vault.Epoch})
+	must(t, err)
+	c.Vault.SigT, c.Vault.SigL = sign(t, trader, digest), sign(t, maker, digest)
+	g, err := newGuard(c)
+	must(t, err)
+	var got challengeRecorder
+	d, err := perpmakerd.New(c, perpmakerd.Options{Observer: g, Feed: g, Broadcaster: &got})
+	must(t, err)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		branch   []uint64
+		wantHop  uint64 // zero means no broadcast
+		wantBond uint64
+		wantErr  error
+	}{
+		{[]uint64{2, 5}, 0, 0, nil},
+		{[]uint64{3}, 1, 0, perprelay.ErrEvent},
+		{[]uint64{3}, 0, 0, perprelay.ErrEvent},
+		{[]uint64{3, 5}, 0, 0, perprelay.ErrEvent},
+		{[]uint64{1, 2}, 2, 1000, perprelay.ErrEvent},
+		{[]uint64{1, 2}, 0, 0, perprelay.ErrEvent},
+		// Same sequence and hop as before, but on a different branch.
+		{[]uint64{0, 2}, 2, 1000, perprelay.ErrEvent},
+		{[]uint64{0, 2}, 0, 0, perprelay.ErrEvent},
+	} {
+		v := perpmakerd.ChainView{Genesis: c.Genesis}
+		for i, seq := range tc.branch {
+			kind := perprelay.ChallengeHigherState
+			if i == 0 {
+				kind = perprelay.InitiateExit
+			}
+			v.Events = append(v.Events, perprelay.L1Event{
+				Kind: kind, VaultID: id, Epoch: c.Vault.Epoch, StateSeq: seq, Hop: uint64(i),
+			})
+		}
+		g.source = perpmakerd.FileObserver(writeJSON(t, v))
+		got = nil
+		must(t, d.PollChallenges(ctx))
+		if _, err := g.Snapshot(ctx); !errors.Is(err, tc.wantErr) {
+			t.Fatalf("branch %v: got %v, want %v", tc.branch, err, tc.wantErr)
+		}
+		if tc.wantHop == 0 {
+			if len(got) != 0 {
+				t.Fatalf("unexpected challenge for %v", tc.branch)
+			}
+			continue
+		}
+		if len(got) != 1 {
+			t.Fatalf("branch %v: got %d challenges, want one", tc.branch, len(got))
+		}
+		a := got[0]
+		if a.WinningK != 5 || a.Evidence.StateDigest != digest || a.NextHop != tc.wantHop || a.RequiredBondUSDCents != tc.wantBond {
+			t.Fatalf("branch %v: got K=%d hop=%d bond=%d digest=%x", tc.branch, a.WinningK, a.NextHop, a.RequiredBondUSDCents, a.Evidence.StateDigest)
 		}
 	}
 }

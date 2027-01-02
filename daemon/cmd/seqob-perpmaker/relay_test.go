@@ -213,9 +213,12 @@ func TestLiveRelay(t *testing.T) {
 	early.Terms.A.Prev.Positions = []perpmath.Position{}
 	early.Terms.A.Prev.Aux = []perpmath.Auxiliary{}
 	early.Terms.A.Vault.Aux = []perpmath.Collateral{}
-	invoke(&result, "--cross", writeJSON(t, early))
-	if result.State != "held" || result.Checkpoint != nil {
-		t.Fatal("local A was not held before release")
+	for i := 0; i < 2; i++ {
+		result.State = ""
+		invoke(&result, "--cross", writeJSON(t, early))
+		if result.State != "held" || result.Checkpoint != nil {
+			t.Fatalf("local A was not held on attempt %d", i+1)
+		}
 	}
 	locked := req
 	locked.CompletedA = nil

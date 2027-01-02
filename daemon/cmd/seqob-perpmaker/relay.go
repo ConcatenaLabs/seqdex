@@ -54,6 +54,10 @@ func readRequest(path string, dst any) error {
 		return err
 	}
 	defer f.Close()
+	return decodeRequest(f, dst)
+}
+
+func decodeRequest(f io.Reader, dst any) error {
 	const limit = 1 << 20
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {

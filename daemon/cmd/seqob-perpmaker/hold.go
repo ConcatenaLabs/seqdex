@@ -100,17 +100,25 @@ func heldPair(path string, req perpmakerd.CrossRequest, localA bool) (signedHold
 		return signedHold{}, err
 	}
 	id := sha256.Sum256(b)
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return signedHold{Pair: id}, nil
+	}
+	if err != nil {
+		return signedHold{}, err
+	}
 	var h signedHold
-	if err := readRequest(path, &h); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return signedHold{Pair: id}, nil
-		}
+	if err := decodeRequest(f, &h); err != nil {
+		f.Close()
 		return signedHold{}, err
 	}
 	if h.At == 0 || h.Pair != id {
+		f.Close()
 		return signedHold{}, perpmaker.ErrBusy
 	}
-	return h, nil
+	// The first writer may have stopped after encoding the hold but
+	// before syncing it. Sync the file we just verified on every retry.
+	return h, syncAndCloseHold(f)
 }
 
 // Exclusive creation serializes competing submissions. A partial write
@@ -123,13 +131,17 @@ func (h signedHold) save(path string) error {
 	if err != nil {
 		return err
 	}
-	if err = json.NewEncoder(f).Encode(h); err == nil {
-		err = f.Sync()
+	if err := json.NewEncoder(f).Encode(h); err != nil {
+		return errors.Join(err, f.Close())
 	}
-	if err = errors.Join(err, f.Close()); err != nil {
+	return syncAndCloseHold(f)
+}
+
+func syncAndCloseHold(f *os.File) error {
+	if err := errors.Join(f.Sync(), f.Close()); err != nil {
 		return err
 	}
-	dir, err := os.Open(filepath.Dir(path))
+	dir, err := os.Open(filepath.Dir(f.Name()))
 	if err != nil {
 		return err
 	}
