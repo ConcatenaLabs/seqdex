@@ -3,7 +3,10 @@ package dbbadger
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -385,4 +388,193 @@ func TestAbsentCollidingLegacyVOut256DoesNotScanStore(t *testing.T) {
 	bal, err := r.GetBalanceForAccount(ctx, "legacy-bulk")
 	require.NoError(t, err)
 	require.Equal(t, uint64(n*1000), bal[asset].Unconfirmed)
+}
+
+func TestLegacyAndCurrentUtxoCaseInsensitiveTxIDDeduplicationAndSpend(t *testing.T) {
+	ctx := context.Background()
+	rm, r := openRepo(t, t.TempDir())
+	defer rm.Close()
+
+	txLower := "0123456789abcdeffedcba98765432100123456789abcdeffedcba9876543210"
+	txUpper := strings.ToUpper(txLower)
+	txMixed := strings.ToUpper(txLower[:32]) + txLower[32:]
+	require.NotEqual(t, txLower, txUpper)
+	require.NotEqual(t, txLower, txMixed)
+	require.NotEqual(t, txUpper, txMixed)
+
+	asset := fmt.Sprintf("%064x", 0x77)
+	acct := "legacy-case"
+	accounts := []string{acct}
+
+	legacyCoin := &domain.Utxo{
+		UtxoKey:     domain.UtxoKey{TxID: txLower, VOut: 3},
+		Value:       4200,
+		Asset:       asset,
+		Script:      []byte{0x00, 0x14, 0x09},
+		AccountName: acct,
+	}
+	plantLegacyUtxo(t, r, legacyCoin)
+	requireReadsMatchScan(t, r, accounts, "after planting lowercase legacy coin")
+
+	// Re-adding the legacy coin with uppercase and mixed-case TxID must deduplicate
+	// without inserting a second row under the 4-byte key or double-counting balance.
+	upperDup := *legacyCoin
+	upperDup.TxID = txUpper
+	mixedDup := *legacyCoin
+	mixedDup.TxID = txMixed
+
+	added, err := r.AddUtxos(ctx, []*domain.Utxo{&upperDup, &mixedDup})
+	require.NoError(t, err)
+	require.Zero(t, added, "differently-cased re-delivery of legacy outpoint must deduplicate")
+
+	all, err := r.GetAllUtxos(ctx)
+	require.NoError(t, err)
+	require.Len(t, all, 1, "store must hold exactly one UTXO row")
+
+	bal, err := r.GetBalanceForAccount(ctx, acct)
+	require.NoError(t, err)
+	require.Equal(t, domain.Balance{Unconfirmed: 4200}, *bal[asset], "balance must remain unchanged")
+	requireReadsMatchScan(t, r, accounts, "after uppercase and mixed-case re-add of legacy coin")
+
+	// Direct key reads and accountCoinAt resolve uppercase and mixed-case TxIDs,
+	// while still rejecting colliding VOut + 256.
+	for _, qTx := range []string{txLower, txUpper, txMixed} {
+		got, err := r.GetUtxosByKey(ctx, []domain.UtxoKey{{TxID: qTx, VOut: 3}})
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Equal(t, uint64(4200), got[0].Value)
+
+		absent, err := r.GetUtxosByKey(ctx, []domain.UtxoKey{{TxID: qTx, VOut: 3 + 256}})
+		require.NoError(t, err)
+		require.Empty(t, absent)
+
+		require.NoError(t, r.store.Badger().View(func(tx *badger.Txn) error {
+			coin, err := r.accountCoinAt(ctx, tx, domain.UtxoKey{TxID: qTx, VOut: 3})
+			if err != nil {
+				return err
+			}
+			require.NotNil(t, coin)
+			require.Equal(t, uint64(4200), coin.Value)
+			return nil
+		}))
+	}
+
+	// Spending (and confirm-spending) the legacy coin cleans up the unspent index and balance cleanly.
+	spendTx := fmt.Sprintf("%064x", 0xbeef)
+	spent, err := r.SpendUtxos(ctx, []domain.UtxoKey{{TxID: txUpper, VOut: 3}}, spendTx)
+	require.NoError(t, err)
+	require.Equal(t, 1, spent)
+
+	spendable, err := r.GetSpendableUtxosForAccount(ctx, acct, nil)
+	require.NoError(t, err)
+	require.Empty(t, spendable)
+
+	bal, err = r.GetBalanceForAccount(ctx, acct)
+	require.NoError(t, err)
+	require.Empty(t, bal)
+	requireReadsMatchScan(t, r, accounts, "after spending legacy coin with uppercase TxID")
+
+	confirmedSpent, err := r.ConfirmSpendUtxos(ctx, []domain.UtxoKey{{TxID: txMixed, VOut: 3}}, domain.UtxoStatus{
+		Txid: spendTx, BlockHeight: 21, BlockHash: "h21",
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, confirmedSpent)
+
+	gotSpent, err := r.GetUtxosByKey(ctx, []domain.UtxoKey{{TxID: txLower, VOut: 3}})
+	require.NoError(t, err)
+	require.Len(t, gotSpent, 1)
+	require.True(t, gotSpent[0].IsConfirmedSpent())
+	requireReadsMatchScan(t, r, accounts, "after confirm-spending legacy coin with mixed-case TxID")
+
+	// Current 4-byte-keyed coins also match case-insensitively across reads, updates, spends, and deletes.
+	currentCoin := &domain.Utxo{
+		UtxoKey:     domain.UtxoKey{TxID: txLower, VOut: 259},
+		Value:       7100,
+		Asset:       asset,
+		Script:      []byte{0x00, 0x14, 0x0a},
+		AccountName: acct,
+	}
+	added, err = r.AddUtxos(ctx, []*domain.Utxo{currentCoin})
+	require.NoError(t, err)
+	require.Equal(t, 1, added)
+
+	currentUpper := *currentCoin
+	currentUpper.TxID = txUpper
+	added, err = r.AddUtxos(ctx, []*domain.Utxo{&currentUpper})
+	require.NoError(t, err)
+	require.Zero(t, added)
+
+	// updateUtxo with differently-cased TxID replaces the unspent-index key without leaving duplicates.
+	updatedMixed := *currentCoin
+	updatedMixed.TxID = txMixed
+	updatedMixed.ConfirmedStatus = domain.UtxoStatus{BlockHeight: 22, BlockHash: "h22"}
+	require.NoError(t, r.updateUtxo(ctx, &updatedMixed))
+	requireReadsMatchScan(t, r, accounts, "after updateUtxo with mixed-case TxID on 4-byte coin")
+
+	deleted, err := r.deleteUtxo(ctx, domain.UtxoKey{TxID: txUpper, VOut: 259})
+	require.NoError(t, err)
+	require.True(t, deleted)
+	requireReadsMatchScan(t, r, accounts, "after deleteUtxo with uppercase TxID on 4-byte coin")
+}
+
+func TestDeleteUtxoResetsDeletedFlagAcrossConflictRetries(t *testing.T) {
+	ctx := context.Background()
+	rm, r := openRepo(t, t.TempDir())
+	defer rm.Close()
+
+	asset := fmt.Sprintf("%064x", 0x33)
+	acct := "del-race"
+
+	for round := 0; round < 40; round++ {
+		u := &domain.Utxo{
+			UtxoKey:     domain.UtxoKey{TxID: fmt.Sprintf("%064x", 0x5000+round), VOut: 1},
+			Value:       1500,
+			Asset:       asset,
+			Script:      []byte{0x00, 0x14, 0x01},
+			AccountName: acct,
+		}
+		added, err := r.AddUtxos(ctx, []*domain.Utxo{u})
+		require.NoError(t, err)
+		require.Equal(t, 1, added)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var repoDeleted, extDeleted bool
+		var repoErr, extErr error
+
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			repoDeleted, repoErr = r.deleteUtxo(ctx, u.Key())
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			for attempt := 0; attempt < 10; attempt++ {
+				extDeleted = false
+				extErr = r.store.Badger().Update(func(tx *badger.Txn) error {
+					found, storageKey, err := r.storedUtxoTx(tx, u.Key())
+					if err != nil || found == nil {
+						return err
+					}
+					if err := r.deleteStoredUtxoTx(tx, storageKey, found); err != nil {
+						return err
+					}
+					extDeleted = true
+					return nil
+				})
+				if !errors.Is(extErr, badger.ErrConflict) {
+					break
+				}
+			}
+		}()
+		close(start)
+		wg.Wait()
+
+		require.NoError(t, repoErr)
+		require.NoError(t, extErr)
+		require.NotEqual(t, repoDeleted, extDeleted, "round %d: exactly one concurrent delete must report true", round)
+	}
+	requireReadsMatchScan(t, r, []string{acct}, "after concurrent delete rounds")
 }

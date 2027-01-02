@@ -787,6 +787,13 @@ func legacyUtxoKeyHash(k domain.UtxoKey) string {
 	return hex.EncodeToString(btcutil.Hash160(buf))
 }
 
+// sameOutpoint reports whether two UtxoKeys name the same canonical outpoint,
+// matching TxID case-insensitively (consistent with hex decoding in UtxoKey.Hash)
+// alongside exact uint32 VOut equality.
+func sameOutpoint(a, b domain.UtxoKey) bool {
+	return a.VOut == b.VOut && strings.EqualFold(a.TxID, b.TxID)
+}
+
 // utxoAt reads the UTXO of `key` under its BadgerHold key (primary 4-byte-VOut
 // hash, or legacy 1-byte-VOut hash when absent under the primary key), or nil.
 func (r *utxoRepository) utxoAt(ctx context.Context, key domain.UtxoKey) (*domain.Utxo, error) {
@@ -819,7 +826,7 @@ func (r *utxoRepository) storedUtxoTx(
 	if present {
 		var utxo domain.Utxo
 		if err := r.store.TxGet(tx, primaryKey, &utxo); err == nil {
-			if utxo.TxID == key.TxID && utxo.VOut == key.VOut {
+			if sameOutpoint(utxo.UtxoKey, key) {
 				return &utxo, primaryKey, nil
 			}
 		} else if !errors.Is(err, badgerhold.ErrNotFound) {
@@ -843,7 +850,7 @@ func (r *utxoRepository) storedUtxoTx(
 	if err != nil {
 		return nil, "", err
 	}
-	if legacy.TxID != key.TxID || legacy.VOut != key.VOut {
+	if !sameOutpoint(legacy.UtxoKey, key) {
 		return nil, "", nil
 	}
 	return &legacy, legacyKey, nil
@@ -868,7 +875,7 @@ func (r *utxoRepository) hasLegacyUtxoTx(tx *badger.Txn, key domain.UtxoKey) (bo
 	if err != nil {
 		return false, err
 	}
-	return c.TxID == key.TxID && c.VOut == key.VOut, nil
+	return sameOutpoint(c.UtxoKey, key), nil
 }
 
 func (r *utxoRepository) insertUtxoTx(tx *badger.Txn, utxo *domain.Utxo) (bool, error) {
@@ -912,6 +919,7 @@ func (r *utxoRepository) deleteUtxo(
 ) (bool, error) {
 	var deleted bool
 	err := r.write(ctx, func(tx *badger.Txn) error {
+		deleted = false
 		found, storageKey, err := r.storedUtxoTx(tx, key)
 		if err != nil || found == nil {
 			return err

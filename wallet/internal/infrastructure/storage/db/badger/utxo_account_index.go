@@ -77,14 +77,14 @@ func indexUtxo(tx *badger.Txn, was, utxo *domain.Utxo) error {
 		}
 		return tx.Delete(accountIndexKey(was.AccountName, was.Key()))
 	}
-	if was != nil && was.AccountName != utxo.AccountName {
+	if was != nil && (was.AccountName != utxo.AccountName || was.Key() != utxo.Key()) {
 		if err := tx.Delete(accountIndexKey(was.AccountName, was.Key())); err != nil {
 			return err
 		}
 	}
 	key := accountIndexKey(utxo.AccountName, utxo.Key())
 	if utxo.IsSpent() {
-		if was == nil || was.IsSpent() && was.AccountName == utxo.AccountName {
+		if was == nil || was.IsSpent() && was.AccountName == utxo.AccountName && was.Key() == utxo.Key() {
 			return nil
 		}
 		return tx.Delete(key)
@@ -270,7 +270,7 @@ func (r *utxoRepository) accountCoinAt(_ context.Context, tx *badger.Txn, key do
 	if present {
 		var c accountCoin
 		if err := r.store.TxGet(tx, primaryKey, &c); err == nil {
-			if c.TxID == key.TxID && c.VOut == key.VOut {
+			if sameOutpoint(c.UtxoKey, key) {
 				return c.utxo(), nil
 			}
 		} else if !errors.Is(err, badgerhold.ErrNotFound) {
@@ -294,7 +294,7 @@ func (r *utxoRepository) accountCoinAt(_ context.Context, tx *badger.Txn, key do
 	if err != nil {
 		return nil, err
 	}
-	if legacy.TxID == key.TxID && legacy.VOut == key.VOut {
+	if sameOutpoint(legacy.UtxoKey, key) {
 		return legacy.utxo(), nil
 	}
 	return nil, nil
