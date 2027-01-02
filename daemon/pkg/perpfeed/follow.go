@@ -231,18 +231,17 @@ func (t *tail) read(ctx context.Context, offset, n int64) ([]byte, error) {
 	if isURL(t.src) {
 		var data []byte
 		first := true
-		var firstSize int64
+		var prevSize int64
 		for {
 			have := int64(len(data))
 			part, size, err := t.get(ctx, offset+have, n-have)
 			if err != nil {
 				return nil, err
 			}
-			if first {
-				first, firstSize = false, size
-			} else if size < firstSize {
+			if !first && size < prevSize {
 				return nil, errLogReplaced
 			}
+			first, prevSize = false, size
 			data = append(data, part...)
 			have = int64(len(data))
 			if len(part) == 0 || have >= n || offset+have >= size {

@@ -15,29 +15,42 @@ import (
 // A log replaced by a shorter one between two parts of a short range read is read
 // anew, and no line is made of both.
 func TestFollowShortRangeShrinkResets(t *testing.T) {
+	// The size and the first part are of the old log, the rest of the new one.
+	old := logOf("old", 4)
+	testShortRangeReset(t, logOf("new", 3), old, old)
+}
+
+func TestFollowShortRangeGrowThenShrinkResets(t *testing.T) {
+	// The log grows from 160 to 240 bytes after the first part, then a log of 200
+	// replaces it: smaller than the last size seen, but not than the first.
+	old, grown := logOf("old", 4), logOf("old", 6)
+	testShortRangeReset(t, logOf("new", 5), old, old, grown)
+}
+
+// logOf returns a log of lines of 40 bytes each.
+func logOf(name string, lines int) []byte {
+	var b bytes.Buffer
+	for k := 0; k < lines; k++ {
+		line := name + "-" + strconv.Itoa(k) + "-"
+		b.WriteString(line + strings.Repeat("x", 39-len(line)) + "\n")
+	}
+	return b.Bytes()
+}
+
+// testShortRangeReset answers one request from each log of before, the first being
+// for the size, and all later ones from the replacement, in parts of 50 bytes.
+func testShortRangeReset(t *testing.T, replacement []byte, before ...[]byte) {
+	t.Helper()
 	const chunk = 50
-	logOf := func(name string, lines int) []byte {
-		var b bytes.Buffer
-		for k := 0; k < lines; k++ {
-			line := name + "-" + strconv.Itoa(k) + "-"
-			b.WriteString(line + strings.Repeat("x", 39-len(line)) + "\n")
-		}
-		return b.Bytes()
-	}
-	old, replacement := logOf("old", 4), logOf("new", 3)
-	if !(chunk < len(replacement) && len(replacement) < len(old)) {
-		t.Fatalf("logs of %d and %d bytes", len(old), len(replacement))
-	}
 	var mu sync.Mutex
 	requests := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		requests++
-		// The size and the first part are of the old log, the rest of the new one.
-		data := old
-		if requests > 2 {
-			data = replacement
+		data := replacement
+		if requests < len(before) {
+			data = before[requests]
 		}
+		requests++
 		mu.Unlock()
 		from, to, _ := strings.Cut(strings.TrimPrefix(r.Header.Get("Range"), "bytes="), "-")
 		first, err1 := strconv.Atoi(from)
@@ -65,6 +78,11 @@ func TestFollowShortRangeShrinkResets(t *testing.T) {
 	if len(lines) != 0 || more || tl.started {
 		t.Fatalf("lines %q, more %v, started %v", lines, more, tl.started)
 	}
+	mu.Lock()
+	if requests != len(before)+1 {
+		t.Errorf("reset after %d requests, not %d", requests, len(before)+1)
+	}
+	mu.Unlock()
 
 	lines, more, err = tl.next(ctx)
 	if err != nil || more {
