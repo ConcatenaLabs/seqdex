@@ -4,6 +4,7 @@ import (
 	"context"
 	"google.golang.org/grpc/metadata"
 	"strconv"
+	"strings"
 
 	pb "github.com/aejkcs50/seqdex/wallet/api-spec/protobuf/gen/go/ocean/v1"
 	"github.com/aejkcs50/seqdex/wallet/internal/core/application"
@@ -23,7 +24,7 @@ func (r *recovery) GetUtxos(ctx context.Context, req *pb.GetUtxosRequest) (*pb.G
 		if err := validateTxid(in.GetTxid()); err != nil {
 			return nil, err
 		}
-		keys = append(keys, domain.UtxoKey{TxID: in.GetTxid(), VOut: in.GetIndex()})
+		keys = append(keys, domain.UtxoKey{TxID: strings.ToLower(in.GetTxid()), VOut: in.GetIndex()})
 	}
 	unlocked, timestamp, err := r.appSvc.RecoveryTime(ctx, keys)
 	if err != nil {

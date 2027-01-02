@@ -26,7 +26,7 @@ func NewTransactionHandler(
 func (t *transaction) GetTransaction(
 	ctx context.Context, req *pb.GetTransactionRequest,
 ) (*pb.GetTransactionResponse, error) {
-	txid := req.GetTxid()
+	txid := strings.ToLower(req.GetTxid())
 	if err := validateTxid(txid); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
