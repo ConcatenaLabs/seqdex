@@ -42,7 +42,7 @@ func cmdRLift(args []string) {
 	rfaPerVb := fs.Uint64("rfa-per-vb", 2, "the Sequentia fee rate in reference atoms per vbyte")
 	btcRPCURL := envString(fs, "btc-rpc", "SEQOB_BTC_RPC", "bitcoin quote: bitcoind RPC URL http://user:pass@host:port")
 	btcWallet := fs.String("btc-wallet", "", "bitcoin quote: bitcoind wallet")
-	btcChainName := fs.String("btc-chain", "testnet4", "bitcoin quote: testnet4 | regtest")
+	btcChainName := fs.String("btc-chain", "testnet4", "bitcoin quote: testnet4 | testnet5 | regtest | testnet3 | mainnet")
 	stateFile := fs.String("state-file", "rlift-session.json", "bitcoin quote: the swap's state (its refund path)")
 	_ = fs.Parse(args)
 	if *asset == "" || *seqRPCURL == "" || *aid == "" || *key == "" {

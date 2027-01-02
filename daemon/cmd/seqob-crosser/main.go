@@ -53,7 +53,7 @@ func main() {
 	seqWallet := flag.String("seq-wallet", "", "Sequentia node wallet holding the agent's on-chain asset inventory")
 	btcRPC := envString(flag.CommandLine, "btc-rpc", "SEQOB_BTC_RPC", "bitcoind RPC URL (on-chain BTC legs)")
 	btcWallet := flag.String("btc-wallet", "", "bitcoind wallet holding the agent's BTC inventory")
-	btcChain := flag.String("btc-chain", "testnet4", "parent chain params: testnet4 | regtest")
+	btcChain := flag.String("btc-chain", "testnet4", "parent chain params: testnet4 | testnet5 | regtest | testnet3 | mainnet")
 	assetLN := flag.String("asset-ln-socket", "", "the agent's SeqLN-on-Sequentia lightning-rpc unix socket (asset-LN legs)")
 	btcLN := flag.String("btc-ln-socket", "", "the agent's SeqLN-on-Bitcoin lightning-rpc unix socket (BTC-LN legs)")
 	esplora := flag.String("esplora", "", "esplora API URL (enables same-chain lift legs)")

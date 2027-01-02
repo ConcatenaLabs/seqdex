@@ -75,7 +75,7 @@ func cmdXSell(args []string) {
 	priv := fs.String("priv", "", "DEPRECATED and ignored: the taker session key is minted fresh per run. A reused session key derives the same courier key with the same maker for every lift, which lets a relay replay one session's frames into another")
 	btcRPCURL := envString(fs, "btc-rpc", "SEQOB_BTC_RPC", "bitcoind RPC URL http://user:pass@host:port (required)")
 	btcWallet := fs.String("btc-wallet", "", "bitcoind wallet receiving the BTC")
-	btcChainName := fs.String("btc-chain", "testnet4", "parent chain params: testnet4 | regtest")
+	btcChainName := fs.String("btc-chain", "testnet4", "parent chain params: testnet4 | testnet5 | regtest | testnet3 | mainnet")
 	seqRPCURL := envString(fs, "seq-rpc", "SEQOB_SEQ_RPC", "Sequentia node RPC URL http://user:pass@host:port (required)")
 	seqWallet := fs.String("seq-wallet", "", "Sequentia node wallet funding the asset leg")
 	minBTCConf := fs.Int("min-btc-conf", 1, "confirmations required on the maker's BTC leg before we fund the asset (0 is refused unless -allow-zero-conf)")
@@ -343,6 +343,7 @@ func cmdXRefundSeq(args []string) {
 	stateFile := fs.String("state-file", "xsell-session.json", "session state written by xsell")
 	seqRPCURL := envString(fs, "seq-rpc", "SEQOB_SEQ_RPC", "Sequentia node RPC URL http://user:pass@host:port (required)")
 	seqWallet := fs.String("seq-wallet", "", "Sequentia node wallet")
+	btcChainName := fs.String("btc-chain", "testnet4", "parent chain params: testnet4 | testnet5 | regtest | testnet3 | mainnet")
 	spendFee := fs.Uint64("spend-fee", 1000, "refund fee target in native sats")
 	wait := fs.Bool("wait", false, "poll until T_seq passes instead of failing when early")
 	_ = fs.Parse(args)
@@ -387,9 +388,9 @@ func cmdXRefundSeq(args []string) {
 	// backend EAGERLY and reads the chain's params, so passing nil segfaults at
 	// construction — this recovery path would have panicked instead of returning the
 	// asset. Hand it the same inert stand-in xfund-seq uses: never dialled, params only.
-	btcParams, err := xchain.BitcoinChainParams("testnet4")
+	btcParams, err := resolveCLIBtcChain(*btcChainName)
 	if err != nil {
-		fatal("chain params: %v", err)
+		fatal("-btc-chain: %v", err)
 	}
 	dummyBtc := xchain.NewBitcoinChain(xchain.NewRPC("127.0.0.1", 1, "x", "x"), "", btcParams)
 	ops := &client.LiveXcOps{

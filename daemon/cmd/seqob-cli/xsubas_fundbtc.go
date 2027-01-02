@@ -41,7 +41,7 @@ func cmdXSubAsFundBtc(args []string) {
 	btcLocktime := fs.Uint("btc-locktime", 0, "T_btc: the CLTV height for the device refund branch (required; = btc_tip + offer OnchainCltv)")
 	btcRPCURL := envString(fs, "btc-rpc", "SEQOB_BTC_RPC", "bitcoind RPC URL http://user:pass@host:port (required)")
 	btcWallet := fs.String("btc-wallet", "", "bitcoind wallet holding the USER's BTC that funds the HTLC")
-	btcChainName := fs.String("btc-chain", "testnet4", "parent chain params: testnet4 | regtest")
+	btcChainName := fs.String("btc-chain", "testnet4", "parent chain params: testnet4 | testnet5 | regtest | testnet3 | mainnet")
 	refundPubHex := fs.String("refund-pub", "", "LSP payer-bridge: the CALLER's OWN refund pubkey (33-byte compressed hex) to embed in the redeem script; when set, NO refund key is minted or returned here (the caller persisted its private key BEFORE broadcast). Mutually exclusive with -refund-priv.")
 	refundPrivHex := fs.String("refund-priv", "", "device BTC refund privkey (32-byte hex); a fresh one is generated + printed if empty (ignored when -refund-pub is set)")
 	feeRate := fs.Float64("btc-fee-rate", 0, "the least sat/vB funding the HTLC pays; it pays the live going rate, never under this (0: the chain's floor)")

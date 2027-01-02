@@ -17,7 +17,7 @@ func cmdXSubAsClaimBTC(args []string) {
 	fs := newFlagSet("xsubas-claim-btc")
 	btcRPCURL := envString(fs, "btc-rpc", "SEQOB_BTC_RPC", "bitcoind RPC URL http://user:pass@host:port (required)")
 	btcWallet := fs.String("btc-wallet", "", "bitcoind wallet that RECEIVES the claimed BTC")
-	btcChainName := fs.String("btc-chain", "testnet4", "parent chain params: testnet4 | regtest")
+	btcChainName := fs.String("btc-chain", "testnet4", "parent chain params: testnet4 | testnet5 | regtest | testnet3 | mainnet")
 	txid := fs.String("txid", "", "maker BTC HTLC funding txid (from /swap btc_htlc.txid) (required)")
 	vout := fs.Uint("vout", 0, "maker BTC HTLC funding vout (btc_htlc.vout)")
 	amount := fs.Uint64("amount", 0, "HTLC amount in sats (btc_htlc.amount) (required)")

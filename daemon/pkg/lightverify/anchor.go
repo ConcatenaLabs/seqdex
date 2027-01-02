@@ -5,6 +5,7 @@ package lightverify
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/big"
@@ -27,7 +28,90 @@ const (
 	AnchorSize        = 36
 	BitcoinHeaderSize = 80
 	MinBitcoinPeers   = 2
+
+	TestNet4Magic        uint32 = 0x1c163f28
+	TestNet4DefaultPort  uint16 = 48333
+	TestNet4PoWLimitBits uint32 = 0x1d00ffff
+
+	TestNet5Magic        uint32 = 0x46495645
+	TestNet5DefaultPort  uint16 = 18353
+	TestNet5PoWLimitBits uint32 = 0x1a0fffff
+	TestNet5BIP54Height  uint32 = 1
 )
+
+// BitcoinParentParams holds consensus header verification parameters for a
+// Bitcoin parent network.
+type BitcoinParentParams struct {
+	Name               string
+	Magic              uint32 // P2P message-start magic in wire byte order
+	DefaultPort        uint16
+	Genesis            BlockRef
+	PoWLimitBits       uint32
+	PoWLimit           *big.Int
+	AllowMinDifficulty bool
+	BIP54Height        uint32
+}
+
+// Apply copies the network's PoW limit, minimum-difficulty policy, and BIP 54
+// activation height onto cfg, and sets Checkpoint to Genesis when unset.
+func (p BitcoinParentParams) Apply(cfg *Config) {
+	if cfg == nil {
+		return
+	}
+	if p.PoWLimit != nil {
+		cfg.PoWLimit = new(big.Int).Set(p.PoWLimit)
+	}
+	cfg.AllowMinDifficulty = p.AllowMinDifficulty
+	cfg.BIP54Height = p.BIP54Height
+	if cfg.Checkpoint == (BlockRef{}) {
+		cfg.Checkpoint = p.Genesis
+	}
+}
+
+func mustDisplayHash(displayHex string) Hash {
+	raw, err := hex.DecodeString(displayHex)
+	if err != nil || len(raw) != 32 {
+		panic("invalid 32-byte display hash")
+	}
+	var h Hash
+	for i := range h {
+		h[i] = raw[31-i]
+	}
+	return h
+}
+
+// BitcoinParentNetwork returns parent-chain consensus header parameters for a
+// named Bitcoin network ("mainnet", "testnet4", "testnet5", or "regtest").
+func BitcoinParentNetwork(name string) (BitcoinParentParams, error) {
+	mk := func(n string, magic uint32, port uint16, genesisHex string, bits uint32, allowMinDiff bool, bip54 uint32) BitcoinParentParams {
+		limit, err := CompactTarget(bits)
+		if err != nil {
+			panic(err)
+		}
+		return BitcoinParentParams{
+			Name:               n,
+			Magic:              magic,
+			DefaultPort:        port,
+			Genesis:            BlockRef{Height: 0, Hash: mustDisplayHash(genesisHex)},
+			PoWLimitBits:       bits,
+			PoWLimit:           limit,
+			AllowMinDifficulty: allowMinDiff,
+			BIP54Height:        bip54,
+		}
+	}
+	switch name {
+	case "mainnet", "main":
+		return mk("mainnet", 0xf9beb4d9, 8333, "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f", 0x1d00ffff, false, 0), nil
+	case "testnet4":
+		return mk("testnet4", TestNet4Magic, TestNet4DefaultPort, "00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043", TestNet4PoWLimitBits, true, 0), nil
+	case "testnet5":
+		return mk("testnet5", TestNet5Magic, TestNet5DefaultPort, "00000000000008c1637e7d3252dc1c333d4546fd6fff6a474b200d674a91d497", TestNet5PoWLimitBits, false, TestNet5BIP54Height), nil
+	case "regtest":
+		return mk("regtest", 0xfabfb5da, 18444, "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206", 0x207fffff, true, 0), nil
+	default:
+		return BitcoinParentParams{}, fmt.Errorf("unknown Bitcoin parent network %q (want mainnet|testnet4|testnet5|regtest)", name)
+	}
+}
 
 // ParseAnchor accepts genesis height but never a null block reference.
 func ParseAnchor(raw []byte) (Anchor, error) {
@@ -146,7 +230,9 @@ func validRetarget(previous, target *big.Int) bool {
 
 // VerifyBitcoinChain checks every header from the trusted checkpoint through
 // the agreed tip, inclusive. At retargets it bounds the change by a factor
-// of four without reconstructing the full period's timestamp history.
+// of four without reconstructing the full period's timestamp history. When
+// cfg.BIP54Height is non-zero, untrusted period-end headers (height % 2016 == 2015)
+// at or above BIP54Height require headers to include their period-start ancestor.
 func VerifyBitcoinChain(cfg Config, tip BlockRef, headers [][]byte, anchors ...Anchor) error {
 	checkpoint := cfg.Checkpoint
 	if tip.Height < checkpoint.Height || uint64(len(headers)) != uint64(tip.Height)-uint64(checkpoint.Height)+1 {
@@ -156,7 +242,8 @@ func VerifyBitcoinChain(cfg Config, tip BlockRef, headers [][]byte, anchors ...A
 		return errors.New("negative minimum chain work")
 	}
 	var prev Hash
-	var prevTime, periodRealBits uint32
+	var prevTime, periodStartTime, periodRealBits uint32
+	var hasPeriodStart bool
 	var periodRealTarget *big.Int
 	var work, blockWork big.Int
 	two256 := new(big.Int).Lsh(big.NewInt(1), 256)
@@ -177,6 +264,22 @@ func VerifyBitcoinChain(cfg Config, tip BlockRef, headers [][]byte, anchors ...A
 			return fmt.Errorf("header %d: %w", i, err)
 		}
 		height := checkpoint.Height + uint32(i)
+		if cfg.BIP54Height > 0 && height >= cfg.BIP54Height && i > 0 {
+			if height%2016 == 0 && uint64(h.Timestamp)+7200 < uint64(prevTime) {
+				return fmt.Errorf("BIP 54 retarget timestamp regression at height %d", height)
+			}
+			if height%2016 == 2015 {
+				if !hasPeriodStart {
+					return fmt.Errorf("BIP 54 period-end check requires period-start ancestor at height %d", height)
+				}
+				if h.Timestamp < periodStartTime {
+					return fmt.Errorf("BIP 54 period end timestamp below period start at height %d", height)
+				}
+			}
+		}
+		if height%2016 == 0 {
+			periodStartTime, hasPeriodStart = h.Timestamp, true
+		}
 		switch {
 		case i == 0 || height%2016 == 0:
 			if i > 0 && !validRetarget(periodRealTarget, target) {

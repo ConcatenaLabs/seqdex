@@ -33,6 +33,7 @@ func cmdXSeqRefund(args []string) {
 	fs := newFlagSet("xseq-refund")
 	seqRPCURL := envString(fs, "seq-rpc", "SEQOB_SEQ_RPC", "Sequentia node RPC URL http://user:pass@host:port (required)")
 	seqWallet := fs.String("seq-wallet", "", "Sequentia node wallet that RECEIVES the reclaimed asset (the funder's own wallet)")
+	btcChainName := fs.String("btc-chain", "testnet4", "parent chain params: testnet4 | testnet5 | regtest | testnet3 | mainnet")
 	txid := fs.String("txid", "", "the asset HTLC funding txid (required)")
 	vout := fs.Uint("vout", 0, "the asset HTLC funding vout")
 	amount := fs.Uint64("amount", 0, "HTLC amount in asset atoms (required)")
@@ -81,9 +82,9 @@ func cmdXSeqRefund(args []string) {
 	// stand-in xfund-seq uses: never dialled, only its params are read. The zero hash
 	// is likewise inert — the refund branch is a CLTV+signature spend and never
 	// evaluates the hashlock.
-	btcParams, err := xchain.BitcoinChainParams("testnet4")
+	btcParams, err := resolveCLIBtcChain(*btcChainName)
 	if err != nil {
-		fatal("chain params: %v", err)
+		fatal("-btc-chain: %v", err)
 	}
 	dummyBtc := xchain.NewBitcoinChain(xchain.NewRPC("127.0.0.1", 1, "x", "x"), "", btcParams)
 	ops := &client.LiveXcOps{

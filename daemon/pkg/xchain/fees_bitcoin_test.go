@@ -73,6 +73,10 @@ func TestGoingRate(t *testing.T) {
 	if p := DefaultFeePolicy(testNet4Params()); p.Floor != 30 || p.API == "" {
 		t.Fatalf("testnet4 policy %+v", p)
 	}
+	// testnet5's default policy: floor of 1 and local node estimation (no /testnet4/api).
+	if p := DefaultFeePolicy(testNet5Params()); p.Floor != 1 || p.Cap != 500 || p.API != "" {
+		t.Fatalf("testnet5 policy %+v", p)
+	}
 	if p := DefaultFeePolicy(&chaincfg.MainNetParams); p.API != "" {
 		t.Fatalf("mainnet reads no public mempool by default: %+v", p)
 	}

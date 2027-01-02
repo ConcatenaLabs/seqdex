@@ -82,7 +82,7 @@ func cmdXSubAsSell(args []string) {
 	priv := fs.String("priv", "", "taker SESSION secret key (32-byte hex, E2E only); generated if empty")
 	btcRPCURL := envString(fs, "btc-rpc", "SEQOB_BTC_RPC", "bitcoind RPC URL http://user:pass@host:port (required; verifies + claims the maker's BTC HTLC)")
 	btcWallet := fs.String("btc-wallet", "", "bitcoind wallet that RECEIVES the claimed BTC")
-	btcChainName := fs.String("btc-chain", "testnet4", "parent chain params: testnet4 | regtest")
+	btcChainName := fs.String("btc-chain", "testnet4", "parent chain params: testnet4 | testnet5 | regtest | testnet3 | mainnet")
 	assetLnSocket := fs.String("asset-ln-socket", "", "the taker's asset LN node (pays the asset over LN) (required)")
 	quoteAsset := fs.String("quote-asset", "", "MIXED SAME-CHAIN (rails 7/8): the QUOTE asset id (hex). The maker's on-chain HTLC is on THIS Sequentia asset (verified + claimed via -xseq-rpc) instead of BTC; the pair is <asset>/<quote-asset>.")
 	xseqRPCURL := envString(fs, "xseq-rpc", "SEQOB_XSEQ_RPC", "mixed same-chain: Sequentia node RPC URL (verifies + claims the on-chain quote-asset HTLC)")
