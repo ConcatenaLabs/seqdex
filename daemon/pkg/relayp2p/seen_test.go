@@ -83,25 +83,49 @@ func TestReplayBudget(t *testing.T) {
 	}
 }
 
+// grafted signals when GossipSub adds a peer to the mesh of a topic.
+type grafted chan struct{}
+
+func (g grafted) Trace(e *pb.TraceEvent) {
+	if e.GetType() == pb.TraceEvent_GRAFT {
+		select {
+		case g <- struct{}{}:
+		default:
+		}
+	}
+}
+
 // GossipSub gives every publication a fresh ID, so its own cache does not stop
 // one envelope from being published over and over.
 func TestReplayWithFreshMessageIDs(t *testing.T) {
 	cfg := config()
 	cfg.PeerPerMinute = 5
 	m := mesh(t, cfg)
-	src, _ := barePeer(t, m)
+	graft := make(grafted, 1)
+	src, _ := barePeer(t, m, pubsub.WithEventTracer(graft))
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
+	// MinTopicSize also counts a peer whose subscription arrives before the
+	// router knows its protocol. If the router learns it before the publish is
+	// routed, the peer is not in the mesh yet and the message is lost.
+	select {
+	case <-graft:
+	case <-ctx.Done():
+		t.Fatal("the relay was not grafted")
+	}
 	first, last := signed(t, locks, 1, 1, false), signed(t, locks, 2, 1, false)
 	publish := func(e *relaymesh.Envelope) {
 		t.Helper()
-		check(t, src.Publish(ctx, encoded(t, e), pubsub.WithReadiness(pubsub.MinTopicSize(1))))
+		check(t, src.Publish(ctx, encoded(t, e)))
 	}
 	stored := func(e *relaymesh.Envelope) func() bool {
 		return func() bool { _, ok := m.Store().Get(locks, e.SigningDigest(), now()); return ok }
 	}
 	publish(first)
 	eventually(t, stored(first))
+	// The relay stores an envelope just before it remembers the encoding. A
+	// replay in between is charged like a new record.
+	eventually(t, func() bool { return m.seen.has(sha256.Sum256(encoded(t, first)), now()) })
 	for range 3 * cfg.PeerPerMinute {
 		publish(first)
 	}
