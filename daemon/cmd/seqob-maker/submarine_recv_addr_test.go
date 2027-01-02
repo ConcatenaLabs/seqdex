@@ -4,11 +4,11 @@ package main
 // never to quote (seqdex #114): every address asked of the node is a key its wallet keeps
 // for good, and a supervisor starts a maker again at every reprice. These tests run the
 // makers against a relay, a node and a Lightning node that record what is asked of them.
-// A maker that lost its relay dials it until it answers, so a test ends a maker by ending
-// its relay, and the maker's next dial ends its goroutine.
+// Nothing inside a maker's process ends its serve loop or joins its lifts, so each maker
+// runs in a process of its own, and a test ends it as a supervisor does.
 
 import (
-	"context"
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,11 +18,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -46,21 +48,6 @@ var (
 	addrTestAsset = strings.Repeat("aa", 32)
 	addrTestQuote = strings.Repeat("bb", 32)
 )
-
-// endedRelays holds the host:port of each sessionRelay that has ended.
-var endedRelays sync.Map
-
-// A dial of an ended relay ends the goroutine that dials, which is the one place a maker's
-// loop can be ended from outside. Set before any test runs, as makers of other tests may
-// still be dialing while these run.
-func init() {
-	websocket.DefaultDialer.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if _, ended := endedRelays.Load(addr); ended {
-			runtime.Goexit()
-		}
-		return (&net.Dialer{}).DialContext(ctx, network, addr)
-	}
-}
 
 // liveConns holds the connections a fake server serves and counts the goroutines serving
 // them, so that a test can end them all.
@@ -91,6 +78,15 @@ func (s *liveConns) hold(c io.Closer) {
 		return
 	}
 	s.conns = append(s.conns, c)
+}
+
+// drain returns once every goroutine counted in has ended, which for a server whose clients
+// are gone is when it has read all they sent. The server takes no more connections.
+func (s *liveConns) drain() {
+	s.mu.Lock()
+	s.shut = true
+	s.mu.Unlock()
+	s.wg.Wait()
 }
 
 // close closes every connection and returns once every goroutine counted in has ended.
@@ -371,7 +367,6 @@ func (l *fakeLN) handle(c net.Conn) {
 type sessionRelay struct {
 	srv    *httptest.Server
 	live   liveConns
-	once   sync.Once
 	done   chan struct{} // closed when the relay ends
 	offers chan *seqobv1.Offer
 
@@ -431,21 +426,12 @@ func newSessionRelay(t *testing.T) *sessionRelay {
 	})
 	mux.HandleFunc("/v1/offers/cancel", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "{}") })
 	r.srv = httptest.NewServer(mux)
-	endedRelays.Delete(r.srv.Listener.Addr().String()) // an earlier relay may have had this port
 	t.Cleanup(func() {
-		r.end()
+		close(r.done)
+		r.live.close()
 		r.srv.Close()
 	})
 	return r
-}
-
-// end drops the maker's connection and waits for its handler. The maker cannot dial again.
-func (r *sessionRelay) end() {
-	r.once.Do(func() {
-		endedRelays.Store(r.srv.Listener.Addr().String(), true)
-		close(r.done)
-		r.live.close()
-	})
 }
 
 func (r *sessionRelay) nextOffer(t *testing.T) *seqobv1.Offer {
@@ -515,35 +501,106 @@ func (r *sessionRelay) awaitServing(t *testing.T, maker *btcec.PublicKey) {
 	}
 }
 
-// startMaker runs a maker of relay r. stop ends the relay and waits until the maker's loop
-// and each of its lifts have ended; the test's cleanup calls it too, before that of any
-// server or directory made earlier.
-func startMaker(t *testing.T, r *sessionRelay, run func()) (stop func()) {
-	t.Helper()
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		run()
+// addrTestMaker is a maker to run and the servers it runs against.
+type addrTestMaker struct {
+	Mode    string // as the -mode flag
+	Reverse bool   // lightning: sell the asset
+	Quote   string // subasset, subasset-sell: the quote asset, or none for bitcoin
+	Fills   bool   // lightning: settle 0-conf lifts and quote again after each
+
+	Key, Relay, Node, LNSocket, StateDir string
+}
+
+func (m addrTestMaker) run() error {
+	mk := loadOrGenKey(m.Key)
+	pub := mk.PubKey().SerializeCompressed()
+	switch m.Mode {
+	case "lightning":
+		cfg := submarineMakerConfig{relay: m.Relay, makerKey: mk, makerPubHex: hex.EncodeToString(pub), makerPubKey: pub,
+			asset: addrTestAsset, assetAmt: 1_000_000, btcSats: 50_000, expiry: time.Hour, seqRPCURL: m.Node, seqWallet: "xmm",
+			lnSocket: m.LNSocket, seqDelta: 1000, subAnchor: 3, onchainCltv: 144, reverse: m.Reverse, stateDir: m.StateDir}
+		if m.Fills {
+			cfg.spendFee, cfg.max0conf, cfg.requote = 1000, 1_000_000, true
+		}
+		runSubmarineMaker(cfg)
+	case "subasset":
+		runSubAssetMaker(subAssetMakerConfig{relay: m.Relay, makerKey: mk, makerPubHex: hex.EncodeToString(pub), makerPubKey: pub,
+			asset: addrTestAsset, assetAmt: 1_000_000, btcSats: 50_000, expiry: time.Hour, btcRPCURL: m.Node, btcWallet: "mm-btc",
+			btcChainName: "testnet4", quoteAsset: m.Quote, seqRPCURL: m.Node, seqWallet: "xmm", assetLnSock: m.LNSocket,
+			btcDelta: 144, minBTCConf: client.MinBTCLegDepth, stateDir: m.StateDir})
+	case "subasset-sell":
+		runSubAssetSellMaker(subAssetSellMakerConfig{relay: m.Relay, makerKey: mk, makerPubHex: hex.EncodeToString(pub), makerPubKey: pub,
+			asset: addrTestAsset, assetAmt: 1_000_000, btcSats: 50_000, expiry: time.Hour, btcRPCURL: m.Node, btcWallet: "mm-btc",
+			btcChainName: "testnet4", quoteAsset: m.Quote, seqRPCURL: m.Node, seqWallet: "xmm", assetLnSock: m.LNSocket,
+			btcDelta: 144, stateDir: m.StateDir})
+	default:
+		return fmt.Errorf("no maker of mode %q", m.Mode)
+	}
+	return fmt.Errorf("the maker returned")
+}
+
+const addrTestMakerEnv = "SEQOB_ADDR_TEST_MAKER"
+
+// TestWalletAddressMakerChild is the maker process startMaker starts. It ends on SIGTERM as
+// seqob-maker does: at once with no lift in flight, otherwise once the lift has ended.
+func TestWalletAddressMakerChild(t *testing.T) {
+	spec := os.Getenv(addrTestMakerEnv)
+	if spec == "" {
+		t.Skip("run by startMaker")
+	}
+	var m addrTestMaker
+	if err := json.Unmarshal([]byte(spec), &m); err != nil {
+		t.Fatal(err)
+	}
+	go func() { // the parent holds stdin open, so no maker outlives it
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		os.Exit(1)
 	}()
-	stop = func() {
-		r.end()
-		wg.Wait()
-		// The lifts run in goroutines only the maker knows. No other test runs these loops.
-		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(time.Millisecond) {
-			buf := make([]byte, 1<<20)
-			stacks := string(buf[:runtime.Stack(buf, true)])
-			if !strings.Contains(stacks, "seqob-maker.serveSub") {
-				return
-			}
-			if time.Now().After(deadline) {
-				t.Errorf("a lift outlived its maker by 30 s:\n%s", stacks)
-				return
-			}
+	armGracefulShutdown(time.Hour) // the parent's limit is the one that counts
+	t.Fatal(m.run())
+}
+
+// startMaker runs m in a process of its own. stop ends it with SIGTERM and returns once the
+// process is gone, with every lift ended. The test's cleanup kills a maker not stopped,
+// before the cleanup of any server or directory made earlier.
+func startMaker(t *testing.T, m addrTestMaker) (stop func()) {
+	t.Helper()
+	spec, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer // read only once the process is gone
+	cmd := exec.Command(os.Args[0], "-test.run=^TestWalletAddressMakerChild$")
+	// Under -race a process sleeps 1 s as it exits, unless told not to. It still exits 66 if
+	// it raced, which stop reports.
+	cmd.Env = append(os.Environ(), addrTestMakerEnv+"="+string(spec), "GORACE=atexit_sleep_ms=0 "+os.Getenv("GORACE"))
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if _, err := cmd.StdinPipe(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+		if t.Failed() {
+			t.Logf("maker process %d (%v):\n%s", cmd.Process.Pid, cmd.ProcessState, out.String())
+		}
+	})
+	return func() {
+		t.Helper()
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatalf("the maker ended before it was told to: %v", err)
+		}
+		limit := time.AfterFunc(30*time.Second, func() { _ = cmd.Process.Kill() })
+		defer limit.Stop()
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("the maker did not exit 0 on SIGTERM, with 30 s to do it: %v", err)
 		}
 	}
-	t.Cleanup(stop)
-	return stop
 }
 
 // submarineTaker funds its asset leg on the counting node and is paid on the fake
@@ -613,50 +670,28 @@ func TestSubmarineAndSubAssetQuotesTakeNoWalletAddress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub := mk.PubKey().SerializeCompressed()
-	sub := func(reverse bool) func(string, *countingNode, *fakeLN, string) {
-		return func(relay string, n *countingNode, l *fakeLN, dir string) {
-			runSubmarineMaker(submarineMakerConfig{relay: relay, makerKey: mk, makerPubHex: hex.EncodeToString(pub), makerPubKey: pub,
-				asset: addrTestAsset, assetAmt: 1_000_000, btcSats: 50_000, expiry: time.Hour, seqRPCURL: n.url(), seqWallet: "xmm",
-				lnSocket: l.path, seqDelta: 1000, subAnchor: 3, onchainCltv: 144, reverse: reverse, stateDir: dir})
-		}
-	}
-	buy := func(quote string) func(string, *countingNode, *fakeLN, string) {
-		return func(relay string, n *countingNode, l *fakeLN, dir string) {
-			runSubAssetMaker(subAssetMakerConfig{relay: relay, makerKey: mk, makerPubHex: hex.EncodeToString(pub), makerPubKey: pub,
-				asset: addrTestAsset, assetAmt: 1_000_000, btcSats: 50_000, expiry: time.Hour, btcRPCURL: n.url(), btcWallet: "mm-btc",
-				btcChainName: "testnet4", quoteAsset: quote, seqRPCURL: n.url(), seqWallet: "xmm", assetLnSock: l.path,
-				btcDelta: 144, minBTCConf: client.MinBTCLegDepth, stateDir: dir})
-		}
-	}
-	sell := func(quote string) func(string, *countingNode, *fakeLN, string) {
-		return func(relay string, n *countingNode, l *fakeLN, dir string) {
-			runSubAssetSellMaker(subAssetSellMakerConfig{relay: relay, makerKey: mk, makerPubHex: hex.EncodeToString(pub), makerPubKey: pub,
-				asset: addrTestAsset, assetAmt: 1_000_000, btcSats: 50_000, expiry: time.Hour, btcRPCURL: n.url(), btcWallet: "mm-btc",
-				btcChainName: "testnet4", quoteAsset: quote, seqRPCURL: n.url(), seqWallet: "xmm", assetLnSock: l.path,
-				btcDelta: 144, stateDir: dir})
-		}
-	}
 	for _, tc := range []struct {
-		name string
-		run  func(relay string, n *countingNode, l *fakeLN, dir string)
+		name  string
+		maker addrTestMaker
 	}{
-		{"submarine buy", sub(false)},
-		{"submarine sell", sub(true)},
-		{"subasset for bitcoin", buy("")},
-		{"subasset for a quote asset", buy(addrTestQuote)},
-		{"subasset-sell for bitcoin", sell("")},
-		{"subasset-sell for a quote asset", sell(addrTestQuote)},
+		{"submarine buy", addrTestMaker{Mode: "lightning"}},
+		{"submarine sell", addrTestMaker{Mode: "lightning", Reverse: true}},
+		{"subasset for bitcoin", addrTestMaker{Mode: "subasset"}},
+		{"subasset for a quote asset", addrTestMaker{Mode: "subasset", Quote: addrTestQuote}},
+		{"subasset-sell for bitcoin", addrTestMaker{Mode: "subasset-sell"}},
+		{"subasset-sell for a quote asset", addrTestMaker{Mode: "subasset-sell", Quote: addrTestQuote}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, l := newCountingNode(t), newFakeLN(t)
 			posted := map[string]bool{}
 			for i := 0; i < 10; i++ {
-				r, dir := newSessionRelay(t), t.TempDir()
-				stop := startMaker(t, r, func() { tc.run(r.srv.URL, n, l, dir) })
+				r, m := newSessionRelay(t), tc.maker
+				m.Key, m.Relay, m.Node, m.LNSocket, m.StateDir = hex.EncodeToString(mk.Serialize()), r.srv.URL, n.url(), l.path, t.TempDir()
+				stop := startMaker(t, m)
 				o := r.nextOffer(t)
 				r.awaitServing(t, mk.PubKey())
 				stop() // one maker at a time, so the calls below are this start's alone
+				r.live.drain()
 
 				if posted[o.GetOfferId()] {
 					t.Fatalf("start %d: posted offer %s, which an earlier start posted", i, o.GetOfferId())
@@ -685,13 +720,9 @@ func TestSubmarineFillClaimsToAWalletAddressAndRequotesWithout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub := mk.PubKey().SerializeCompressed()
-	r, n, l, dir := newSessionRelay(t), newCountingNode(t), newFakeLN(t), t.TempDir()
-	stop := startMaker(t, r, func() {
-		runSubmarineMaker(submarineMakerConfig{relay: r.srv.URL, makerKey: mk, makerPubHex: hex.EncodeToString(pub), makerPubKey: pub,
-			asset: addrTestAsset, assetAmt: 1_000_000, btcSats: 50_000, expiry: time.Hour, seqRPCURL: n.url(), seqWallet: "xmm",
-			lnSocket: l.path, seqDelta: 1000, subAnchor: 3, onchainCltv: 144, spendFee: 1000, max0conf: 1_000_000, requote: true, stateDir: dir})
-	})
+	r, n, l := newSessionRelay(t), newCountingNode(t), newFakeLN(t)
+	stop := startMaker(t, addrTestMaker{Mode: "lightning", Fills: true, Key: hex.EncodeToString(mk.Serialize()),
+		Relay: r.srv.URL, Node: n.url(), LNSocket: l.path, StateDir: t.TempDir()})
 	o := r.nextOffer(t)
 	r.awaitServing(t, mk.PubKey())
 	if got := countCalls(n.takeCalls(), "getnewaddress"); got != 0 {
