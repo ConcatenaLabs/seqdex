@@ -421,6 +421,7 @@ type quoteHold struct {
 }
 
 type fillHold struct {
+	cross      *crossReservation
 	proposal   Proposal
 	quote      *quoteHold // nil without one
 	size       int64
@@ -693,7 +694,7 @@ func (e *Engine) advance(now uint64) uint64 {
 		}
 	}
 	for _, l := range e.vaults {
-		if l.fill != nil && l.fill.proposal.ExpiresAt <= e.lastNow {
+		if f := l.fill; f != nil && f.proposal.ExpiresAt <= e.lastNow && (f.cross == nil || !f.cross.pinned) {
 			e.abort(l)
 		}
 	}
@@ -743,7 +744,10 @@ func (p Proposal) clone() Proposal {
 func (e *Engine) BeginFill(r FillRequest, o perpmath.Oracle, now uint64) (Proposal, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	now = e.advance(now)
+	return e.beginFillLocked(r, o, e.advance(now))
+}
+
+func (e *Engine) beginFillLocked(r FillRequest, o perpmath.Oracle, now uint64) (Proposal, error) {
 	expires := now + e.cfg.FillTTL
 	if expires < now {
 		return Proposal{}, fmt.Errorf("%w: time overflows", perprelay.ErrExpired)
@@ -830,6 +834,9 @@ func (e *Engine) inFlight(vaultID, digest [32]byte) (*ledger, error) {
 	if l.fill == nil || l.fill.proposal.Digest != digest {
 		return nil, ErrFill
 	}
+	if l.fill.cross != nil {
+		return nil, ErrBusy
+	}
 	return l, nil
 }
 
@@ -850,6 +857,9 @@ func (e *Engine) CommitFill(vaultID, digest [32]byte, trader func(digest [32]byt
 	if err != nil {
 		return [64]byte{}, err
 	}
+	if err := l.checkpointLocked(); err != nil {
+		return [64]byte{}, err
+	}
 	if !trader(digest) {
 		return [64]byte{}, fmt.Errorf("trader: %w", perprelay.ErrSignature)
 	}
@@ -857,6 +867,29 @@ func (e *Engine) CommitFill(vaultID, digest [32]byte, trader func(digest [32]byt
 	if err != nil {
 		return [64]byte{}, fmt.Errorf("maker: %w", err)
 	}
+	e.commitLocked(vaultID, l)
+	return sig, nil
+}
+
+// Check the exact successor before releasing a signature or changing inventory.
+func (l *ledger) checkpointLocked() error {
+	p := l.fill.proposal
+	if !NextSequence(l.state.Seq, p.Next.Seq) {
+		return perprelay.ErrStaleSeq
+	}
+	digest, err := p.Next.Commitment(l.vault.Domain)
+	if err != nil || digest != p.Digest {
+		return perprelay.ErrCheckpoint
+	}
+	return nil
+}
+
+// NextSequence checks a single state step within one funding epoch.
+func NextSequence(prev, next uint64) bool {
+	return next > prev && next-prev == 1
+}
+
+func (e *Engine) commitLocked(vaultID [32]byte, l *ledger) {
 	f := l.fill
 	l.state, l.fill = f.proposal.Next, nil
 	l.reserved -= f.proposal.Reserved
@@ -867,7 +900,6 @@ func (e *Engine) CommitFill(vaultID, digest [32]byte, trader func(digest [32]byt
 		e.trimQuotes(vaultID, f.quoteLimit)
 	}
 	e.inventory.set(vaultID, l.state.Positions)
-	return sig, nil
 }
 
 // Withdraw the fewest quotes needed to cover a close. Prefer the smallest

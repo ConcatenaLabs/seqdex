@@ -21,6 +21,20 @@
 // The command reports challenges for operator action at least every five
 // seconds when polls complete promptly. Pending challenges fail --once.
 // Without a vault the maker only publishes quotes and offers.
+//
+// --makers, --quotes ID and --locks print untrusted relay lists. --lock FILE
+// posts a signed LockNotice. --cross FILE accepts the relay JSON object with
+// terms, optional adaptor_a and adaptor_b, and optional completed_a. Supply
+// --cosignature HEX with completed_a for the other local vault signature.
+// The command verifies operator-supplied signatures and writes the result
+// to stdout. Keep the returned checkpoint even on relay errors.
+//
+// Use a stable chain_file path in a private writable directory. A signed
+// pair creates chain_file.VAULT.EPOCH.SEQ.cross before the POST. Keep this
+// file and the request across restarts. To finish a locked pair, repeat its
+// terms and adaptors with completed_a. After expiry this recovers the local
+// checkpoint without posting again. Restore the co-signed successor in the
+// vault configuration before publishing again.
 package main
 
 import (
@@ -38,11 +52,17 @@ import (
 )
 
 func run(ctx context.Context, args []string, output io.Writer) error {
+	return execute(ctx, args, output, output)
+}
+
+func execute(ctx context.Context, args []string, output, result io.Writer) error {
 	flags := flag.NewFlagSet("seqob-perpmaker", flag.ContinueOnError)
 	flags.SetOutput(output)
 	path := flags.String("config", "", "path to the maker JSON configuration")
 	once := flags.Bool("once", false, "run one challenge poll and publication")
 	relay := flags.String("relay-url", "", "override the HTTP relay base URL")
+	var action relayAction
+	action.flags(flags)
 	level := flags.String("log-level", "info", "debug, info, warn or error")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -60,18 +80,44 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	if err != nil {
 		return err
 	}
+	var missing string
 	flags.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "quotes", "lock", "cross", "cosignature":
+			if f.Value.String() == "" {
+				missing = f.Name
+			}
 		case "relay-url":
 			cfg.RelayURL = *relay
 		case "once":
 			cfg.Once = *once
 		}
 	})
+	if missing != "" {
+		return fmt.Errorf("--%s needs a value", missing)
+	}
+	if action.requested() && action.cross == "" {
+		return action.run(ctx, cfg, nil, result)
+	}
 	if cfg.Vault != nil && cfg.ChainFile == "" {
 		return errors.New("funded vault requires chain_file for watchtower monitoring")
 	}
-	d, err := perpmakerd.New(cfg, perpmakerd.Options{Logger: logger})
+	opts := perpmakerd.Options{Logger: logger}
+	var guard *chainGuard
+	if cfg.OracleFile == "" {
+		return errors.New("oracle_file required")
+	}
+	if cfg.ChainFile != "" {
+		guard, err = newGuard(cfg)
+		if err != nil {
+			return err
+		}
+		opts.Observer, opts.Feed = guard, guard
+	}
+	if action.requested() {
+		return action.run(ctx, cfg, guard, result)
+	}
+	d, err := perpmakerd.New(cfg, opts)
 	if err != nil {
 		return err
 	}
@@ -85,7 +131,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	err := run(ctx, os.Args[1:], os.Stderr)
+	err := execute(ctx, os.Args[1:], os.Stderr, os.Stdout)
 	stop()
 	if err != nil && !errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, "seqob-perpmaker:", err)
