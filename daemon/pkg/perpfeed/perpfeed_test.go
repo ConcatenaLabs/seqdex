@@ -180,6 +180,12 @@ func TestIngestRefusesBadRounds(t *testing.T) {
 		}
 	}
 	must(t, s.Ingest([]byte(`{"kind":"vote","checkpoint":"00"}`), t0))
+	// A line is bounded before it is parsed.
+	vote := append([]byte(`{"kind":"vote"}`), bytes.Repeat([]byte{' '}, 1<<20)...)
+	must(t, s.Ingest(vote[:1<<20], t0))
+	if err := s.Ingest(vote[:1<<20+1], t0); !errors.Is(err, perpfeed.ErrRecord) {
+		t.Errorf("a line over the bound: %v", err)
+	}
 	// Nothing refused was counted: signer 0 still is one of the five.
 	quorumStep(t, c, s, t0, f)
 	if _, err := s.Markets(perpfeed.USD, t0); err != nil {
@@ -515,6 +521,97 @@ func TestRecordCross(t *testing.T) {
 	}
 }
 
+func TestRecordCrossRefusesBadTerms(t *testing.T) {
+	t.Parallel()
+	c := feedtest.New()
+	maker := signerOf(c, 0)
+	cfg := c.Config()
+	cfg.TradeSigners = cfg.Committee[:1]
+	s := newStore(t, cfg)
+	eth := perpmath.Fill{MarketID: 1, Delta: 1, Price: 3000, Role: perpmath.Taker}
+	btc := perpmath.Fill{MarketID: 0, Delta: -1, Price: 60_000, Role: perpmath.Taker}
+	empty := crossing(maker, maker, t0, eth)
+	empty.A.Step.Fills = nil
+	ofBTC := crossing(maker, maker, t0, btc)
+	ofBTC.PricedInBTC = true
+	noBTC := crossing(maker, maker, t0, eth)
+	noBTC.PricedInBTC = true
+	a, b := [32]byte{1}, [32]byte{2}
+	for name, x := range map[string]*perprelay.CrossTerms{"no fills": empty, "BTC in BTC": ofBTC, "no BTC price": noBTC} {
+		if s.RecordCross(x, a, b, t0) {
+			t.Errorf("%s: recorded", name)
+		}
+	}
+	// Nothing refused has spent a digest.
+	if !s.RecordCross(crossing(maker, maker, t0, eth, btc), a, b, t0) {
+		t.Fatal("refused a good crossing")
+	}
+}
+
+// Requests read the clock before they wait for the store, so they may come to it
+// in another order than that of their times.
+func TestRecordCrossOutOfOrder(t *testing.T) {
+	t.Parallel()
+	c := feedtest.New()
+	maker, trader := signerOf(c, 0), signerOf(c, 1)
+	cfg := c.Config()
+	cfg.TradeSigners = cfg.Committee[:1]
+	fillOf := func(size int64) perpmath.Fill {
+		return perpmath.Fill{MarketID: 1, Delta: size, Price: 1, Role: perpmath.Taker}
+	}
+	tape := func(s *perpfeed.Store) []perpfeed.Trade {
+		t.Helper()
+		out, err := s.Trades(1, perpfeed.USD, perpfeed.MaxLimit)
+		must(t, err)
+		return out
+	}
+
+	s := newStore(t, cfg)
+	old, other := crossing(maker, trader, t0, fillOf(1)), [32]byte{99}
+	if !s.RecordCross(old, [32]byte{1}, other, t0) || !s.RecordCross(crossing(maker, trader, t0+901, fillOf(2)), [32]byte{2}, other, t0+901) {
+		t.Fatal("refused a good crossing")
+	}
+	// The second one had the first digest forgotten.
+	if s.RecordCross(old, [32]byte{1}, other, t0) || s.RecordCross(old, [32]byte{1}, other, t0+900) {
+		t.Fatal("a delayed request recorded a forgotten digest again")
+	}
+	if !s.RecordCross(crossing(maker, trader, t0+30, fillOf(3)), [32]byte{3}, other, t0+30) {
+		t.Fatal("refused a delayed crossing")
+	}
+	want := []perpfeed.Trade{{Price: "1", Size: "3", Side: "buy", TS: t0 + 901}, {Price: "1", Size: "2", Side: "buy", TS: t0 + 901}, {Price: "1", Size: "1", Side: "buy", TS: t0}}
+	if got := tape(s); !reflect.DeepEqual(got, want) {
+		t.Fatalf("tape: %+v", got)
+	}
+
+	// Each crossing is sent twice, over more than a window of times, all at once.
+	const n = 200
+	s = newStore(t, cfg)
+	var wg sync.WaitGroup
+	for _, k := range rand.New(rand.NewSource(1)).Perm(2 * n) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			k := k % n
+			at := uint32(t0 + 10*k)
+			s.RecordCross(crossing(maker, trader, at, fillOf(int64(k+1))), [32]byte{byte(k), 1}, other, int64(at))
+		}()
+	}
+	wg.Wait()
+	got, seen := tape(s), make(map[string]bool)
+	if len(got) == 0 {
+		t.Fatal("nothing recorded")
+	}
+	for k, x := range got {
+		if seen[x.Size] {
+			t.Errorf("crossing %s is on the tape twice", x.Size)
+		}
+		seen[x.Size] = true
+		if k > 0 && x.TS > got[k-1].TS {
+			t.Errorf("trade at %d is listed after one at %d", x.TS, got[k-1].TS)
+		}
+	}
+}
+
 func TestConfig(t *testing.T) {
 	t.Parallel()
 	for name, change := range map[string]func(*perpfeed.Config){
@@ -613,6 +710,93 @@ func TestFollow(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "hidden") {
 		t.Fatal("a source URL was logged")
+	}
+}
+
+// A server may answer a range with less than was asked for, here with less than one
+// line. Without a logger the standard one is used.
+func TestFollowShortRanges(t *testing.T) {
+	var out syncBuffer
+	log.SetOutput(&out)
+	defer log.SetOutput(os.Stderr)
+	const chunk, minutes = 16 << 10, 10
+	c := feedtest.New()
+	now := uint32(time.Now().Unix() / 60 * 60)
+	var b bytes.Buffer
+	for k := uint32(0); k < minutes; k++ {
+		for j := 0; j < 5; j++ {
+			line := feedtest.Line(c.Round(j, now-60*(minutes-1-k), feedtest.Flat(int64(1000+k))))
+			// As long as a signer's own, which has fields that are not read.
+			line = append([]byte(`{"unread":"`+strings.Repeat("x", 6<<10)+`",`), line[1:]...)
+			if len(line) <= 20<<10 {
+				t.Fatalf("a line of %d bytes", len(line))
+			}
+			b.Write(append(line, '\n'))
+		}
+	}
+	if b.Len() <= 1<<20 {
+		t.Fatalf("%d bytes are a single read", b.Len())
+	}
+	data := b.Bytes()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		from, to, _ := strings.Cut(strings.TrimPrefix(r.Header.Get("Range"), "bytes="), "-")
+		first, err1 := strconv.Atoi(from)
+		last, err2 := strconv.Atoi(to)
+		if err1 != nil || err2 != nil || first > last {
+			t.Errorf("range %q", r.Header.Get("Range"))
+		}
+		if first >= len(data) {
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		end := min(last+1, first+chunk, len(data))
+		w.Header().Set("Content-Range", "bytes "+strconv.Itoa(first)+"-"+strconv.Itoa(end-1)+"/"+strconv.Itoa(len(data)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(data[first:end])
+	}))
+	defer srv.Close()
+	cfg := c.Config()
+	cfg.Sources = []string{srv.URL, filepath.Join(t.TempDir(), "none")}
+	s := newStore(t, cfg)
+	stop := make(chan struct{})
+	defer close(stop)
+	s.Follow(stop, nil)
+	deadline := time.Now().Add(30 * time.Second)
+	for len(candles(t, s, 1, perpfeed.USD, 60)) != minutes || !strings.Contains(out.String(), "perp feed source 2: ") {
+		if time.Now().After(deadline) {
+			t.Fatalf("read %d minutes: %s", len(candles(t, s, 1, perpfeed.USD, 60)), out.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if strings.Contains(out.String(), "source 1") {
+		t.Fatalf("log: %s", out.String())
+	}
+}
+
+// Closing stop ends a request the server never answers, and is not logged.
+func TestFollowStops(t *testing.T) {
+	t.Parallel()
+	asked, ended := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(asked)
+		<-r.Context().Done()
+		close(ended)
+	}))
+	defer srv.Close()
+	cfg := feedtest.New().Config()
+	cfg.Sources = []string{srv.URL}
+	var out syncBuffer
+	stop := make(chan struct{})
+	newStore(t, cfg).Follow(stop, log.New(&out, "", 0))
+	<-asked
+	closed := time.Now()
+	close(stop)
+	<-ended
+	if d := time.Since(closed); d > 5*time.Second { // the client gives up after ten
+		t.Fatalf("the request ended after %v", d)
+	}
+	if out.String() != "" {
+		t.Fatalf("log: %s", out.String())
 	}
 }
 

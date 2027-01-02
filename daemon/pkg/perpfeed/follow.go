@@ -2,6 +2,7 @@ package perpfeed
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -72,8 +73,20 @@ func checkSource(src string) error {
 }
 
 // Follow reads the sources until stop closes. Each is read from where it was left,
-// fails alone and is tried again.
+// fails alone and is tried again. Closing stop also ends a request under way. A nil
+// logger is the standard one.
 func (s *Store) Follow(stop <-chan struct{}, logger *log.Logger) {
+	if len(s.sources) == 0 {
+		return
+	}
+	if logger == nil {
+		logger = log.Default()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-stop
+		cancel()
+	}()
 	client := &http.Client{Timeout: readTimeout, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
@@ -89,7 +102,10 @@ func (s *Store) Follow(stop <-chan struct{}, logger *log.Logger) {
 						return
 					default:
 					}
-					lines, again, err := t.next()
+					lines, again, err := t.next(ctx)
+					if ctx.Err() != nil {
+						return
+					}
 					if err != nil {
 						trouble = err.Error()
 					}
@@ -125,9 +141,9 @@ type tail struct {
 }
 
 // next returns the next complete lines, and whether there may be more at once.
-func (t *tail) next() (lines [][]byte, more bool, err error) {
+func (t *tail) next(ctx context.Context) (lines [][]byte, more bool, err error) {
 	if !t.started {
-		size, err := t.size()
+		size, err := t.size(ctx)
 		if err != nil {
 			return nil, false, err
 		}
@@ -136,13 +152,13 @@ func (t *tail) next() (lines [][]byte, more bool, err error) {
 	}
 	var data []byte
 	if t.offset == 0 {
-		if data, err = t.read(0, maxRead); err != nil {
+		if data, err = t.read(ctx, 0, maxRead); err != nil {
 			return nil, false, err
 		}
 	} else {
 		// The byte before the offset ended a line. If it does not any more, the
 		// log is another one. Steps already taken are not counted twice.
-		if data, err = t.read(t.offset-1, maxRead+1); err != nil {
+		if data, err = t.read(ctx, t.offset-1, maxRead+1); err != nil {
 			return nil, false, err
 		}
 		if len(data) == 0 || !t.inside && data[0] != '\n' {
@@ -188,7 +204,7 @@ func (t *tail) open() (*os.File, int64, error) {
 	return f, info.Size(), err
 }
 
-func (t *tail) size() (int64, error) {
+func (t *tail) size(ctx context.Context) (int64, error) {
 	if !isURL(t.src) {
 		f, size, err := t.open()
 		if err != nil {
@@ -196,15 +212,27 @@ func (t *tail) size() (int64, error) {
 		}
 		return size, f.Close()
 	}
-	_, size, err := t.get(0, 1)
+	_, size, err := t.get(ctx, 0, 1)
 	return size, err
 }
 
-// read returns up to n bytes from an offset, and none past the end.
-func (t *tail) read(offset, n int64) ([]byte, error) {
+// read returns n bytes from an offset, or fewer at the end of the log. A server may
+// answer a range with its first part only, so the rest is asked for until then.
+func (t *tail) read(ctx context.Context, offset, n int64) ([]byte, error) {
 	if isURL(t.src) {
-		data, _, err := t.get(offset, n)
-		return data, err
+		var data []byte
+		for {
+			have := int64(len(data))
+			part, size, err := t.get(ctx, offset+have, n-have)
+			if err != nil {
+				return nil, err
+			}
+			data = append(data, part...)
+			have = int64(len(data))
+			if len(part) == 0 || have >= n || offset+have >= size {
+				return data, nil
+			}
+		}
 	}
 	f, _, err := t.open()
 	if err != nil {
@@ -216,8 +244,8 @@ func (t *tail) read(offset, n int64) ([]byte, error) {
 
 // get reads a byte range and the size of the whole log. The server must honour
 // Range, or each poll would fetch a growing log from its start.
-func (t *tail) get(offset, n int64) ([]byte, int64, error) {
-	req, err := http.NewRequest(http.MethodGet, t.src, nil)
+func (t *tail) get(ctx context.Context, offset, n int64) ([]byte, int64, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.src, nil)
 	if err != nil {
 		return nil, 0, errors.New("invalid source URL")
 	}

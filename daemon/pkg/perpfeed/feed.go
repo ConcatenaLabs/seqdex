@@ -138,6 +138,9 @@ type Store struct {
 	history  [perpmath.MarketCount][2]history // by market and unit
 	fills    [perpmath.MarketCount][2][]fill  // oldest first
 	crossed  map[[32]byte]int64               // digest to when it may be forgotten
+	// lastCrossAt is the newest time digests were forgotten at. Requests read the
+	// clock before they take mu, so a later one may come with an earlier time.
+	lastCrossAt int64
 }
 
 // New checks the configuration. It reads no source: see Follow.
@@ -167,6 +170,9 @@ func New(c Config) (*Store, error) {
 // Only signed bytes count: the other fields of a line are never read. A record
 // already held is not an error.
 func (s *Store) Ingest(line []byte, now int64) error {
+	if len(line) > maxRead {
+		return fmt.Errorf("%w: a line of over %d bytes", ErrRecord, maxRead)
+	}
 	var r struct {
 		Kind      string `json:"kind"`
 		Cert      string `json:"cert"`
@@ -360,15 +366,14 @@ func (s *Store) ingestCert(raw []byte, now int64) error {
 // Anyone can complete a crossing of two invented vaults. So one leg must carry the
 // signature of a configured trade signer, over a state of about now that has not
 // been recorded. The caller has verified the terms and both signatures, and a and b
-// are the digests they sign.
+// are the digests they sign. A crossing without fills, or priced in BTC without a
+// market beside BTC and a BTC price, is refused.
 func (s *Store) RecordCross(t *perprelay.CrossTerms, a, b [32]byte, now int64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for d, until := range s.crossed {
-		if until < now {
-			delete(s.crossed, d)
-		}
-	}
+	// A delayed request must not see a digest as new once it was forgotten, nor put
+	// its fills behind newer ones.
+	at := max(now, s.lastCrossAt)
 	legs := []struct {
 		leg    *perprelay.Leg
 		digest [32]byte
@@ -378,13 +383,13 @@ func (s *Store) RecordCross(t *perprelay.CrossTerms, a, b [32]byte, now int64) b
 		if !s.signers[l.leg.Signer] {
 			continue
 		}
-		at := int64(l.leg.Next.Time)
-		if _, seen := s.crossed[l.digest]; seen || at < now-fillWindow || at > now+fillWindow {
+		signed := int64(l.leg.Next.Time)
+		if _, seen := s.crossed[l.digest]; seen || signed < at-fillWindow || signed > now+fillWindow {
 			return false
 		}
-		vouched[l.digest] = at + fillWindow
+		vouched[l.digest] = signed + fillWindow
 	}
-	if len(vouched) == 0 || len(s.crossed)+len(vouched) > maxFills {
+	if len(vouched) == 0 || len(t.A.Step.Fills) == 0 {
 		return false
 	}
 	// Leg B has the same fills with the sides and roles exchanged.
@@ -397,11 +402,23 @@ func (s *Store) RecordCross(t *perprelay.CrossTerms, a, b [32]byte, now int64) b
 		}
 		prices[f.MarketID] = f.Price
 	}
+	if t.PricedInBTC && (t.MarketID == 0 || prices[0] == 0) {
+		return false
+	}
+	s.lastCrossAt = at
+	for d, until := range s.crossed {
+		if until < at {
+			delete(s.crossed, d)
+		}
+	}
+	if len(s.crossed)+len(vouched) > maxFills {
+		return false
+	}
 	for d, until := range vouched {
 		s.crossed[d] = until
 	}
 	for j, f := range t.A.Step.Fills {
-		x := fill{ts: now, size: f.Delta, price: price{f.Price, 1}, buy: (f.Delta > 0) == (f.Role == perpmath.Taker)}
+		x := fill{ts: at, size: f.Delta, price: price{f.Price, 1}, buy: (f.Delta > 0) == (f.Role == perpmath.Taker)}
 		if x.size < 0 {
 			x.size = -x.size
 		}
@@ -425,11 +442,15 @@ func (s *Store) addFill(id int, unit Unit, x fill, usd *big.Int) {
 }
 
 // Markets returns the markets of the last certified minute, in catalog order. An
-// old minute is no price at all: a page takes orders against what it is given.
+// old minute is no price at all: a page takes orders against what it is given. Nor
+// is one ahead of the clock, which may have been set back since.
 func (s *Store) Markets(unit Unit, now int64) ([]Market, error) {
+	if unit > BTC {
+		return nil, ErrMarket // as checkPair has it
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.latest == 0 || now-int64(s.latest) > maxAge {
+	if s.latest == 0 || now-int64(s.latest) > maxAge || int64(s.latest) > now+maxAhead {
 		return nil, ErrUnavailable
 	}
 	out := make([]Market, 0, perpmath.MarketCount)
@@ -445,7 +466,7 @@ func (s *Store) Markets(unit Unit, now int64) ([]Market, error) {
 			m.SessionOpen, m.Halted = f.Open && btc.Open, f.Halted || btc.Halted
 		} else {
 			m.Funding = f.Funding.String()
-			if now-int64(s.certStep) <= maxAge {
+			if s.certStep != 0 && now-int64(s.certStep) <= maxAge && int64(s.certStep) <= now+maxAhead {
 				m.FundingRateE8 = "0" // nothing accrues while a market is closed
 				if f.Open && !f.Halted {
 					m.FundingRateE8 = strconv.FormatInt(perpmath.FundingRate(s.premiums[id]), 10)

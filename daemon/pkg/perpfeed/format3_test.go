@@ -4,8 +4,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math/big"
 	"os"
 	"testing"
+
+	"github.com/aejkcs50/seqdex/daemon/pkg/perpmath"
 )
 
 // The votes of the oracle's own certificate. It is of two markets, so Ingest would
@@ -131,5 +134,42 @@ func TestPriceText(t *testing.T) {
 	}
 	if a, b := (price{1e16 - 1, 1e16}), (price{1e16 - 2, 1e16 - 1}); !b.less(a) || a.less(b) || a.less(a) {
 		t.Error("ratios that differ by 1 in 10^32 compare wrongly")
+	}
+}
+
+// The states Ingest does not lead to unless the clock is set back.
+func TestMarketsBounds(t *testing.T) {
+	t.Parallel()
+	const now = 120 // less than maxAge, so a zero step is not old by itself
+	ready := func(latest, cert uint32) *Store {
+		s := &Store{latest: latest, certStep: cert}
+		for id := range s.feeds {
+			s.feeds[id] = perpmath.Feed{Mark: 1, TWAP: 1, Funding: new(big.Int), Open: true}
+		}
+		return s
+	}
+	for _, s := range []*Store{{}, ready(60, 60)} {
+		if _, err := s.Markets(Unit(2), now); !errors.Is(err, ErrMarket) {
+			t.Errorf("unknown unit: %v", err)
+		}
+	}
+	for _, x := range []struct {
+		latest, cert uint32
+		err          error
+		rate         bool
+	}{
+		{0, 0, ErrUnavailable, false},
+		{60, 0, nil, false},
+		{60, 60, nil, true},
+		{now + maxAhead, now + maxAhead, nil, true},
+		{60, now + maxAhead + 1, nil, false},
+		{now + maxAhead + 1, 60, ErrUnavailable, false},
+	} {
+		m, err := ready(x.latest, x.cert).Markets(USD, now)
+		if !errors.Is(err, x.err) {
+			t.Errorf("%+v: %v", x, err)
+		} else if err == nil && (m[1].FundingRateE8 != "") != x.rate {
+			t.Errorf("%+v: rate %q", x, m[1].FundingRateE8)
+		}
 	}
 }

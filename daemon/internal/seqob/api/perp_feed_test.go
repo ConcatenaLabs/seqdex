@@ -204,13 +204,16 @@ func TestPerpFeedRefusals(t *testing.T) {
 		for _, method := range []string{"POST", "PUT", "DELETE"} {
 			relayHTTP(t, h, method, path, nil, 405, nil)
 		}
-		for _, q := range []string{"?priced_in=", "?priced_in=btc", "?priced_in=EUR"} {
+		for _, q := range []string{"?priced_in=", "?priced_in=btc", "?priced_in=EUR",
+			"?priced_in=%ZZ", "?priced_in=USD&priced_in=BTC", "?priced_in=USD&priced_in=USD", "?priced_in=USD;limit=1", "?limit=%ZZ"} {
 			relayHTTP(t, h, "GET", path+q, nil, 400, nil)
 		}
 	}
 	for _, path := range []string{
 		candlesURL + "?interval=61", candlesURL + "?interval=0", candlesURL + "?interval=-60", candlesURL + "?interval=1h", candlesURL + "?interval=",
 		candlesURL + "?interval=604801", candlesURL + "?interval=99999999999999999999", candlesURL + "?limit=0", candlesURL + "?limit=1001", candlesURL + "?limit=x",
+		candlesURL + "?interval=60&interval=bad", candlesURL + "?interval=060", candlesURL + "?limit=+10", candlesURL + "?limit=%2B10",
+		tradesURL + "?limit=+10", tradesURL + "?limit=%2B10", tradesURL + "?limit=010", tradesURL + "?limit=10&limit=10",
 		tradesURL + "?limit=0", tradesURL + "?limit=1001", tradesURL + "?limit=1.5", tradesURL + "?limit=",
 		"/v1/perp/market/0/candles?priced_in=BTC", "/v1/perp/market/0/trades?priced_in=BTC",
 	} {

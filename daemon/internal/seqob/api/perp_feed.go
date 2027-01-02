@@ -24,6 +24,21 @@ func perpMarketID(raw string) (uint8, error) {
 	return uint8(id), nil
 }
 
+// perpQuery reads a query strictly: a part that does not parse, or a name given
+// twice, is an error and not a default.
+func perpQuery(r *http.Request) (url.Values, error) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return nil, errors.New("malformed query")
+	}
+	for name := range q {
+		if len(q[name]) > 1 {
+			return nil, errors.New("repeated query parameter")
+		}
+	}
+	return q, nil
+}
+
 // perpUnit reads priced_in. Absent, a price is in USD.
 func perpUnit(q url.Values) (perpfeed.Unit, error) {
 	switch v := q.Get("priced_in"); {
@@ -35,13 +50,15 @@ func perpUnit(q url.Values) (perpfeed.Unit, error) {
 	return 0, errors.New("priced_in is USD or BTC")
 }
 
-// perpNumber reads a positive whole number, or def when it is absent.
+// perpNumber reads a positive whole number in plain decimal digits, or def when it
+// is absent.
 func perpNumber(q url.Values, name string, def, most int64) (int64, error) {
 	if !q.Has(name) {
 		return def, nil
 	}
-	n, err := strconv.ParseInt(q.Get(name), 10, 64)
-	if err != nil || n < 1 || n > most {
+	raw := q.Get(name)
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < 1 || n > most || strconv.FormatInt(n, 10) != raw {
 		return 0, errors.New(name + " is a whole number from 1 to " + strconv.FormatInt(most, 10))
 	}
 	return n, nil
@@ -69,7 +86,12 @@ func (s *Server) handlePerpMarkets(w http.ResponseWriter, r *http.Request) {
 	if f == nil {
 		return
 	}
-	unit, err := perpUnit(r.URL.Query())
+	q, err := perpQuery(r)
+	if err != nil {
+		httpErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	unit, err := perpUnit(q)
 	if err != nil {
 		httpErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -101,7 +123,11 @@ func (s *Server) handlePerpMarket(w http.ResponseWriter, r *http.Request) {
 	if f == nil {
 		return
 	}
-	q := r.URL.Query()
+	q, err := perpQuery(r)
+	if err != nil {
+		httpErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	unit, err := perpUnit(q)
 	if err != nil {
 		httpErr(w, http.StatusBadRequest, err.Error())
