@@ -3,6 +3,7 @@ package grpc_handler
 import (
 	"encoding/hex"
 	"fmt"
+	"strings"
 
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/vulpemventures/go-elements/elementsutil"
@@ -118,7 +119,7 @@ func parseInputs(ins []*pb.Input) ([]application.Input, error) {
 	inputs := make([]application.Input, 0, len(ins))
 	for _, in := range ins {
 		inputs = append(inputs, application.Input{
-			TxID:          in.GetTxid(),
+			TxID:          strings.ToLower(in.GetTxid()),
 			VOut:          in.GetIndex(),
 			Script:        in.GetScript(),
 			ScriptSigSize: int(in.GetScriptsigSize()),
