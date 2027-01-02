@@ -57,6 +57,7 @@ func (c *seenCache) prune(now uint64) {
 func (c *seenCache) add(key [32]byte, now uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.prune(now) // an expired entry must not stand in for a new one
 	if _, ok := c.byKey[key]; !ok {
 		c.byKey[key] = struct{}{}
 		c.order.PushBack(seenEntry{key, now + c.ttl})

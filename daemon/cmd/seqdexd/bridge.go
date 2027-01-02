@@ -50,18 +50,26 @@ type bridgeTopic struct {
 	path  string
 	// ready means that the last session succeeded. Lock notices do not name a
 	// chain, and only the sync endpoint refuses a topic of another one.
-	ready     bool
+	ready bool
+	// silent means that an exchange got no answer, and no session has succeeded
+	// since.
+	silent    bool
 	paused    time.Time
 	lastError string
 	envelopes map[[32]byte]bridgeEnvelope // by envelope ID
 	posts     map[[32]byte]postState      // by record ID
-	withdrawn map[[32]byte]uint64         // record IDs, until this time
+	// withdrawn holds record IDs until the cancellation expires. A maker cancels
+	// an envelope, but the bridge withdraws the record in it: no other envelope
+	// with the same record, whoever signed it, brings it back in either direction.
+	// To list again, the maker signs a new record.
+	withdrawn map[[32]byte]uint64
 }
 
 type envelopeSlot struct{ maker, offer [32]byte }
 
 type bridgeEnvelope struct {
 	slot    envelopeSlot
+	nonce   uint64
 	expires uint64
 	cancel  bool
 	record  *record // nil if unusable
@@ -141,13 +149,21 @@ func (b *bridge) run(ctx context.Context, m *relayp2p.Mesh) {
 		case <-ticker.C:
 			b.reconcile(ctx)
 		case e := <-b.events:
-			t := b.byTopic[e.Topic]
-			env := t.read(e.SigningDigest(), e)
-			if t.ready && !env.cancel && env.record != nil {
-				if err := b.post(ctx, t, env.record); err != nil && ctx.Err() == nil {
-					t.report(err)
-				}
-			}
+			b.gossip(ctx, e)
+		}
+	}
+}
+
+// gossip handles one envelope that the mesh just accepted.
+func (b *bridge) gossip(ctx context.Context, e *relaymesh.Envelope) {
+	t := b.byTopic[e.Topic]
+	env := t.read(e.SigningDigest(), e)
+	switch {
+	case env.cancel:
+		t.withdraw(map[envelopeSlot]bridgeEnvelope{env.slot: env})
+	case t.ready && env.record != nil:
+		if err := b.post(ctx, t, env.record); err != nil && ctx.Err() == nil {
+			t.report(err)
 		}
 	}
 }
@@ -177,8 +193,8 @@ func (t *bridgeTopic) read(id [32]byte, e *relaymesh.Envelope) bridgeEnvelope {
 		return env
 	}
 	env = bridgeEnvelope{
-		slot: envelopeSlot{e.MakerPubkey, e.OfferID}, expires: e.ExpiresAtUnix,
-		cancel: e.Kind == relaymesh.KindOfferCancel,
+		slot: envelopeSlot{e.MakerPubkey, e.OfferID}, nonce: e.Nonce,
+		expires: e.ExpiresAtUnix, cancel: e.Kind == relaymesh.KindOfferCancel,
 	}
 	if !env.cancel {
 		// Anyone may relay a record, so its maker need not have signed e.
@@ -188,12 +204,25 @@ func (t *bridgeTopic) read(id [32]byte, e *relaymesh.Envelope) bridgeEnvelope {
 	return env
 }
 
-// load returns the records on the mesh by ID and by slot, keeping the latest of
-// each slot.
+// withdraw marks the records of cancelled envelopes. Only the maker of a record
+// can withdraw it, and only by cancelling an envelope the bridge has read.
+func (t *bridgeTopic) withdraw(cancels map[envelopeSlot]bridgeEnvelope) {
+	for _, env := range t.envelopes {
+		c, ok := cancels[env.slot]
+		// A queued cancellation may be older than an envelope read from the store.
+		if ok && env.nonce < c.nonce && env.record != nil && env.record.maker == env.slot.maker {
+			t.withdrawn[env.record.id] = max(t.withdrawn[env.record.id], c.expires)
+		}
+	}
+}
+
+// load returns the latest record on the mesh for each slot. byID leaves out the
+// withdrawn ones. bySlot keeps them, as an older record that they replaced must
+// not take their place.
 func (t *bridgeTopic) load(store *relaymesh.Store) (byID, bySlot map[[32]byte]*record) {
 	now := unix()
 	live := make(map[[32]byte]bridgeEnvelope)
-	cancels := make(map[envelopeSlot]uint64)
+	cancels := make(map[envelopeSlot]bridgeEnvelope)
 	for _, key := range store.Keys(t.topic, now) {
 		env, ok := t.envelopes[key.ID]
 		if !ok {
@@ -205,17 +234,12 @@ func (t *bridgeTopic) load(store *relaymesh.Store) (byID, bySlot map[[32]byte]*r
 		}
 		live[key.ID] = env
 		if env.cancel {
-			cancels[env.slot] = env.expires
+			cancels[env.slot] = env
 		}
 	}
-	// seqobd cannot withdraw a record. Do not announce one again that its maker
-	// has taken off the mesh.
-	for _, env := range t.envelopes {
-		until, cancelled := cancels[env.slot]
-		if cancelled && env.record != nil && env.record.maker == env.slot.maker {
-			t.withdrawn[env.record.id] = until
-		}
-	}
+	// seqobd cannot withdraw a record. Do not pass one on, either way, that its
+	// maker has taken off the mesh.
+	t.withdraw(cancels)
 	for id, until := range t.withdrawn {
 		if until <= now {
 			delete(t.withdrawn, id)
@@ -229,13 +253,15 @@ func (t *bridgeTopic) load(store *relaymesh.Store) (byID, bySlot map[[32]byte]*r
 		if r == nil || (r.expires != 0 && r.expires <= now) {
 			continue
 		}
-		if best := bySlot[r.slot]; best == nil || r.seq > best.seq || r.seq == best.seq && string(r.id[:]) < string(best.id[:]) {
+		if r.supersedes(bySlot[r.slot]) {
 			bySlot[r.slot] = r
 		}
 	}
 	byID = make(map[[32]byte]*record, len(bySlot))
 	for _, r := range bySlot {
-		byID[r.id] = r
+		if _, withdrawn := t.withdrawn[r.id]; !withdrawn {
+			byID[r.id] = r
+		}
 	}
 	for id := range t.posts {
 		if byID[id] == nil {
@@ -246,37 +272,52 @@ func (t *bridgeTopic) load(store *relaymesh.Store) (byID, bySlot map[[32]byte]*r
 }
 
 // reconcile runs one round over all topics, or up to the first failed exchange so
-// that a silent seqobd costs one timeout and not one for each topic.
+// that a silent seqobd costs one timeout and not one for each topic. Each round
+// starts at another topic, however the last one ended.
 func (b *bridge) reconcile(ctx context.Context) {
+	start := b.turn
+	b.turn++
 	var busy []*bridgeTopic
 	queues := make(map[*bridgeTopic][]*record)
 	for i := range b.topics {
-		t := b.topics[(b.turn+i)%len(b.topics)]
+		t := b.topics[(start+i)%len(b.topics)]
+		if t.silent {
+			// This may end the round, so first post what the others have queued.
+			if !b.drain(ctx, busy, queues) {
+				return
+			}
+			busy = nil
+		}
 		queue, err := b.compare(ctx, t)
 		if ctx.Err() != nil {
 			return
 		}
 		t.report(err)
-		if unreachable(err) {
+		if t.silent = unreachable(err); t.silent {
 			return
 		}
 		if len(queue) > 0 {
 			busy, queues[t] = append(busy, t), queue
 		}
 	}
-	b.turn++
-	// Take turns, so that a flood on one topic leaves room for the others.
+	b.drain(ctx, busy, queues)
+}
+
+// drain posts the queues of the busy topics. It reports whether the round may go
+// on, which a failed exchange ends. The topics take turns, so that a flood on one
+// leaves room for the others.
+func (b *bridge) drain(ctx context.Context, busy []*bridgeTopic, queues map[*bridgeTopic][]*record) bool {
 	for len(busy) > 0 {
 		var next []*bridgeTopic
 		for _, t := range busy {
 			err := b.post(ctx, t, queues[t][0])
 			if ctx.Err() != nil {
-				return
+				return false
 			}
 			if err != nil {
 				t.report(err)
 				if unreachable(err) {
-					return
+					return false
 				}
 				continue
 			}
@@ -286,6 +327,7 @@ func (b *bridge) reconcile(ctx context.Context) {
 		}
 		busy = next
 	}
+	return true
 }
 
 // compare finds the difference for one topic. It announces what only seqobd holds
@@ -336,7 +378,7 @@ func (b *bridge) announce(ctx context.Context, t *bridgeTopic, listed []*record,
 		if _, withdrawn := t.withdrawn[r.id]; withdrawn || ours[r.id] != nil {
 			continue
 		}
-		if latest := bySlot[r.slot]; latest != nil && latest.seq >= r.seq {
+		if !r.supersedes(bySlot[r.slot]) {
 			continue
 		}
 		e, err := b.envelope(t.topic, r)
@@ -371,9 +413,12 @@ func (b *bridge) envelope(t relaymesh.Topic, r *record) (*relaymesh.Envelope, er
 	return e, nil
 }
 
-// post offers a record to seqobd unless it is held back. An error means that the
-// topic should rest, and not that the record was refused.
+// post offers a record to seqobd unless it is withdrawn or held back. An error
+// means that the topic should rest, and not that the record was refused.
 func (b *bridge) post(ctx context.Context, t *bridgeTopic, r *record) error {
+	if _, withdrawn := t.withdrawn[r.id]; withdrawn {
+		return nil
+	}
 	now := time.Now()
 	state := t.posts[r.id]
 	if now.Before(state.next) || now.Before(t.paused) || r.expires != 0 && r.expires <= unix() {
@@ -386,6 +431,7 @@ func (b *bridge) post(ctx context.Context, t *bridgeTopic, r *record) error {
 		state.next, err = now.Add(state.delay), nil
 	case 0:
 		if err != nil {
+			t.silent = unreachable(err)
 			t.paused = now.Add(bridgePause)
 			return err
 		}

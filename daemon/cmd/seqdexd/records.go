@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
@@ -24,6 +25,14 @@ type record struct {
 	expires uint64 // unix seconds, zero if set by block height
 	payload []byte
 	message interface{} // JSON body
+}
+
+// supersedes is the one order of records in a slot, for both directions of the
+// bridge. Authors must raise seq with every new record. If one signs two records
+// with the same seq, the lower ID wins, so that all bridges pick the same one in
+// whatever order they see them. seqobd itself keeps the one it accepted first.
+func (r *record) supersedes(o *record) bool {
+	return o == nil || r.seq > o.seq || r.seq == o.seq && bytes.Compare(r.id[:], o.id[:]) < 0
 }
 
 var (

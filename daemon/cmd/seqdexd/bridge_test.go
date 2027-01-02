@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -500,6 +501,186 @@ func TestBridgeStopsAtUnreachableSeqobd(t *testing.T) {
 	}
 	if failed != 1 {
 		t.Fatalf("%d topics tried", failed)
+	}
+}
+
+// Topics that never answer cost one failed exchange in a round and do not keep
+// the others from reconciling in both directions.
+func TestBridgeSilentTopicsDoNotStarveOthers(t *testing.T) {
+	g := chainID(t)
+	locks, makers, quotes := relaymesh.LocksTopic(g), relaymesh.PerpMakersTopic(g), relaymesh.PerpQuotesTopic(g, 1)
+	for _, test := range []struct {
+		name    string
+		syncs   []relaymesh.Topic // whose sync gets no answer
+		post    string            // path whose POST gets no answer
+		healthy []relaymesh.Topic
+	}{
+		{"first sync", []relaymesh.Topic{locks}, "", []relaymesh.Topic{makers, quotes}},
+		{"middle sync", []relaymesh.Topic{makers}, "", []relaymesh.Topic{quotes}},
+		{"two syncs", []relaymesh.Topic{locks, makers}, "", []relaymesh.Topic{quotes}},
+		{"record posts", nil, "/v1/perp/makers", []relaymesh.Topic{quotes}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			real := newSeqobd(t, chain)
+			var failures atomic.Int32
+			s := counted(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				silent := r.Method == http.MethodPost && r.URL.Path == test.post
+				for _, topic := range test.syncs {
+					silent = silent || r.URL.Path == "/v1/relay/sync" && strings.Contains(string(body), topic.String())
+				}
+				if silent {
+					failures.Add(1)
+					panic(http.ErrAbortHandler) // the client sees no response
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				real.Config.Handler.ServeHTTP(w, r)
+			}))
+			n := newNode(t, bridgeOptions(t, s.URL), false)
+			if len(n.topics) != 3 {
+				t.Fatalf("%d topics", len(n.topics))
+			}
+			paths := map[relaymesh.Topic]string{makers: "/v1/perp/makers", quotes: quotesPath}
+			// Several records for each topic, as one may slip through before a failure.
+			const each = 3
+			for i := byte(1); i <= each; i++ {
+				ours, theirs := newSigner(t), newSigner(t)
+				offer, quote := ours.offer(t, 1), ours.quote(t, i)
+				n.put(t, ours.envelope(t, makers, i, offer.Encode()))
+				n.put(t, ours.envelope(t, quotes, i, quote.Encode()))
+				real.post(t, paths[makers], theirs.offer(t, 1))
+				real.post(t, paths[quotes], theirs.quote(t, i))
+			}
+			for round := range 2 * len(n.topics) {
+				before := failures.Load()
+				n.byTopic[makers].paused = time.Time{} // as if bridgePause had passed
+				n.reconcile(context.Background())
+				if failed := failures.Load() - before; failed > 1 {
+					t.Fatalf("round %d had %d failed exchanges", round, failed)
+				}
+			}
+			if failed := failures.Load(); failed < 2 {
+				t.Fatalf("only %d failed exchanges", failed)
+			}
+			for _, topic := range test.healthy {
+				if c := strings.Count(real.get(t, paths[topic]), `"Maker"`); c != 2*each {
+					t.Errorf("%s: seqobd has %d records, want %d", topic, c, 2*each)
+				}
+				if c := len(n.Store().Keys(topic, unix())); c != 2*each {
+					t.Errorf("%s: the mesh has %d records, want %d", topic, c, 2*each)
+				}
+			}
+		})
+	}
+}
+
+func (s signer) cancel(t *testing.T, topic relaymesh.Topic, id byte, nonce uint64) *relaymesh.Envelope {
+	t.Helper()
+	e := s.envelope(t, topic, id, []byte("x"))
+	e.Kind, e.Nonce = relaymesh.KindOfferCancel, nonce
+	e.Signature = s.sign(t, e.SigningDigest())
+	return e
+}
+
+// A withdrawal is for the record, whatever other envelopes still carry it.
+func TestBridgeWithdrawnRecordInOtherEnvelopes(t *testing.T) {
+	ctx := context.Background()
+	makers := relaymesh.PerpMakersTopic(chainID(t))
+	for _, gossiped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("gossiped=%v", gossiped), func(t *testing.T) {
+			s := newSeqobd(t, chain)
+			n := newNode(t, bridgeOptions(t, s.URL), false)
+			n.reconcile(ctx)
+			topic := n.byTopic[makers]
+			posts := func() int { return s.count("POST /v1/perp/makers") }
+			maker, relay := newSigner(t), newSigner(t)
+			old, latest := maker.offer(t, 1), maker.offer(t, 2)
+
+			n.put(t, maker.envelope(t, makers, 1, latest.Encode()))
+			n.put(t, maker.envelope(t, makers, 2, latest.Encode()))
+			n.put(t, relay.envelope(t, makers, 3, latest.Encode()))
+			n.put(t, relay.envelope(t, makers, 4, old.Encode()))
+			if byID, _ := topic.load(n.Store()); len(byID) != 1 || byID[latest.Digest(chainID(t))] == nil {
+				t.Fatalf("%d records before the withdrawal", len(byID))
+			}
+			// Only the maker of a record can withdraw it.
+			n.put(t, relay.cancel(t, makers, 3, 2))
+			if byID, _ := topic.load(n.Store()); len(byID) != 1 {
+				t.Fatal("a relay withdrew the record of a maker")
+			}
+			cancel := maker.cancel(t, makers, 1, 2)
+			n.put(t, cancel)
+			duplicate := relay.envelope(t, makers, 5, latest.Encode())
+			n.put(t, duplicate)
+			if gossiped {
+				n.gossip(ctx, cancel)
+				n.gossip(ctx, duplicate)
+			}
+			n.reconcile(ctx)
+			n.gossip(ctx, duplicate)
+			if c := posts(); c != 0 {
+				t.Fatalf("%d posts of a withdrawn offer or the one it replaced", c)
+			}
+
+			// Nor does it return to the mesh from a seqobd that lists it.
+			s.post(t, "/v1/perp/makers", latest)
+			before := len(n.Store().Keys(makers, unix()))
+			n.reconcile(ctx)
+			if after := len(n.Store().Keys(makers, unix())); after != before {
+				t.Fatalf("announced a withdrawn offer: %d envelopes, then %d", before, after)
+			}
+
+			// A new record in the cancelled slot is not withdrawn, even if the
+			// cancellation is still queued when the bridge reads it.
+			next := maker.offer(t, 3)
+			reopened := maker.envelope(t, makers, 1, next.Encode())
+			reopened.Nonce = 3
+			reopened.Signature = maker.sign(t, reopened.SigningDigest())
+			n.put(t, reopened)
+			topic.load(n.Store())
+			n.gossip(ctx, cancel)
+			n.reconcile(ctx)
+			if !strings.Contains(s.get(t, "/v1/perp/makers"), `"SeqNo":3`) {
+				t.Fatal("held back a new offer")
+			}
+		})
+	}
+}
+
+// Two records with one sequence number are ordered alike in both directions.
+func TestBridgeEqualSequence(t *testing.T) {
+	g, maker, relay := chainID(t), newSigner(t), newSigner(t)
+	makers := relaymesh.PerpMakersTopic(g)
+	low, high := maker.offer(t, 1), maker.offer(t, 1)
+	high.ReserveAtoms++
+	high.Signature = maker.sign(t, high.Digest(g))
+	if a, b := low.Digest(g), high.Digest(g); bytes.Compare(a[:], b[:]) > 0 {
+		low, high = high, low
+	}
+	for _, test := range []struct {
+		name         string
+		mesh, seqobd perprelay.ClearingVaultOffer
+		envelopes    int
+	}{
+		{"seqobd has the winner", high, low, 2},
+		{"mesh has the winner", low, high, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := newSeqobd(t, chain)
+			s.post(t, "/v1/perp/makers", test.seqobd)
+			n := newNode(t, bridgeOptions(t, s.URL), false)
+			n.put(t, maker.envelope(t, makers, 1, test.mesh.Encode()))
+			for range 3 {
+				n.reconcile(context.Background())
+				if c := len(n.Store().Keys(makers, unix())); c != test.envelopes {
+					t.Fatalf("%d envelopes, want %d", c, test.envelopes)
+				}
+			}
+			n.put(t, relay.envelope(t, makers, 1, high.Encode()))
+			if byID, _ := n.byTopic[makers].load(n.Store()); len(byID) != 1 || byID[low.Digest(g)] == nil {
+				t.Fatal("the mesh side picked the other record")
+			}
+		})
 	}
 }
 

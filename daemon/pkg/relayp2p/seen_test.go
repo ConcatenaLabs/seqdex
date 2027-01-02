@@ -155,6 +155,18 @@ func TestSeenCacheBounds(t *testing.T) {
 	}
 }
 
+func TestSeenCacheReplacesExpiredKey(t *testing.T) {
+	c, key := newSeenCache(3, 10), [32]byte{1}
+	c.add(key, 100)
+	c.add(key, 111)
+	if !c.has(key, 111) || !c.has(key, 120) {
+		t.Fatal("lost a key that was added again after it expired")
+	}
+	if c.has(key, 121) || len(c.byKey) != 0 || c.order.Len() != 0 {
+		t.Fatal("wrong lifetime of the replacement")
+	}
+}
+
 func TestDeliver(t *testing.T) {
 	got := make(chan *relaymesh.Envelope, 4)
 	cfg := config()
