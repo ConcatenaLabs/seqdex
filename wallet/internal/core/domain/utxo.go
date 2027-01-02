@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"math"
@@ -21,8 +22,10 @@ type UtxoKey struct {
 }
 
 func (k UtxoKey) Hash() string {
-	buf, _ := hex.DecodeString(k.TxID)
-	buf = append(buf, byte(k.VOut))
+	txid, _ := hex.DecodeString(k.TxID)
+	buf := make([]byte, len(txid)+4)
+	copy(buf, txid)
+	binary.LittleEndian.PutUint32(buf[len(txid):], k.VOut)
 	return hex.EncodeToString(btcutil.Hash160(buf))
 }
 

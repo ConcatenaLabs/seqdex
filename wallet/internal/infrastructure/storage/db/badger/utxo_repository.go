@@ -3,12 +3,15 @@ package dbbadger
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/aejkcs50/seqdex/wallet/internal/core/domain"
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/dgraph-io/badger/v4"
 	log "github.com/sirupsen/logrus"
 	"github.com/timshannon/badgerhold/v4"
@@ -75,20 +78,40 @@ func (r *utxoRepository) AddUtxos(
 func (r *utxoRepository) GetUtxosByKey(
 	ctx context.Context, utxoKeys []domain.UtxoKey,
 ) ([]*domain.Utxo, error) {
-	utxos := make([]*domain.Utxo, 0, len(utxoKeys))
-	for _, key := range utxoKeys {
-		if ctx != nil && ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		utxo, err := r.utxoAt(ctx, key)
-		if err != nil {
-			return nil, err
-		}
-		if utxo != nil {
-			utxos = append(utxos, utxo)
-		}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if len(utxoKeys) == 0 {
+		return []*domain.Utxo{}, nil
 	}
 
+	utxos := make([]*domain.Utxo, 0, len(utxoKeys))
+	readAll := func(tx *badger.Txn) error {
+		for _, key := range utxoKeys {
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			utxo, _, err := r.storedUtxoTx(tx, key)
+			if err != nil {
+				return err
+			}
+			if utxo != nil {
+				utxos = append(utxos, utxo)
+			}
+		}
+		return nil
+	}
+	if ctx != nil {
+		if tx, ok := ctx.Value("tx").(*badger.Txn); ok && tx != nil {
+			if err := readAll(tx); err != nil {
+				return nil, err
+			}
+			return utxos, nil
+		}
+	}
+	if err := r.store.Badger().View(readAll); err != nil {
+		return nil, err
+	}
 	return utxos, nil
 }
 
@@ -371,7 +394,7 @@ func rollbackUtxoState(
 }
 
 func (r *utxoRepository) rollbackUtxoTx(
-	ctx context.Context,
+	_ context.Context,
 	tx *badger.Txn,
 	accountName string,
 	forkHeight uint64,
@@ -379,75 +402,28 @@ func (r *utxoRepository) rollbackUtxoTx(
 	orphanedBlockHashes map[string]bool,
 	key domain.UtxoKey,
 ) error {
-	txCtx := context.WithValue(ctx, "tx", tx)
-	found, held, err := r.storedAt(txCtx, key)
-	if err != nil {
+	found, storageKey, err := r.storedUtxoTx(tx, key)
+	if err != nil || found == nil {
 		return err
 	}
-	if found != nil {
-		if found.AccountName != accountName {
-			return nil
-		}
-		prev := *found
-		del, next, changed := rollbackUtxoState(&prev, forkHeight, evictedTxIDs, orphanedBlockHashes)
-		if !changed {
-			return nil
-		}
-		if del {
-			if err := r.store.TxDelete(tx, key.Hash(), domain.Utxo{}); err != nil {
-				return err
-			}
-			// Remove the exact unspent-index key unconditionally when deleting a coin.
-			if err := tx.Delete(accountIndexKey(prev.AccountName, prev.Key())); err != nil {
-				return err
-			}
-			return balanceUtxo(tx, &prev, nil)
-		}
-		if err := r.store.TxUpdate(tx, key.Hash(), next); err != nil {
-			return err
-		}
-		if err := indexUtxo(tx, &prev, &next); err != nil {
-			return err
-		}
-		return balanceUtxo(tx, &prev, &next)
-	}
-	if !held {
+	if found.AccountName != accountName {
 		return nil
 	}
-
-	query := badgerhold.Where("TxID").Eq(key.TxID).And("VOut").Eq(key.VOut)
-	matches, err := r.findUtxos(txCtx, query)
-	if err != nil || len(matches) == 0 {
-		return err
-	}
-	was := *matches[0]
-	if was.AccountName != accountName {
-		return nil
-	}
-	del, next, changed := rollbackUtxoState(&was, forkHeight, evictedTxIDs, orphanedBlockHashes)
+	prev := *found
+	del, next, changed := rollbackUtxoState(&prev, forkHeight, evictedTxIDs, orphanedBlockHashes)
 	if !changed {
 		return nil
 	}
 	if del {
-		if err := r.store.TxDeleteMatching(tx, &domain.Utxo{}, query); err != nil {
-			return err
-		}
-		if err := tx.Delete(accountIndexKey(was.AccountName, was.Key())); err != nil {
-			return err
-		}
-		return balanceUtxo(tx, &was, nil)
+		return r.deleteStoredUtxoTx(tx, storageKey, &prev)
 	}
-	if err := r.store.TxUpdateMatching(tx, domain.Utxo{}, query, func(record interface{}) error {
-		u := record.(*domain.Utxo)
-		*u = next
-		return nil
-	}); err != nil {
+	if err := r.store.TxUpdate(tx, storageKey, next); err != nil {
 		return err
 	}
-	if err := indexUtxo(tx, &was, &next); err != nil {
+	if err := indexUtxo(tx, &prev, &next); err != nil {
 		return err
 	}
-	return balanceUtxo(tx, &was, &next)
+	return balanceUtxo(tx, &prev, &next)
 }
 
 func (r *utxoRepository) GetEventChannel() chan domain.UtxoEvent {
@@ -521,19 +497,13 @@ func (r *utxoRepository) insertUtxoChunk(
 	err := r.write(ctx, func(tx *badger.Txn) error {
 		added = make([]domain.UtxoInfo, 0, len(chunk))
 		for _, u := range chunk {
-			if err := r.store.TxInsert(tx, u.Key().Hash(), *u); err != nil {
-				if errors.Is(err, badgerhold.ErrKeyExists) {
-					continue
-				}
+			inserted, err := r.insertUtxoTx(tx, u)
+			if err != nil {
 				return err
 			}
-			if err := indexUtxo(tx, nil, u); err != nil {
-				return err
+			if inserted {
+				added = append(added, u.Info())
 			}
-			if err := balanceUtxo(tx, nil, u); err != nil {
-				return err
-			}
-			added = append(added, u.Info())
 		}
 		return nil
 	})
@@ -696,82 +666,35 @@ func (r *utxoRepository) mutateUtxoChunk(
 	return changed, nil
 }
 
-// mutateUtxoTx reads `key`, applies `mutate`, and persists the updated UTXO together with
-// its account index and materialized balance keys inside `tx`.
+// mutateUtxoTx reads `key` by primary key (with legacy-key fallback), applies `mutate`,
+// and persists the updated UTXO together with its account index and materialized balance
+// keys inside `tx`.
 func (r *utxoRepository) mutateUtxoTx(
-	ctx context.Context,
+	_ context.Context,
 	tx *badger.Txn,
 	key domain.UtxoKey,
 	mutate func(u *domain.Utxo) (bool, error),
 ) (bool, *domain.UtxoInfo, error) {
-	txCtx := context.WithValue(ctx, "tx", tx)
-	found, held, err := r.storedAt(txCtx, key)
-	if err != nil {
+	found, storageKey, err := r.storedUtxoTx(tx, key)
+	if err != nil || found == nil {
 		return false, nil, err
 	}
-	if found != nil {
-		prev := *found
-		next := *found
-		ok, err := mutate(&next)
-		if err != nil || !ok {
-			return false, nil, err
-		}
-		if err := r.store.TxUpdate(tx, key.Hash(), next); err != nil {
-			return false, nil, err
-		}
-		if err := indexUtxo(tx, &prev, &next); err != nil {
-			return false, nil, err
-		}
-		if err := balanceUtxo(tx, &prev, &next); err != nil {
-			return false, nil, err
-		}
-		info := next.Info()
-		return true, &info, nil
-	}
-	if !held {
-		return false, nil, nil
-	}
-
-	var was *domain.Utxo
-	var updated domain.Utxo
-	var didChange bool
-	var mutateErr error
-	query := badgerhold.Where("TxID").Eq(key.TxID).And("VOut").Eq(key.VOut)
-	if err := r.store.TxUpdateMatching(
-		tx, domain.Utxo{}, query, func(record interface{}) error {
-			u := record.(*domain.Utxo)
-			prev := *u
-			next := *u
-			ok, err := mutate(&next)
-			if err != nil {
-				mutateErr = err
-				return err
-			}
-			if !ok {
-				return nil
-			}
-			was = &prev
-			updated = next
-			didChange = true
-			*u = next
-			return nil
-		},
-	); err != nil {
-		if mutateErr != nil {
-			return false, nil, mutateErr
-		}
+	prev := *found
+	next := *found
+	ok, err := mutate(&next)
+	if err != nil || !ok {
 		return false, nil, err
 	}
-	if !didChange || was == nil {
-		return false, nil, nil
-	}
-	if err := indexUtxo(tx, was, &updated); err != nil {
+	if err := r.store.TxUpdate(tx, storageKey, next); err != nil {
 		return false, nil, err
 	}
-	if err := balanceUtxo(tx, was, &updated); err != nil {
+	if err := indexUtxo(tx, &prev, &next); err != nil {
 		return false, nil, err
 	}
-	info := updated.Info()
+	if err := balanceUtxo(tx, &prev, &next); err != nil {
+		return false, nil, err
+	}
+	info := next.Info()
 	return true, &info, nil
 }
 
@@ -823,45 +746,186 @@ func (r *utxoRepository) findUtxos(
 	return utxos, nil
 }
 
-// utxoAt is the UTXO of `key`, read under the key it is stored at (its key's hash), or nil.
-// A query matching TxID and VOut decodes every UTXO in the store to compare them, and the
-// scanner confirms each UTXO it finds, and each spend it sees, that way: an account catching
-// up made a whole-store scan per output, and kept two cores busy without catching up. Every
-// UTXO is inserted under its key's hash, so nothing there means no such UTXO. The hash keeps
-// one byte of the output index: only a record there for another output (256 apart in one
-// transaction) sends the lookup back to the query.
-func (r *utxoRepository) utxoAt(ctx context.Context, key domain.UtxoKey) (*domain.Utxo, error) {
-	utxo, held, err := r.storedAt(ctx, key)
-	if err != nil || utxo != nil || !held {
-		return utxo, err
+// rawUtxoKey40Prefix holds the BadgerHold key prefix ("bh_Utxo:" + 4-byte Gob header)
+// preceding any 40-char hex UtxoKey hash encoded with badgerhold.DefaultEncode.
+var rawUtxoKey40Prefix = func() []byte {
+	sample := strings.Repeat("0", 40)
+	enc, err := badgerhold.DefaultEncode(sample)
+	if err != nil || len(enc) < 40 || string(enc[len(enc)-40:]) != sample {
+		return nil
 	}
-	utxos, err := r.findUtxos(ctx, badgerhold.Where("TxID").Eq(key.TxID).And("VOut").Eq(key.VOut))
-	if err != nil || len(utxos) == 0 {
-		return nil, err
-	}
-	return utxos[0], nil
-}
+	prefix := make([]byte, 0, len("bh_Utxo:")+len(enc)-40)
+	prefix = append(prefix, "bh_Utxo:"...)
+	return append(prefix, enc[:len(enc)-40]...)
+}()
 
-// storedAt reads the record under `key`'s hash: the UTXO when it is `key`'s; nil with `held`
-// when the hash holds another output's; nil and not held when it holds nothing.
-func (r *utxoRepository) storedAt(ctx context.Context, key domain.UtxoKey) (*domain.Utxo, bool, error) {
-	var utxo domain.Utxo
-	var err error
-	if tx, ok := ctx.Value("tx").(*badger.Txn); ok {
-		err = r.store.TxGet(tx, key.Hash(), &utxo)
-	} else {
-		err = r.store.Get(key.Hash(), &utxo)
+// utxoKeyPresentTx checks directly in `tx` whether a 40-char hex UtxoKey hash has
+// a BadgerHold record without allocating a Gob encoder on misses.
+func utxoKeyPresentTx(tx *badger.Txn, keyHash string) (bool, error) {
+	if len(keyHash) != 40 || len(rawUtxoKey40Prefix) == 0 {
+		return true, nil
 	}
-	if errors.Is(err, badgerhold.ErrNotFound) {
-		return nil, false, nil
+	var rawKey [64]byte
+	n := copy(rawKey[:], rawUtxoKey40Prefix)
+	n += copy(rawKey[n:], keyHash)
+	_, err := tx.Get(rawKey[:n])
+	if errors.Is(err, badger.ErrKeyNotFound) {
+		return false, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return false, err
 	}
-	if utxo.TxID != key.TxID || utxo.VOut != key.VOut {
-		return nil, true, nil
+	return true, nil
+}
+
+// legacyUtxoKeyHash computes the 1-byte-VOut BadgerHold key hash used before
+// UtxoKey.Hash serialized the full 4-byte uint32 VOut, keeping pre-upgrade
+// records readable, updatable, and deletable without rewriting the store.
+func legacyUtxoKeyHash(k domain.UtxoKey) string {
+	buf, _ := hex.DecodeString(k.TxID)
+	buf = append(buf, byte(k.VOut))
+	return hex.EncodeToString(btcutil.Hash160(buf))
+}
+
+// utxoAt reads the UTXO of `key` under its BadgerHold key (primary 4-byte-VOut
+// hash, or legacy 1-byte-VOut hash when absent under the primary key), or nil.
+func (r *utxoRepository) utxoAt(ctx context.Context, key domain.UtxoKey) (*domain.Utxo, error) {
+	if ctx != nil {
+		if tx, ok := ctx.Value("tx").(*badger.Txn); ok && tx != nil {
+			u, _, err := r.storedUtxoTx(tx, key)
+			return u, err
+		}
 	}
-	return &utxo, true, nil
+	var found *domain.Utxo
+	err := r.store.Badger().View(func(tx *badger.Txn) error {
+		var txErr error
+		found, _, txErr = r.storedUtxoTx(tx, key)
+		return txErr
+	})
+	return found, err
+}
+
+// storedUtxoTx reads `key` inside `tx` under its primary 4-byte-VOut key hash,
+// falling back to the legacy 1-byte-VOut key hash only when absent under the
+// primary key, and returns the matching UTXO along with the storage key holding it.
+func (r *utxoRepository) storedUtxoTx(
+	tx *badger.Txn, key domain.UtxoKey,
+) (*domain.Utxo, string, error) {
+	primaryKey := key.Hash()
+	present, err := utxoKeyPresentTx(tx, primaryKey)
+	if err != nil {
+		return nil, "", err
+	}
+	if present {
+		var utxo domain.Utxo
+		if err := r.store.TxGet(tx, primaryKey, &utxo); err == nil {
+			if utxo.TxID == key.TxID && utxo.VOut == key.VOut {
+				return &utxo, primaryKey, nil
+			}
+		} else if !errors.Is(err, badgerhold.ErrNotFound) {
+			return nil, "", err
+		}
+	}
+
+	legacyKey := legacyUtxoKeyHash(key)
+	if legacyKey == primaryKey {
+		return nil, "", nil
+	}
+	present, err = utxoKeyPresentTx(tx, legacyKey)
+	if err != nil || !present {
+		return nil, "", err
+	}
+	var legacy domain.Utxo
+	err = r.store.TxGet(tx, legacyKey, &legacy)
+	if errors.Is(err, badgerhold.ErrNotFound) {
+		return nil, "", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	if legacy.TxID != key.TxID || legacy.VOut != key.VOut {
+		return nil, "", nil
+	}
+	return &legacy, legacyKey, nil
+}
+
+// hasLegacyUtxoTx reports whether `key` is already stored under its legacy
+// 1-byte-VOut BadgerHold key without decoding confidential proofs.
+func (r *utxoRepository) hasLegacyUtxoTx(tx *badger.Txn, key domain.UtxoKey) (bool, error) {
+	legacyKey := legacyUtxoKeyHash(key)
+	if legacyKey == key.Hash() {
+		return false, nil
+	}
+	present, err := utxoKeyPresentTx(tx, legacyKey)
+	if err != nil || !present {
+		return false, err
+	}
+	var c accountCoin
+	err = r.store.TxGet(tx, legacyKey, &c)
+	if errors.Is(err, badgerhold.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return c.TxID == key.TxID && c.VOut == key.VOut, nil
+}
+
+func (r *utxoRepository) insertUtxoTx(tx *badger.Txn, utxo *domain.Utxo) (bool, error) {
+	key := utxo.Key()
+	existsLegacy, err := r.hasLegacyUtxoTx(tx, key)
+	if err != nil || existsLegacy {
+		return false, err
+	}
+	if err := r.store.TxInsert(tx, key.Hash(), *utxo); err != nil {
+		if errors.Is(err, badgerhold.ErrKeyExists) {
+			return false, nil
+		}
+		return false, err
+	}
+	if err := indexUtxo(tx, nil, utxo); err != nil {
+		return false, err
+	}
+	if err := balanceUtxo(tx, nil, utxo); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (r *utxoRepository) deleteStoredUtxoTx(
+	tx *badger.Txn, storageKey string, prev *domain.Utxo,
+) error {
+	if err := r.store.TxDelete(tx, storageKey, domain.Utxo{}); err != nil {
+		return err
+	}
+	// Remove the exact unspent-index key unconditionally when deleting a coin.
+	if err := tx.Delete(accountIndexKey(prev.AccountName, prev.Key())); err != nil {
+		return err
+	}
+	return balanceUtxo(tx, prev, nil)
+}
+
+// deleteUtxo deletes the stored record of `key` (primary or legacy key), its
+// unspent-coin index key, and its materialized balance contribution in one transaction.
+func (r *utxoRepository) deleteUtxo(
+	ctx context.Context, key domain.UtxoKey,
+) (bool, error) {
+	var deleted bool
+	err := r.write(ctx, func(tx *badger.Txn) error {
+		found, storageKey, err := r.storedUtxoTx(tx, key)
+		if err != nil || found == nil {
+			return err
+		}
+		if err := r.deleteStoredUtxoTx(tx, storageKey, found); err != nil {
+			return err
+		}
+		deleted = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return deleted, nil
 }
 
 // updateUtxo replaces the stored record of `utxo`, its index key, and its materialized
@@ -871,66 +935,33 @@ func (r *utxoRepository) updateUtxo(
 ) error {
 	key := utxo.Key()
 	return r.write(ctx, func(tx *badger.Txn) error {
-		txCtx := context.WithValue(ctx, "tx", tx)
-		// Replaced under its key's hash, where it is stored, unless that holds another output's.
-		found, held, err := r.storedAt(txCtx, key)
-		if err != nil {
+		found, storageKey, err := r.storedUtxoTx(tx, key)
+		if err != nil || found == nil {
 			return err
 		}
-		if found != nil {
-			if err := r.store.TxUpdate(tx, key.Hash(), *utxo); err != nil {
-				return err
-			}
-			if err := indexUtxo(tx, found, utxo); err != nil {
-				return err
-			}
-			return balanceUtxo(tx, found, utxo)
-		}
-		if !held {
-			return nil
-		}
-		var was *domain.Utxo
-		query := badgerhold.Where("TxID").Eq(key.TxID).And("VOut").Eq(key.VOut)
-		if err := r.store.TxUpdateMatching(
-			tx, domain.Utxo{}, query, func(record interface{}) error {
-				u := record.(*domain.Utxo)
-				prev := *u
-				was = &prev
-				*u = *utxo
-				return nil
-			},
-		); err != nil {
+		if err := r.store.TxUpdate(tx, storageKey, *utxo); err != nil {
 			return err
 		}
-		if was == nil {
-			return nil
-		}
-		if err := indexUtxo(tx, was, utxo); err != nil {
+		if err := indexUtxo(tx, found, utxo); err != nil {
 			return err
 		}
-		return balanceUtxo(tx, was, utxo)
+		return balanceUtxo(tx, found, utxo)
 	})
 }
 
 func (r *utxoRepository) insertUtxo(
 	ctx context.Context, utxo *domain.Utxo,
 ) (bool, error) {
+	var inserted bool
 	err := r.write(ctx, func(tx *badger.Txn) error {
-		if err := r.store.TxInsert(tx, utxo.Key().Hash(), *utxo); err != nil {
-			return err
-		}
-		if err := indexUtxo(tx, nil, utxo); err != nil {
-			return err
-		}
-		return balanceUtxo(tx, nil, utxo)
+		var txErr error
+		inserted, txErr = r.insertUtxoTx(tx, utxo)
+		return txErr
 	})
 	if err != nil {
-		if errors.Is(err, badgerhold.ErrKeyExists) {
-			return false, nil
-		}
 		return false, err
 	}
-	return true, nil
+	return inserted, nil
 }
 
 func (r *utxoRepository) publishEvent(event domain.UtxoEvent) {

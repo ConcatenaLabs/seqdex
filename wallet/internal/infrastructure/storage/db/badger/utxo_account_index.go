@@ -261,25 +261,43 @@ func (c *accountCoin) utxo() *domain.Utxo {
 }
 
 // accountCoinAt is the coin of `key` without its proofs, or nil (see utxoAt).
-func (r *utxoRepository) accountCoinAt(ctx context.Context, tx *badger.Txn, key domain.UtxoKey) (*domain.Utxo, error) {
-	var c accountCoin
-	err := r.store.TxGet(tx, key.Hash(), &c)
+func (r *utxoRepository) accountCoinAt(_ context.Context, tx *badger.Txn, key domain.UtxoKey) (*domain.Utxo, error) {
+	primaryKey := key.Hash()
+	present, err := utxoKeyPresentTx(tx, primaryKey)
+	if err != nil {
+		return nil, err
+	}
+	if present {
+		var c accountCoin
+		if err := r.store.TxGet(tx, primaryKey, &c); err == nil {
+			if c.TxID == key.TxID && c.VOut == key.VOut {
+				return c.utxo(), nil
+			}
+		} else if !errors.Is(err, badgerhold.ErrNotFound) {
+			return nil, err
+		}
+	}
+
+	legacyKey := legacyUtxoKeyHash(key)
+	if legacyKey == primaryKey {
+		return nil, nil
+	}
+	present, err = utxoKeyPresentTx(tx, legacyKey)
+	if err != nil || !present {
+		return nil, err
+	}
+	var legacy accountCoin
+	err = r.store.TxGet(tx, legacyKey, &legacy)
 	if errors.Is(err, badgerhold.ErrNotFound) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if c.TxID == key.TxID && c.VOut == key.VOut {
-		return c.utxo(), nil
+	if legacy.TxID == key.TxID && legacy.VOut == key.VOut {
+		return legacy.utxo(), nil
 	}
-	// The hash holds another output's coin (256 apart in one transaction): the full read.
-	u, err := r.utxoAt(context.WithValue(ctx, "tx", tx), key)
-	if err != nil || u == nil {
-		return nil, err
-	}
-	u.RangeProof, u.SurjectionProof = nil, nil
-	return u, nil
+	return nil, nil
 }
 
 // eachAccountCoin calls `fn` with each of `account`'s unspent coins, without their proofs,
