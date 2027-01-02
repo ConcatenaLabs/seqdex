@@ -292,8 +292,10 @@ func TestBridge(t *testing.T) {
 	for _, path := range paths {
 		before = append(before, sA.count("POST "+path), sB.count("POST "+path))
 	}
-	syncs := sA.count("POST /v1/relay/sync")
-	eventually(t, "two more rounds", func() bool { return sA.count("POST /v1/relay/sync") >= syncs+2*len(paths) })
+	syncsA, syncsB := sA.count("POST /v1/relay/sync"), sB.count("POST /v1/relay/sync")
+	eventually(t, "two more rounds on both sides", func() bool {
+		return sA.count("POST /v1/relay/sync") >= syncsA+2*len(paths) && sB.count("POST /v1/relay/sync") >= syncsB+2*len(paths)
+	})
 	var after []int
 	for _, path := range paths {
 		after = append(after, sA.count("POST "+path), sB.count("POST "+path))
@@ -305,6 +307,101 @@ func TestBridge(t *testing.T) {
 		if got := a.Store().Keys(topic, unix()); !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s: %d envelopes became %d", topic, len(want), len(got))
 		}
+	}
+}
+
+// A record that seqobd has replaced goes to the mesh in its new form only, and the
+// old one is not posted back. The other records of the mesh still are.
+func TestBridgeDoesNotPostSuperseded(t *testing.T) {
+	ctx, g := context.Background(), chainID(t)
+	offer := func(s signer, seq uint64) (interface{}, []byte, [32]byte) {
+		o := s.offer(t, seq)
+		return o, o.Encode(), o.Digest(g)
+	}
+	quote := func(s signer, seq uint64) (interface{}, []byte, [32]byte) {
+		q := s.quote(t, 1)
+		q.StateSeqHint = seq
+		q.Signature = s.sign(t, q.Digest(g))
+		return q, q.Encode(), q.Digest(g)
+	}
+	for _, test := range []struct {
+		name, path string
+		topic      relaymesh.Topic
+		record     func(signer, uint64) (message interface{}, payload []byte, id [32]byte)
+	}{
+		{"offer", "/v1/perp/makers", relaymesh.PerpMakersTopic(g), offer},
+		{"quote", quotesPath, relaymesh.PerpQuotesTopic(g, 1), quote},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := newSeqobd(t, chain)
+			// Nothing is held back at first, and what is held back stays so.
+			n := newNode(t, bridgeOptions(t, s.URL, "-bridge-interval", "1h"), false)
+			topic := n.byTopic[test.topic]
+			posts := func() int { return s.count("POST " + test.path) }
+			onMesh := func(want ...[32]byte) {
+				t.Helper()
+				byID, _ := topic.load(n.Store())
+				for _, id := range want {
+					if byID[id] == nil {
+						t.Fatalf("the mesh lacks %x", id)
+					}
+				}
+				if len(byID) != len(want) {
+					t.Fatalf("%d records on the mesh, want %d", len(byID), len(want))
+				}
+			}
+
+			maker := newSigner(t)
+			oldMessage, oldPayload, _ := test.record(maker, 1)
+			newMessage, _, newID := test.record(maker, 2)
+			old := maker.envelope(t, test.topic, 1, oldPayload)
+			n.put(t, old)
+			s.post(t, test.path, oldMessage)
+			s.post(t, test.path, newMessage)
+			before := posts()
+			n.reconcile(ctx)
+			if c := posts() - before; c != 0 {
+				t.Fatalf("posted a superseded record %d times", c)
+			}
+			// Gossip that was queued during the round does not bring it back either.
+			n.gossip(ctx, old)
+			if c := posts() - before; c != 0 {
+				t.Fatalf("posted a superseded record %d times after gossip", c)
+			}
+			onMesh(newID)
+
+			// In one round, seqobd replaces a record, lacks another, and holds an
+			// older one than the mesh does.
+			replaced, missing, outdated := newSigner(t), newSigner(t), newSigner(t)
+			_, payload, _ := test.record(replaced, 1)
+			n.put(t, replaced.envelope(t, test.topic, 1, payload))
+			message, _, replacedID := test.record(replaced, 2)
+			s.post(t, test.path, message)
+			_, payload, missingID := test.record(missing, 1)
+			n.put(t, missing.envelope(t, test.topic, 1, payload))
+			message, _, _ = test.record(outdated, 1)
+			s.post(t, test.path, message)
+			_, payload, latestID := test.record(outdated, 2)
+			n.put(t, outdated.envelope(t, test.topic, 1, payload))
+			before = posts()
+			n.reconcile(ctx)
+			if c := posts() - before; c != 2 {
+				t.Fatalf("%d posts, want the missing and the latest record", c)
+			}
+			want := [][32]byte{newID, replacedID, missingID, latestID}
+			onMesh(want...)
+			listed, err := parseList(test.topic, []byte(s.get(t, test.path)), unix())
+			must(t, err)
+			served := make(map[[32]byte]bool)
+			for _, r := range listed {
+				served[r.id] = true
+			}
+			for _, id := range want {
+				if !served[id] || len(served) != len(want) {
+					t.Fatalf("seqobd serves %d records, want %d with %x", len(served), len(want), id)
+				}
+			}
+		})
 	}
 }
 
