@@ -30,11 +30,17 @@ type FeePolicy struct {
 }
 
 // DefaultFeePolicy is the policy for a chain: testnet4 pays at least 30 sat/vB
-// and reads the public mempool (mempool.space) too; mainnet and regtest read
-// only the node and pay at least 1 sat/vB.
+// and reads the public mempool (mempool.space) too; testnet5 (BIP 95, which
+// removes the 20-minute minimum-difficulty exception), mainnet, and regtest
+// read only the local node and pay at least 1 sat/vB.
 func DefaultFeePolicy(params *chaincfg.Params) FeePolicy {
-	if params != nil && params.Name == "testnet4" {
-		return FeePolicy{Floor: 30, Cap: 500, API: "https://mempool.space/testnet4/api/v1/fees"}
+	if params != nil {
+		switch params.Name {
+		case "testnet4":
+			return FeePolicy{Floor: 30, Cap: 500, API: "https://mempool.space/testnet4/api/v1/fees"}
+		case "testnet5":
+			return FeePolicy{Floor: 1, Cap: 500}
+		}
 	}
 	return FeePolicy{Floor: 1, Cap: 500}
 }

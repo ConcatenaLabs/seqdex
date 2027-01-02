@@ -90,7 +90,8 @@ type Config struct {
 	BLS            BLSVerifier
 	Policy         seqdex1.Policy
 
-	AllowMinDifficulty bool // enable the testnet4 exception for blocks over 20 minutes apart
+	AllowMinDifficulty bool   // enable the testnet4 exception for blocks over 20 minutes apart
+	BIP54Height        uint32 // enforce BIP 54 header timestamp bounds from this height when non-zero (checkpoints crossing height%2016==2015 must include the period-start ancestor)
 }
 
 // OrderOffer supplies a signed offer's funding evidence. Header must be the

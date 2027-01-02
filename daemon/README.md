@@ -465,7 +465,7 @@ one; the relay grants makers no special standing. Its settlement modes:
   outstanding.
 - `-mode cross`: BTC-for-asset on-chain HTLC swaps. Funds legs from node
   wallets directly: needs `-btc-rpc`/`-btc-wallet`/`-btc-chain`
-  (default `testnet4`; also accepts `regtest`, `testnet3`, `testnet`,
+  (default `testnet4`; also accepts `testnet5`, `regtest`, `testnet3`, `testnet`,
   `mainnet`, `main`) and `-xseq-rpc`/`-xseq-wallet`. Pair is always
   base = the asset (`-base`), quote = the `"BTC"` sentinel; `-base-amount` is
   asset atoms, `-quote-amount` BTC sats; partial fills are supported at or

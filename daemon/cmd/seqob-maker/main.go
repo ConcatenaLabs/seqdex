@@ -193,7 +193,7 @@ func main() {
 	// bitcoind wallet — the same reserves the RFQ maker uses.
 	btcRPCURL := flag.String("btc-rpc", "", "cross: bitcoind RPC URL http://user:pass@host:port (required for -mode cross)")
 	btcWallet := flag.String("btc-wallet", "", "cross: bitcoind wallet holding/receiving the BTC side")
-	btcChainName := flag.String("btc-chain", "testnet4", "cross: parent chain params: testnet4 | regtest")
+	btcChainName := flag.String("btc-chain", "testnet4", "cross: parent chain params: testnet4 | testnet5 | regtest | testnet3 | mainnet")
 	xseqRPCURL := flag.String("xseq-rpc", "", "cross: Sequentia node RPC URL http://user:pass@host:port (required for -mode cross)")
 	xseqWallet := flag.String("xseq-wallet", "", "cross: Sequentia node wallet funding the asset leg")
 	btcDelta := flag.Uint("btc-locktime-delta", 180, "cross: T_btc = parent tip + this (longer leg in time; ~30h). 180 clears the LSP payer-bridge fund gate for T_seq=240 (B1 floor ~150, B3 ceiling ~192); see RunMakerForward's BtcLocktimeDelta comment")

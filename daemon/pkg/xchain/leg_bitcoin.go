@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"math/big"
 
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
@@ -529,7 +530,7 @@ func scriptEmbedsHash(redeemScript, wantHash []byte) bool {
 
 // testNet4Params is a btcd Params for Bitcoin testnet4. btcd v0.23.4 predates
 // testnet4, so we clone testnet3 (whose address prefixes + bech32 HRP testnet4
-// shares) and only override the bits that differ — the network magic and the
+// shares) and only override the bits that differ: the network magic and the
 // human name. The maker never depends on the genesis hash or magic for HTLC
 // work (it derives the P2SH address from prefixes and parses txs structurally),
 // so reusing testnet3's GenesisHash is harmless here.
@@ -537,6 +538,72 @@ func testNet4Params() *chaincfg.Params {
 	p := chaincfg.TestNet3Params // value copy
 	p.Name = "testnet4"
 	p.Net = 0x283f161c // testnet4 message-start magic (0x1c161f28 little-endian)
+	return &p
+}
+
+const (
+	// TestNet5Magic is the BIP 95 P2P message-start magic in big-endian
+	// wire byte order (0x46, 0x49, 0x56, 0x45 = ASCII "FIVE").
+	TestNet5Magic uint32 = 0x46495645
+	// TestNet5WireNet is TestNet5Magic encoded as btcd's little-endian
+	// wire.BitcoinNet so wire serialization emits 46 49 56 45 ("FIVE").
+	TestNet5WireNet wire.BitcoinNet = 0x45564946
+	// TestNet5DefaultPort is the BIP 95 default P2P port.
+	TestNet5DefaultPort = "18353"
+	// TestNet5DefaultRPCPort is the Bitcoin Core default RPC port for testnet5.
+	TestNet5DefaultRPCPort = 18352
+	// TestNet5PowLimitBits is the BIP 95 compact proof-of-work limit (nBits),
+	// expanding to 0000000000000fffff0000000000000000000000000000000000000000000000.
+	TestNet5PowLimitBits uint32 = 0x1a0fffff
+	// TestNet5BIP54Height is the block height from which BIP 54 consensus
+	// cleanup rules are active on BIP 95 Testnet 5.
+	TestNet5BIP54Height int32 = 1
+	// TestNet5GenesisHashHex is the BIP 95 Testnet 5 genesis block hash.
+	TestNet5GenesisHashHex = "00000000000008c1637e7d3252dc1c333d4546fd6fff6a474b200d674a91d497"
+
+	testNet5GenesisBlockHex = "00c030220000000000000000000000000000000000000000000000000000000000000000" +
+		"8de2a6b556ecb56779c34481ede767f09b2ae214f37ab1ad34085b5cb699588c91ebf76affff0f1a31913d65" +
+		"0101000000010000000000000000000000000000000000000000000000000000000000000000ffffffff" +
+		"5b04ffff001d01044c52323032362d31312d313420393735373434203030303030303030303030303030" +
+		"303030303031323365323638316532663832616364636239343330613135656563323463633835623430" +
+		"3036393164343739ffffffff0100f2052a010000000a6a0895ebf76a0200000000000000"
+)
+
+// testNet5Params builds a btcd Params adapter for HTLC script/address derivation
+// and P2P wire framing on Bitcoin Testnet 5 (BIP 95): wire magic "FIVE"
+// (0x46495645), default P2P port 18353, powLimit 0x1a0fffff, no 20-minute
+// minimum-difficulty exception, BIP 34/65/66 heights set to 1, and shared
+// testnet address prefixes ("tb" Bech32 HRP). Deployments inherits TestNet3Params
+// placeholder windows because btcd v0.23.4 predates BIP 54/95; header-level
+// BIP 54 and PoW verification live in pkg/lightverify and full block consensus
+// validation lives in bitcoind and Sequentia Core.
+func testNet5Params() *chaincfg.Params {
+	p := chaincfg.TestNet3Params // value copy for shared testnet address prefixes + "tb" HRP
+	p.Name = "testnet5"
+	p.Net = TestNet5WireNet
+	p.DefaultPort = TestNet5DefaultPort
+	p.DNSSeeds = []chaincfg.DNSSeed{
+		{Host: "seed.testnet5.achownodes.org", HasFiltering: true},
+	}
+	rawGenesis, err := hex.DecodeString(testNet5GenesisBlockHex)
+	if err != nil {
+		panic(err)
+	}
+	var genesis wire.MsgBlock
+	if err := genesis.Deserialize(bytes.NewReader(rawGenesis)); err != nil {
+		panic(err)
+	}
+	genesisHash := genesis.BlockHash()
+	p.GenesisBlock = &genesis
+	p.GenesisHash = &genesisHash
+	p.PowLimitBits = TestNet5PowLimitBits
+	p.PowLimit = new(big.Int).Lsh(big.NewInt(0x0fffff), 184)
+	p.BIP0034Height = 1
+	p.BIP0065Height = 1
+	p.BIP0066Height = 1
+	p.ReduceMinDifficulty = false
+	p.MinDiffReductionTime = 0
+	p.Checkpoints = nil
 	return &p
 }
 
@@ -769,17 +836,20 @@ func htlcSpendSigScript(rawTxHex, fundingTxid string, vout uint32) ([]byte, erro
 // BitcoinChainParams selects btcd chain params for the BTC parent leg.
 //
 //	"regtest"            -> RegressionNetParams (bcrt HRP, 0x6f/0xc4 prefixes)
+//	"testnet5"           -> testNet5Params (BIP 95: magic 0x46495645, port 18353, powLimit 0x1a0fffff, no min-diff exception)
 //	"testnet4"           -> testNet4Params (tb HRP, testnet3 prefixes)
 //	"testnet3"/"testnet" -> TestNet3Params
 //	"mainnet"            -> MainNetParams
 //
-// regtest and testnet4 produce IDENTICAL transaction serialization (the task's
-// "regtest == testnet4 format"); only address prefixes differ, and the maker's
-// claim never needs to round-trip an address (it spends by outpoint).
+// regtest, testnet4, and testnet5 produce identical transaction serialization;
+// only address prefixes differ from regtest, and the maker's claim never needs
+// to round-trip an address (it spends by outpoint).
 func BitcoinChainParams(name string) (*chaincfg.Params, error) {
 	switch name {
 	case "", "regtest":
 		return &chaincfg.RegressionNetParams, nil
+	case "testnet5":
+		return testNet5Params(), nil
 	case "testnet4":
 		return testNet4Params(), nil
 	case "testnet3", "testnet":
@@ -787,6 +857,6 @@ func BitcoinChainParams(name string) (*chaincfg.Params, error) {
 	case "mainnet", "main":
 		return &chaincfg.MainNetParams, nil
 	default:
-		return nil, fmt.Errorf("xchain/btc: unknown chain %q (want regtest|testnet4|testnet3|mainnet)", name)
+		return nil, fmt.Errorf("xchain/btc: unknown chain %q (want regtest|testnet5|testnet4|testnet3|mainnet)", name)
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/gorilla/websocket"
 	"github.com/thanhpk/randstr"
 	"github.com/vulpemventures/go-elements/network"
@@ -162,6 +163,15 @@ func waitSeqRefundBuried(seqChain *xchain.Chain, txid string) bool {
 	}
 }
 
+// resolveCLIBtcChain rejects an explicitly empty -btc-chain="" value at the CLI
+// boundary while delegating non-empty selectors to xchain.BitcoinChainParams.
+func resolveCLIBtcChain(name string) (*chaincfg.Params, error) {
+	if strings.TrimSpace(name) == "" {
+		return nil, fmt.Errorf("empty chain name (want testnet4|testnet5|regtest|testnet3|mainnet)")
+	}
+	return xchain.BitcoinChainParams(name)
+}
+
 func usage() {
 	fmt.Fprintln(os.Stderr, `seqob-cli <command> [flags]
 
@@ -179,7 +189,7 @@ commands:
   xrefund recover the BTC leg of an aborted xlift after T_btc (flags: -state-file -btc-rpc -btc-wallet -btc-chain -wait)
   xsell   sell the asset for real BTC over a REVERSE cross offer (maker holds the secret, funds BTC first)
           (flags: -relay -asset -offer-id -maker-pubkey -btc-rpc -btc-wallet -btc-chain -seq-rpc -seq-wallet -state-file)
-  xrefund-seq  recover the asset leg of an aborted xsell after T_seq (flags: -state-file -seq-rpc -seq-wallet -wait)
+  xrefund-seq  recover the asset leg of an aborted xsell after T_seq (flags: -state-file -seq-rpc -seq-wallet -btc-chain -wait)
   xsublift  sell the asset for BTC over LIGHTNING (submarine swap): fund the asset HTLC, receive BTC-LN
           (flags: -relay -asset -offer-id -maker-pubkey -seq-rpc -seq-wallet -ln-socket -state-file)
   xsubbuy   buy the asset with BTC over LIGHTNING (reverse submarine): anchor-gate + pay the maker's invoice, claim the asset
@@ -196,9 +206,9 @@ commands:
   xsubas-node-caps  LSP payer-bridge BRING-UP gate: assert the BTC node is UNPRUNED + has a SYNCED txindex (so the HTLC-spend classifier can read a non-wallet maker claim). Exit 0 = capable, 1 = refuse payer bridges
           (flags: -btc-rpc -btc-wallet -btc-chain)
   xfund-seq  fund an on-chain Sequentia asset HTLC (claim = the counterparty with P, refund = your own key after T_seq)
-          (flags: -seq-rpc -seq-wallet -asset -seq-amount -hash -maker-claim-pub -refund-priv -seq-locktime -no-wait)
+          (flags: -seq-rpc -seq-wallet -btc-chain -asset -seq-amount -hash -maker-claim-pub -refund-priv -seq-locktime -no-wait)
   xseq-refund  reclaim an asset HTLC by OUTPOINT after T_seq (the state-file-free mirror of xsubas-refund-btc; recovers an LSP FRONTED asset leg a taker never claimed)
-          (flags: -seq-rpc -seq-wallet -txid -vout -amount -asset -redeem-script -t-seq -refund-priv -spend-fee -wait)`)
+          (flags: -seq-rpc -seq-wallet -btc-chain -txid -vout -amount -asset -redeem-script -t-seq -refund-priv -spend-fee -wait)`)
 	os.Exit(2)
 }
 

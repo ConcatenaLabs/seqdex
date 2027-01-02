@@ -31,6 +31,7 @@ func cmdXFundSeq(args []string) {
 	seqLocktime := fs.Uint("seq-locktime", 0, "T_seq: the CLTV height for the taker refund branch (from the handshake) (required)")
 	seqRPCURL := envString(fs, "seq-rpc", "SEQOB_SEQ_RPC", "Sequentia node RPC URL http://user:pass@host:port (required)")
 	seqWallet := fs.String("seq-wallet", "", "Sequentia node wallet holding the asset that funds the HTLC (required)")
+	btcChainName := fs.String("btc-chain", "testnet4", "parent chain params: testnet4 | testnet5 | regtest | testnet3 | mainnet")
 	refundPrivHex := fs.String("refund-priv", "", "the taker's OWN asset refund privkey (32-byte hex); its pubkey MUST equal the taker_seq_refund_pub given to the LSP (required)")
 	noWait := fs.Bool("no-wait", false, "return as soon as the HTLC is broadcast (0-conf, empty block_hash) so the caller relays the leg to the maker immediately, before the LSP's courier session idles through a SEQ block; the maker polls VerifySEQLeg until it confirms")
 	_ = fs.Parse(args)
@@ -58,11 +59,11 @@ func cmdXFundSeq(args []string) {
 	}
 	seqChain := xchain.NewChain(seqRPC, *seqWallet)
 	// NewSwapBitcoin builds a Bitcoin backend eagerly (it needs chain params), but LockSEQLeg only ever
-	// touches the SEQ side — so a params-only dummy BTC chain (never dialed) lets us fund the SEQ leg
-	// without a bitcoind. testnet4 params match the live parent chain.
-	params, err := xchain.BitcoinChainParams("testnet4")
+	// touches the SEQ side - so a params-only dummy BTC chain (never dialed) lets us fund the SEQ leg
+	// without a bitcoind, using the selected -btc-chain parent parameters (default testnet4).
+	params, err := resolveCLIBtcChain(*btcChainName)
 	if err != nil {
-		fatal("chain params: %v", err)
+		fatal("-btc-chain: %v", err)
 	}
 	dummyBtc := xchain.NewBitcoinChain(xchain.NewRPC("127.0.0.1", 1, "x", "x"), "", params)
 
