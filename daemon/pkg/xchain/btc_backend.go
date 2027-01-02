@@ -221,11 +221,15 @@ func (b *elementsBTCBackend) VerifyBTCLeg(
 }
 
 func (b *elementsBTCBackend) ClaimBTCLeg(leg *LegLock, claimKey *Key, fee uint64) (string, error) {
-	dest, err := b.chain.NewDestScript()
+	addr, err := b.spends.address(b.chain.rpc, leg.Funded, "claim")
 	if err != nil {
 		return "", err
 	}
 	txid, err := b.spends.once(b.chain, leg.Funded.TxID, leg.Funded.Vout, "claim", func() (string, error) {
+		dest, err := b.chain.addressScript(addr)
+		if err != nil {
+			return "", err
+		}
 		return b.leg.Redeem(leg.Script, ElementsSpendInput{
 			TxID:    leg.Funded.TxID,
 			Vout:    leg.Funded.Vout,
@@ -238,19 +242,21 @@ func (b *elementsBTCBackend) ClaimBTCLeg(leg *LegLock, claimKey *Key, fee uint64
 	if err != nil {
 		return "", err
 	}
-	// Regtest harness convenience only: on a live network the mine fails, but
-	// the claim is ALREADY broadcast — failing here would misreport a
-	// successful claim as retryable. The network mines it.
-	_ = b.chain.Mine(1)
+	// Confirmation is best effort. The spend has already been broadcast.
+	_ = b.chain.mineTo(1, addr)
 	return txid, nil
 }
 
 func (b *elementsBTCBackend) RefundBTCLeg(leg *LegLock, refundKey *Key, nLockTime uint32, fee uint64) (string, error) {
-	dest, err := b.chain.NewDestScript()
+	addr, err := b.spends.address(b.chain.rpc, leg.Funded, "refund")
 	if err != nil {
 		return "", err
 	}
 	txid, err := b.spends.once(b.chain, leg.Funded.TxID, leg.Funded.Vout, "refund", func() (string, error) {
+		dest, err := b.chain.addressScript(addr)
+		if err != nil {
+			return "", err
+		}
 		return b.leg.Refund(leg.Script, ElementsSpendInput{
 			TxID:    leg.Funded.TxID,
 			Vout:    leg.Funded.Vout,
@@ -263,8 +269,8 @@ func (b *elementsBTCBackend) RefundBTCLeg(leg *LegLock, refundKey *Key, nLockTim
 	if err != nil {
 		return "", err
 	}
-	// Same live-network rule as ClaimBTCLeg: the refund is already broadcast.
-	_ = b.chain.Mine(1)
+	// Confirmation is best effort. The spend has already been broadcast.
+	_ = b.chain.mineTo(1, addr)
 	return txid, nil
 }
 
@@ -548,43 +554,34 @@ func (b *bitcoinBTCBackend) VerifyBTCLeg(
 }
 
 func (b *bitcoinBTCBackend) ClaimBTCLeg(leg *LegLock, claimKey *Key, fee uint64) (string, error) {
-	dest, err := b.chain.NewDestScript()
-	if err != nil {
-		return "", err
-	}
-	// Snapshot outpoint and script by value so concurrent keeper rebuilds
-	// cannot race with callers that later replace or mutate leg.
-	scriptCopy := append([]byte(nil), leg.Script...)
-	fundTxid, fundVout, fundAmount := leg.Funded.TxID, leg.Funded.Vout, leg.Funded.Amount
-	build := func(f uint64) (string, error) {
-		return b.leg.BuildClaimTx(scriptCopy, BitcoinSpendInput{
-			TxID:   fundTxid,
-			Vout:   fundVout,
-			Amount: fundAmount,
-			DestPK: dest,
-			Fee:    f,
-		}, claimKey)
-	}
-	return b.spend(leg, "claim", fee, build)
+	return b.spend(leg, "claim", fee, claimKey, 0)
 }
 
 func (b *bitcoinBTCBackend) RefundBTCLeg(leg *LegLock, refundKey *Key, nLockTime uint32, fee uint64) (string, error) {
-	dest, err := b.chain.NewDestScript()
-	if err != nil {
-		return "", err
+	return b.spend(leg, "refund", fee, refundKey, nLockTime)
+}
+
+// Snapshot the leg for keeper rebuilds. Resolve the address only when building,
+// so watching an existing transaction or rebroadcasting cached bytes is free
+// of wallet address requests.
+func (b *bitcoinBTCBackend) spendBuilder(leg *LegLock, kind string, key *Key, nLockTime uint32) func(uint64) (string, error) {
+	script := append([]byte(nil), leg.Script...)
+	funded := *leg.Funded
+	return func(fee uint64) (string, error) {
+		addr, err := b.spends.address(b.chain.rpc, &funded, kind)
+		if err != nil {
+			return "", err
+		}
+		dest, err := b.chain.AddressScript(addr)
+		if err != nil {
+			return "", err
+		}
+		in := BitcoinSpendInput{TxID: funded.TxID, Vout: funded.Vout, Amount: funded.Amount, DestPK: dest, Fee: fee}
+		if kind == "refund" {
+			return b.leg.BuildRefundTx(script, in, nLockTime, key)
+		}
+		return b.leg.BuildClaimTx(script, in, key)
 	}
-	scriptCopy := append([]byte(nil), leg.Script...)
-	fundTxid, fundVout, fundAmount := leg.Funded.TxID, leg.Funded.Vout, leg.Funded.Amount
-	build := func(f uint64) (string, error) {
-		return b.leg.BuildRefundTx(scriptCopy, BitcoinSpendInput{
-			TxID:   fundTxid,
-			Vout:   fundVout,
-			Amount: fundAmount,
-			DestPK: dest,
-			Fee:    f,
-		}, nLockTime, refundKey)
-	}
-	return b.spend(leg, "refund", fee, build)
 }
 
 // spend builds an HTLC claim or refund at the going rate (the caller's fee
@@ -592,7 +589,8 @@ func (b *bitcoinBTCBackend) RefundBTCLeg(leg *LegLock, refundKey *Key, nLockTime
 // outpoint (spendCache), and hands it to the keeper, which watches both the
 // lock's output and its funding inputs until burial, bumps the spend (RBF)
 // while it waits, and re-submits [lock, spend] via submitpackage after a reorg.
-func (b *bitcoinBTCBackend) spend(leg *LegLock, kind string, asked uint64, build func(uint64) (string, error)) (string, error) {
+func (b *bitcoinBTCBackend) spend(leg *LegLock, kind string, asked uint64, key *Key, nLockTime uint32) (string, error) {
+	build := b.spendBuilder(leg, kind, key, nLockTime)
 	lockRaw := leg.RawHex
 	if lockRaw == "" && leg.Funded != nil && leg.Funded.TxID != "" {
 		if fetched, err := b.chain.rawTxWalletAware(leg.Funded.TxID); err == nil && fetched != "" {
@@ -708,21 +706,7 @@ func (b *bitcoinBTCBackend) WatchBTCClaim(leg *LegLock, claimKey *Key, asked uin
 	if existingTxid == "" && b.keeper().upgradeBurialDepth(leg.Funded.TxID, leg.Funded.Vout, "claim", burialDepth) {
 		return nil
 	}
-	dest, err := b.chain.NewDestScript()
-	if err != nil {
-		return err
-	}
-	scriptCopy := append([]byte(nil), leg.Script...)
-	fundTxid, fundVout, fundAmount := leg.Funded.TxID, leg.Funded.Vout, leg.Funded.Amount
-	build := func(f uint64) (string, error) {
-		return b.leg.BuildClaimTx(scriptCopy, BitcoinSpendInput{
-			TxID:   fundTxid,
-			Vout:   fundVout,
-			Amount: fundAmount,
-			DestPK: dest,
-			Fee:    f,
-		}, claimKey)
-	}
+	build := b.spendBuilder(leg, "claim", claimKey, 0)
 	lockRaw := leg.RawHex
 	if lockRaw == "" {
 		if fetched, ferr := b.chain.rawTxWalletAware(leg.Funded.TxID); ferr == nil && fetched != "" {
@@ -784,21 +768,7 @@ func (b *bitcoinBTCBackend) WatchBTCRefund(leg *LegLock, refundKey *Key, nLockTi
 	if existingTxid == "" && b.keeper().upgradeBurialDepth(leg.Funded.TxID, leg.Funded.Vout, "refund", burialDepth) {
 		return nil
 	}
-	dest, err := b.chain.NewDestScript()
-	if err != nil {
-		return err
-	}
-	scriptCopy := append([]byte(nil), leg.Script...)
-	fundTxid, fundVout, fundAmount := leg.Funded.TxID, leg.Funded.Vout, leg.Funded.Amount
-	build := func(f uint64) (string, error) {
-		return b.leg.BuildRefundTx(scriptCopy, BitcoinSpendInput{
-			TxID:   fundTxid,
-			Vout:   fundVout,
-			Amount: fundAmount,
-			DestPK: dest,
-			Fee:    f,
-		}, nLockTime, refundKey)
-	}
+	build := b.spendBuilder(leg, "refund", refundKey, nLockTime)
 	lockRaw := leg.RawHex
 	if lockRaw == "" {
 		if fetched, ferr := b.chain.rawTxWalletAware(leg.Funded.TxID); ferr == nil && fetched != "" {

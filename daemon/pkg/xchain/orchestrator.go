@@ -313,11 +313,15 @@ func (s *Swap) VerifySeqLegSafe(seqBlockHash string, btcLegHeight int64) (*Ancho
 // ClaimSEQLeg performs step 4: Alice redeems the SEQ leg with the preimage,
 // revealing it on-chain. Returns the redeem txid.
 func (s *Swap) ClaimSEQLeg(leg *LegLock, aliceClaim *Key, fee uint64) (string, error) {
-	dest, err := s.seq.NewDestScript()
+	addr, err := s.spends.address(s.seq.rpc, leg.Funded, "claim")
 	if err != nil {
 		return "", err
 	}
 	txid, err := s.spends.once(s.seq, leg.Funded.TxID, leg.Funded.Vout, "claim", func() (string, error) {
+		dest, err := s.seq.addressScript(addr)
+		if err != nil {
+			return "", err
+		}
 		return s.seqLeg.Redeem(leg.Script, ElementsSpendInput{
 			TxID:    leg.Funded.TxID,
 			Vout:    leg.Funded.Vout,
@@ -330,10 +334,8 @@ func (s *Swap) ClaimSEQLeg(leg *LegLock, aliceClaim *Key, fee uint64) (string, e
 	if err != nil {
 		return "", err
 	}
-	// Best-effort local confirmation for the regtest harness; on a live network the
-	// staker confirms the already-broadcast claim above, so a Mine failure must NOT
-	// fail the claim (otherwise the reveal stalls and the secret is never surfaced).
-	_ = s.seq.Mine(1)
+	// Confirmation is best effort. The spend has already been broadcast.
+	_ = s.seq.mineTo(1, addr)
 	return txid, nil
 }
 
@@ -433,7 +435,11 @@ func (s *Swap) CurrentBTCSpendTxID(fundTxid string, vout uint32, kind string) st
 // at the given nLockTime. Returns the raw tx hex so callers can demonstrate the
 // pre-timeout rejection and the post-timeout acceptance.
 func (s *Swap) RefundSEQLeg(leg *LegLock, bobRefund *Key, nLockTime uint32, fee uint64) (string, error) {
-	dest, err := s.seq.NewDestScript()
+	addr, err := s.spends.address(s.seq.rpc, leg.Funded, "refund")
+	if err != nil {
+		return "", err
+	}
+	dest, err := s.seq.addressScript(addr)
 	if err != nil {
 		return "", err
 	}

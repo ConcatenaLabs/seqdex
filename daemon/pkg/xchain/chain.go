@@ -591,13 +591,18 @@ func (c *Chain) NewDestScript() ([]byte, error) {
 	if err := c.rpc.Call(&addr, "getnewaddress"); err != nil {
 		return nil, err
 	}
-	var va struct {
-		ScriptPubKey string `json:"scriptPubKey"`
-	}
-	if err := c.rpc.Call(&va, "validateaddress", addr); err != nil {
+	return c.addressScript(addr)
+}
+
+func (c *Chain) addressScript(addr string) ([]byte, error) {
+	spk, err := c.AddressScriptPubKey(addr)
+	if err != nil {
 		return nil, err
 	}
-	return fromHex(va.ScriptPubKey)
+	if spk == "" {
+		return nil, fmt.Errorf("validateaddress returned an empty destination script")
+	}
+	return fromHex(spk)
 }
 
 // Broadcast submits a raw tx hex and returns its txid.
@@ -720,11 +725,27 @@ func (c *Chain) TryBroadcast(rawHex string) (string, error) {
 	return c.Broadcast(rawHex)
 }
 
-// Mine generates n blocks to a fresh address in this wallet.
+// Mine generates n regtest blocks to a fresh address in this wallet.
 func (c *Chain) Mine(n int) error {
-	var addr string
-	if err := c.rpc.Call(&addr, "getnewaddress"); err != nil {
+	return c.mineTo(n, "")
+}
+
+// Check the network before touching the keypool. Claims and refunds already
+// have a wallet address that can receive the regtest block reward.
+func (c *Chain) mineTo(n int, addr string) error {
+	var info struct {
+		Chain string `json:"chain"`
+	}
+	if err := c.rpc.Call(&info, "getblockchaininfo"); err != nil {
 		return err
+	}
+	if info.Chain != "elementsregtest" && info.Chain != "regtest" {
+		return fmt.Errorf("mining disabled on chain %q", info.Chain)
+	}
+	if addr == "" {
+		if err := c.rpc.Call(&addr, "getnewaddress"); err != nil {
+			return err
+		}
 	}
 	var hashes []string
 	return c.rpc.Call(&hashes, "generatetoaddress", n, addr)

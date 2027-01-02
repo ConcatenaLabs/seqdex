@@ -37,7 +37,8 @@ type fakeBTCRPCState struct {
 		hash string
 		txs  []map[string]interface{}
 	}
-	destAddr string
+	labels       map[string]string
+	newAddresses int
 
 	submittedPackages [][]string
 	submittedMaxRates []float64
@@ -53,14 +54,6 @@ type fakeBTCRPCState struct {
 
 func newFakeBTCRPCState(t *testing.T) (*fakeBTCRPCState, *BitcoinChain) {
 	t.Helper()
-	destKey, err := NewKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr, err := btcutil.NewAddressPubKeyHash(btcutil.Hash160(destKey.PubKey()), &chaincfg.RegressionNetParams)
-	if err != nil {
-		t.Fatal(err)
-	}
 	st := &fakeBTCRPCState{
 		tipHeight:       200,
 		bestBlockHash:   strings.Repeat("ab", 32),
@@ -75,7 +68,7 @@ func newFakeBTCRPCState(t *testing.T) (*fakeBTCRPCState, *BitcoinChain) {
 			hash string
 			txs  []map[string]interface{}
 		}{},
-		destAddr: addr.EncodeAddress(),
+		labels: map[string]string{},
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -107,8 +100,25 @@ func newFakeBTCRPCState(t *testing.T) (*fakeBTCRPCState, *BitcoinChain) {
 			reply(st.tipHeight, 0, "")
 		case "getbestblockhash":
 			reply(st.bestBlockHash, 0, "")
+		case "getaddressesbylabel":
+			var label string
+			_ = json.Unmarshal(req.Params[0], &label)
+			if addr, ok := st.labels[label]; ok {
+				reply(map[string]any{addr: map[string]string{"purpose": "receive"}}, 0, "")
+			} else {
+				reply(nil, -11, "No addresses with label")
+			}
+		case "getaddressinfo":
+			reply(map[string]bool{"ismine": true}, 0, "")
 		case "getnewaddress":
-			reply(st.destAddr, 0, "")
+			st.newAddresses++
+			addr, _ := btcutil.NewAddressPubKeyHash(btcutil.Hash160([]byte(strconv.Itoa(st.newAddresses))), &chaincfg.RegressionNetParams)
+			if len(req.Params) > 0 {
+				var label string
+				_ = json.Unmarshal(req.Params[0], &label)
+				st.labels[label] = addr.EncodeAddress()
+			}
+			reply(addr.EncodeAddress(), 0, "")
 		case "getmempoolinfo":
 			inc := st.incRelayFee
 			if inc <= 0 {

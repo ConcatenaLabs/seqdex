@@ -2,7 +2,10 @@ package xchain
 
 import (
 	"fmt"
+	"strings"
 	"sync"
+
+	"golang.org/x/sync/singleflight"
 )
 
 // broadcaster is the subset of a chain client a spend needs to reach the network.
@@ -18,14 +21,84 @@ type broadcaster interface {
 // (outpoint, kind) is remembered and re-sent on every retry; a node that already
 // has it answers with its txid.
 type spendCache struct {
-	mu   sync.Mutex
-	raws map[string]string // "txid:vout:kind" -> raw hex
+	mu        sync.Mutex
+	raws      map[string]string // "txid:vout:kind" -> raw hex
+	addresses map[string]string
+}
+
+// Coalesce concurrent first attempts even when separate Swap instances are
+// handling the same wallet and outpoint. Only in-flight lookups are shared.
+var spendAddresses singleflight.Group
+
+// address persists the destination in the wallet itself. Passing the label to
+// getnewaddress lets a new process recover it even if the reply was lost or
+// the spend failed before we had a raw transaction to cache.
+func (c *spendCache) address(rpc *RPC, f *FundedHTLC, kind string) (string, error) {
+	label := "seqdex-xchain-" + spendKey(strings.ToLower(f.TxID), f.Vout, kind)
+	c.mu.Lock()
+	addr := c.addresses[label]
+	c.mu.Unlock()
+	if addr != "" {
+		return addr, nil
+	}
+	key := rpc.url + "\x00" + rpc.wallet + "\x00" + label
+	result, err, _ := spendAddresses.Do(key, func() (any, error) {
+		return rpc.spendAddress(label)
+	})
+	if err != nil {
+		return "", err
+	}
+	addr = result.(string)
+	c.mu.Lock()
+	if c.addresses == nil {
+		c.addresses = make(map[string]string)
+	}
+	c.addresses[label] = addr
+	c.mu.Unlock()
+	return addr, nil
+}
+
+func (rpc *RPC) spendAddress(label string) (string, error) {
+	var entries map[string]struct{}
+	err := rpc.Call(&entries, "getaddressesbylabel", label)
+	// Only a missing label (-11) or an empty result permits allocation.
+	// In particular, a transient lookup error must not rotate a destination.
+	if err != nil && !IsRPCErrorCode(err, -11) {
+		return "", err
+	}
+	if err == nil && entries == nil {
+		return "", fmt.Errorf("invalid getaddressesbylabel response for %s", label)
+	}
+	if len(entries) > 1 {
+		return "", fmt.Errorf("multiple destinations for %s", label)
+	}
+	for addr := range entries {
+		// Wallet labels can also refer to external address-book entries.
+		var info struct {
+			IsMine bool `json:"ismine"`
+		}
+		if err := rpc.Call(&info, "getaddressinfo", addr); err != nil {
+			return "", err
+		}
+		if !info.IsMine || addr == "" {
+			return "", fmt.Errorf("wallet does not own destination for %s", label)
+		}
+		return addr, nil
+	}
+	var addr string
+	if err := rpc.Call(&addr, "getnewaddress", label); err != nil {
+		return "", err
+	}
+	if addr == "" {
+		return "", fmt.Errorf("empty destination for %s", label)
+	}
+	return addr, nil
 }
 
 // getOrBuild returns the cached raw spend for (outpoint, kind), building and
 // caching it at most once.
 func (c *spendCache) getOrBuild(txid string, vout uint32, kind string, build func() (string, error)) (string, error) {
-	key := fmt.Sprintf("%s:%d:%s", txid, vout, kind)
+	key := spendKey(txid, vout, kind)
 	c.mu.Lock()
 	if c.raws == nil {
 		c.raws = make(map[string]string)
@@ -66,5 +139,5 @@ func (c *spendCache) replace(txid string, vout uint32, kind, raw string) {
 	if c.raws == nil {
 		c.raws = make(map[string]string)
 	}
-	c.raws[fmt.Sprintf("%s:%d:%s", txid, vout, kind)] = raw
+	c.raws[spendKey(txid, vout, kind)] = raw
 }
