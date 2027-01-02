@@ -13,12 +13,15 @@ import (
 	"github.com/aejkcs50/seqdex/daemon/pkg/perprelay"
 	"github.com/aejkcs50/seqdex/daemon/pkg/relaymesh"
 	"github.com/aejkcs50/seqdex/daemon/pkg/relayp2p"
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
+	"github.com/btcsuite/btcd/txscript"
+	"github.com/btcsuite/btcd/wire"
 )
 
 // record is one signed message that seqobd serves as JSON and the mesh carries as
 // the payload of an envelope.
 type record struct {
-	id      [32]byte // digest its author signed, which /v1/relay/sync also uses
+	id      [32]byte // what /v1/relay/sync uses: the signed digest, or lockID
 	slot    [32]byte // within a topic, a higher seq replaces a lower one
 	seq     uint64
 	maker   [32]byte
@@ -135,13 +138,32 @@ func offerRecord(t relaymesh.Topic, o perprelay.ClearingVaultOffer, now uint64) 
 	}, nil
 }
 
-// quoteRecord checks what needs no oracle. seqobd checks the quote against the
-// medians of its relay view.
+const maxBPS = 10_000
+
+// quoteRecord checks what needs no oracle, by the rules of perprelay. seqobd
+// checks the quote against the medians of its relay view.
 func quoteRecord(t relaymesh.Topic, q perprelay.PerpQuote, now uint64) (*record, error) {
 	id := q.Digest(t.Genesis())
-	switch {
-	case q.MarketID != t.MarketID():
+	market, err := perpmath.Lookup(int(q.MarketID))
+	if err != nil || q.MarketID != t.MarketID() || q.MarketID == 0 && q.PricedInBTC {
 		return nil, perprelay.ErrMarket
+	}
+	// seqobd refuses a quote whose session flag is wrong, so go by the flag.
+	imr := market.IMRBPS
+	if !q.SessionOpen {
+		imr *= 2
+	}
+	switch {
+	case q.QuoteID == [32]byte{}:
+		return nil, perprelay.ErrQuoteID
+	case q.Side != perprelay.Bid && q.Side != perprelay.Ask:
+		return nil, perprelay.ErrSide
+	case q.PriceE8 <= 0 || q.PriceE8 > perpmath.MaxPrice:
+		return nil, perprelay.ErrPrice
+	case q.SizeAtoms <= 0 || q.SizeAtoms > perpmath.MaxQuantity:
+		return nil, perprelay.ErrSize
+	case int64(q.MaxIMRBPS) < imr || q.MaxIMRBPS > maxBPS:
+		return nil, perprelay.ErrMargin
 	case q.ExpiresAt <= now:
 		return nil, perprelay.ErrExpired
 	case q.ExpiresAt-now > relaymesh.DefaultMaxTTL:
@@ -191,14 +213,53 @@ func decodeLock(b []byte) (griefing.LockNotice, error) {
 	return n, nil
 }
 
-// lockRecord checks the form only. The signature is over a script that just
-// seqobd's own evidence can name. Conflicting notices for one outpoint are kept
-// apart, for that evidence to pick one.
+// A deadline is a block height after that of the lock's anchor, and leaves room
+// for the emergency refund.
+const (
+	minLockDeadline = 2
+	maxLockDeadline = txscript.LockTimeThreshold - griefing.LongstopBlocks - 1
+)
+
+// lockRecord checks the form only, by the rules of griefing. The signature is over
+// a script that just seqobd's own evidence can name. As anyone can attach a bad
+// signature to the terms of a lock, the ID must cover the signature too, so that
+// such a notice never stands for the real one. Conflicting notices for one
+// outpoint are likewise kept apart, for that evidence to pick one.
 func lockRecord(n griefing.LockNotice) (*record, error) {
-	if len(n.Signature) == 0 || len(n.Signature) > maxLockSignature || n.Maker == [32]byte{} ||
-		n.Bitcoin.TxID == [32]byte{} || n.LockScript[0] != 0x51 || n.LockScript[1] != 32 {
+	if n.Maker == [32]byte{} || n.Bitcoin.TxID == [32]byte{} || n.Bitcoin.Vout == ^uint32(0) ||
+		n.LockScript[0] != 0x51 || n.LockScript[1] != 32 || n.LockScript == [34]byte{0x51, 32} ||
+		n.Deadline < minLockDeadline || n.Deadline > maxLockDeadline || !lockWitness(n.Signature) {
 		return nil, errLockNotice
 	}
-	id := n.Digest()
-	return &record{id: id, slot: id, maker: n.Maker, payload: encodeLock(n), message: n}, nil
+	payload := encodeLock(n)
+	id := lockID(payload)
+	return &record{id: id, slot: id, maker: n.Maker, payload: payload, message: n}, nil
+}
+
+// lockID must match the one in package api, which /v1/relay/sync uses.
+func lockID(payload []byte) [32]byte { return sha256.Sum256(payload) }
+
+// lockWitness reports whether a BIP-322 signature is the witness stack of a
+// key-path P2TR or a P2WPKH spend, the only ones that seqobd accepts.
+func lockWitness(signature []byte) bool {
+	reader := bytes.NewReader(signature)
+	count, err := wire.ReadVarInt(reader, 0)
+	if err != nil || count != 1 && count != 2 {
+		return false
+	}
+	var items [2][]byte
+	for i := range items[:count] {
+		if items[i], err = wire.ReadVarBytes(reader, 0, 73, "witness"); err != nil {
+			return false
+		}
+	}
+	sig, key := items[0], items[1]
+	if reader.Len() != 0 || len(sig) == 0 {
+		return false
+	}
+	all := sig[len(sig)-1] == byte(txscript.SigHashAll)
+	if count == 1 {
+		return len(sig) == schnorr.SignatureSize || len(sig) == schnorr.SignatureSize+1 && all
+	}
+	return all && len(key) == 33 && (key[0] == 2 || key[0] == 3)
 }

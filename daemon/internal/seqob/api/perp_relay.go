@@ -2,6 +2,8 @@ package api
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -44,6 +46,8 @@ const (
 	defaultRelayPostRate  = 1.0
 	defaultRelayPostBurst = 60.0
 	maxRelayRateClients   = 4096
+
+	maxLockTerm = 12 // Bitcoin blocks from anchor to deadline
 )
 
 type relayBucket struct {
@@ -186,7 +190,7 @@ func (p *perpRelay) init(genesis [32]byte) error {
 	if err != nil {
 		return err
 	}
-	locks, err := griefing.NewLockBook(12, verifyBIP322)
+	locks, err := griefing.NewLockBook(maxLockTerm, verifyBIP322)
 	if err != nil {
 		return err
 	}
@@ -554,19 +558,25 @@ func (p *perpRelay) registerLock(n griefing.LockNotice, now uint64) error {
 
 // openLocks serves both GET and sync. Visibility depends only on the current
 // view, so relays with the same notices and snapshot agree whatever views they
-// saw before. The evidence must still verify the ladder of these exact terms: a
-// reorg can commit the same outpoint to another lock. Hidden notices are
-// retained until expiry and can reappear.
+// saw before. The evidence must still pass every check that admits a notice: a
+// reorg can commit the same outpoint to another lock, or move its anchor or
+// funding. Hidden notices are retained until expiry and can reappear.
 func (p *perpRelay) openLocks(now uint64) ([]griefing.LockNotice, error) {
 	p.mu.RLock()
 	if p.expires != 0 && p.expires <= now {
 		p.mu.RUnlock()
 		return nil, errViewUnavailable
 	}
+	// An empty book applies the admission checks without the history of p.locks.
+	// The signatures were verified on registration.
+	current, err := griefing.NewLockBook(maxLockTerm, func([]byte, [32]byte, []byte) bool { return true })
+	if err != nil {
+		p.mu.RUnlock()
+		return nil, err
+	}
 	out := make([]griefing.LockNotice, 0, len(p.notices))
 	for outpoint, n := range p.notices {
-		ev, ok := p.evidence[outpoint]
-		if ok && ev.Unspent && ev.LadderVerified && ev.Terms == n.LockTerms {
+		if current.Register(n, p.evidence[outpoint], p.height) == nil {
 			out = append(out, n)
 		}
 	}
@@ -602,8 +612,21 @@ func (s *Server) handleLocks(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, n)
 }
 
-// These signed messages have no creation timestamp. Use zero and their
-// signing digests so independent relays agree regardless of arrival order.
+// lockID is the hash of a notice as it travels on the relay mesh: the fields of
+// LockTerms.Digest in the same order and encoding, then the signature. Without the
+// signature, a forged copy of the terms would have the ID of the real notice.
+// cmd/seqdexd computes the same ID.
+func lockID(n griefing.LockNotice) [32]byte {
+	b := append([]byte(nil), n.Bitcoin.TxID[:]...)
+	b = binary.LittleEndian.AppendUint32(b, n.Bitcoin.Vout)
+	b = append(b, n.LockScript[:]...)
+	b = binary.LittleEndian.AppendUint32(b, n.Deadline)
+	b = append(b, n.Maker[:]...)
+	return sha256.Sum256(append(b, n.Signature...))
+}
+
+// These signed messages have no creation timestamp. Use zero and their signing
+// digests, or lockID, so independent relays agree regardless of arrival order.
 func (p *perpRelay) relayKeys(topic relaymesh.Topic, now uint64) ([]relaymesh.RecordKey, error) {
 	if topic.Genesis() != p.genesis {
 		return nil, relaymesh.ErrWrongGenesis
@@ -631,7 +654,7 @@ func (p *perpRelay) relayKeys(topic relaymesh.Topic, now uint64) ([]relaymesh.Re
 			return nil, err
 		}
 		for _, n := range locks {
-			keys = append(keys, relaymesh.RecordKey{ID: n.Digest()})
+			keys = append(keys, relaymesh.RecordKey{ID: lockID(n)})
 		}
 	default:
 		return nil, relaymesh.ErrTopic

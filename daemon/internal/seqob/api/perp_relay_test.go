@@ -615,7 +615,7 @@ func TestRelaySync(t *testing.T) {
 	for topic, id := range map[string][32]byte{
 		makers: o.Digest(relayGenesis),
 		relaymesh.PerpQuotesTopic(relayGenesis, 1).String(): q.Digest(relayGenesis),
-		relaymesh.LocksTopic(relayGenesis).String():         n.Digest(),
+		relaymesh.LocksTopic(relayGenesis).String():         lockID(n),
 	} {
 		ours := [32]byte{99}
 		idx, err := relaymesh.NewIndex([]relaymesh.RecordKey{{ID: ours}})
@@ -731,7 +731,7 @@ func TestRelayLockViewHistory(t *testing.T) {
 					t.Fatalf("after %d earlier views: GET %d locks, sync %d ids, want visible %v",
 						len(history), len(got.Locks), len(ids), tc.visible)
 				}
-				if tc.visible && (!reflect.DeepEqual(got.Locks[0], n) || ids[0] != n.Digest()) {
+				if tc.visible && (!reflect.DeepEqual(got.Locks[0], n) || ids[0] != lockID(n)) {
 					t.Fatalf("wrong notice: GET %+v sync %x", got.Locks[0], ids[0])
 				}
 				gets, syncs = append(gets, get), append(syncs, sync)
@@ -755,6 +755,11 @@ func TestRelayLockEvidenceReplaced(t *testing.T) {
 		"maker":    func(e *griefing.LockEvidence) { e.Terms.Maker[0] ^= 1 },
 		"script":   func(e *griefing.LockEvidence) { e.Terms.LockScript[33] ^= 1 },
 		"ladder":   func(e *griefing.LockEvidence) { e.LadderVerified = false },
+		"anchor":   func(e *griefing.LockEvidence) { e.Anchor = 101 },
+		"term":     func(e *griefing.LockEvidence) { e.Anchor = 99 },
+		"created":  func(e *griefing.LockEvidence) { e.Created = 101 },
+		"surge":    func(e *griefing.LockEvidence) { e.Created, e.Surge = 96, true },
+		"fee":      func(e *griefing.LockEvidence) { e.FeeSat++ },
 	} {
 		t.Run(name, func(t *testing.T) {
 			before, after := relayView(), relayView()
@@ -782,7 +787,7 @@ func TestRelayLockEvidenceReplaced(t *testing.T) {
 				t.Fatal(err)
 			}
 			keys, err := early.relay.relayKeys(relaymesh.LocksTopic(relayGenesis), relayTime)
-			if err != nil || len(keys) != 1 || keys[0].ID != n.Digest() {
+			if err != nil || len(keys) != 1 || keys[0].ID != lockID(n) {
 				t.Fatalf("restored keys %x, err %v", keys, err)
 			}
 		})
@@ -838,5 +843,20 @@ func TestRelayConcurrentAccess(t *testing.T) {
 		if err := json.Unmarshal(got[field], &entries); err != nil || len(entries) != count {
 			t.Fatalf("%s: %d entries, %v", path, len(entries), err)
 		}
+	}
+}
+
+// Package cmd/seqdexd has the same vector, as both must compute the same ID.
+func TestLockIDVector(t *testing.T) {
+	n := griefing.LockNotice{
+		LockTerms: griefing.LockTerms{
+			Bitcoin: griefing.Outpoint{TxID: [32]byte{1}, Vout: 2}, LockScript: [34]byte{0x51, 32, 3},
+			Deadline: 112, Maker: [32]byte{4},
+		},
+		Signature: append([]byte{1, 64}, bytes.Repeat([]byte{5}, 64)...),
+	}
+	const want = "ea1856ffd9fc36ab5375337556b99779334e76acbabea230b43d4db7e1019482"
+	if got := fmt.Sprintf("%x", lockID(n)); got != want {
+		t.Fatalf("lock ID %s, want %s", got, want)
 	}
 }

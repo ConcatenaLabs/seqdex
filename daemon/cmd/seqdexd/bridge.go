@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"sort"
 	"time"
 
 	"github.com/aejkcs50/seqdex/daemon/pkg/relaymesh"
@@ -18,6 +19,7 @@ const (
 	maxBridgeRetry  = 10 * time.Minute
 	bridgeQueue     = 1024
 	lockEnvelopeTTL = 60 * 60 // seconds, renewed while seqobd lists the notice
+	maxWithdrawn    = 16384   // per topic
 )
 
 // bridge keeps the records of one seqobd and the mesh in step.
@@ -58,11 +60,18 @@ type bridgeTopic struct {
 	lastError string
 	envelopes map[[32]byte]bridgeEnvelope // by envelope ID
 	posts     map[[32]byte]postState      // by record ID
-	// withdrawn holds record IDs until the cancellation expires. A maker cancels
-	// an envelope, but the bridge withdraws the record in it: no other envelope
-	// with the same record, whoever signed it, brings it back in either direction.
-	// To list again, the maker signs a new record.
-	withdrawn map[[32]byte]uint64
+	// withdrawn holds the latest withdrawn record of each record slot until its
+	// cancellation expires. A maker cancels an envelope, but the bridge withdraws
+	// the record in it: no other envelope, whoever signed it, brings back that
+	// record or one it replaced, in either direction. To list again, the maker
+	// signs a record that supersedes it. Past maxWithdrawn, those that expire
+	// first go.
+	withdrawn map[[32]byte]withdrawal
+}
+
+type withdrawal struct {
+	record *record
+	until  uint64 // unix seconds
 }
 
 type envelopeSlot struct{ maker, offer [32]byte }
@@ -97,7 +106,7 @@ func bridgeTopics(topics []relaymesh.Topic) ([]*bridgeTopic, error) {
 		}
 		out = append(out, &bridgeTopic{
 			topic: t, path: path, envelopes: make(map[[32]byte]bridgeEnvelope),
-			posts: make(map[[32]byte]postState), withdrawn: make(map[[32]byte]uint64),
+			posts: make(map[[32]byte]postState), withdrawn: make(map[[32]byte]withdrawal),
 		})
 	}
 	if len(out) == 0 {
@@ -207,18 +216,47 @@ func (t *bridgeTopic) read(id [32]byte, e *relaymesh.Envelope) bridgeEnvelope {
 // withdraw marks the records of cancelled envelopes. Only the maker of a record
 // can withdraw it, and only by cancelling an envelope the bridge has read.
 func (t *bridgeTopic) withdraw(cancels map[envelopeSlot]bridgeEnvelope) {
+	now := unix()
 	for _, env := range t.envelopes {
 		c, ok := cancels[env.slot]
+		r := env.record
 		// A queued cancellation may be older than an envelope read from the store.
-		if ok && env.nonce < c.nonce && env.record != nil && env.record.maker == env.slot.maker {
-			t.withdrawn[env.record.id] = max(t.withdrawn[env.record.id], c.expires)
+		if !ok || env.nonce >= c.nonce || r == nil || r.maker != env.slot.maker {
+			continue
 		}
+		w := t.withdrawn[r.slot]
+		if w.until <= now {
+			w = withdrawal{}
+		}
+		if r.supersedes(w.record) {
+			w.record = r
+		}
+		w.until = max(w.until, c.expires)
+		t.withdrawn[r.slot] = w
+	}
+	excess := len(t.withdrawn) - maxWithdrawn
+	if excess <= 0 {
+		return
+	}
+	slots := make([][32]byte, 0, len(t.withdrawn))
+	for slot := range t.withdrawn {
+		slots = append(slots, slot)
+	}
+	sort.Slice(slots, func(i, j int) bool { return t.withdrawn[slots[i]].until < t.withdrawn[slots[j]].until })
+	for _, slot := range slots[:excess] {
+		delete(t.withdrawn, slot)
 	}
 }
 
+// withheld reports whether r or a record that replaced it is withdrawn.
+func (t *bridgeTopic) withheld(r *record, now uint64) bool {
+	w, ok := t.withdrawn[r.slot]
+	return ok && w.until > now && !r.supersedes(w.record)
+}
+
 // load returns the latest record on the mesh for each slot. byID leaves out the
-// withdrawn ones. bySlot keeps them, as an older record that they replaced must
-// not take their place.
+// withdrawn ones. bySlot keeps them, even when no envelope carries them any more,
+// as an older record that they replaced must not take their place.
 func (t *bridgeTopic) load(store *relaymesh.Store) (byID, bySlot map[[32]byte]*record) {
 	now := unix()
 	live := make(map[[32]byte]bridgeEnvelope)
@@ -240,9 +278,9 @@ func (t *bridgeTopic) load(store *relaymesh.Store) (byID, bySlot map[[32]byte]*r
 	// seqobd cannot withdraw a record. Do not pass one on, either way, that its
 	// maker has taken off the mesh.
 	t.withdraw(cancels)
-	for id, until := range t.withdrawn {
-		if until <= now {
-			delete(t.withdrawn, id)
+	for slot, w := range t.withdrawn {
+		if w.until <= now {
+			delete(t.withdrawn, slot)
 		}
 	}
 	t.envelopes = live
@@ -257,9 +295,14 @@ func (t *bridgeTopic) load(store *relaymesh.Store) (byID, bySlot map[[32]byte]*r
 			bySlot[r.slot] = r
 		}
 	}
+	for slot, w := range t.withdrawn {
+		if w.record.supersedes(bySlot[slot]) {
+			bySlot[slot] = w.record
+		}
+	}
 	byID = make(map[[32]byte]*record, len(bySlot))
 	for _, r := range bySlot {
-		if _, withdrawn := t.withdrawn[r.id]; !withdrawn {
+		if !t.withheld(r, now) {
 			byID[r.id] = r
 		}
 	}
@@ -373,12 +416,14 @@ func (b *bridge) compare(ctx context.Context, t *bridgeTopic) ([]*record, error)
 // announce publishes the listed records that are new to the mesh, in the order of
 // seqobd, which puts the best quotes first. It stops at the first refusal: that is
 // a full topic or the rate limit of our key, and the next round goes on from there.
+// bySlot also holds back what is withdrawn.
 func (b *bridge) announce(ctx context.Context, t *bridgeTopic, listed []*record, ours, bySlot map[[32]byte]*record) error {
 	for _, r := range listed {
-		if _, withdrawn := t.withdrawn[r.id]; withdrawn || ours[r.id] != nil {
+		if ours[r.id] != nil || !r.supersedes(bySlot[r.slot]) {
 			continue
 		}
-		if !r.supersedes(bySlot[r.slot]) {
+		// The mesh would refuse a record that expires on the way.
+		if r.expires != 0 && r.expires <= unix()+1 {
 			continue
 		}
 		e, err := b.envelope(t.topic, r)
@@ -416,7 +461,8 @@ func (b *bridge) envelope(t relaymesh.Topic, r *record) (*relaymesh.Envelope, er
 // post offers a record to seqobd unless it is withdrawn or held back. An error
 // means that the topic should rest, and not that the record was refused.
 func (b *bridge) post(ctx context.Context, t *bridgeTopic, r *record) error {
-	if _, withdrawn := t.withdrawn[r.id]; withdrawn {
+	// The withdrawal may have expired since the last round.
+	if t.withheld(r, unix()) {
 		return nil
 	}
 	now := time.Now()

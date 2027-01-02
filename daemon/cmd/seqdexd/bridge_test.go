@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -699,7 +700,7 @@ func TestRecordEncoding(t *testing.T) {
 		id      [32]byte
 		message interface{}
 	}{
-		{relaymesh.LocksTopic(g), encodeLock(notice), notice.Digest(), notice},
+		{relaymesh.LocksTopic(g), encodeLock(notice), lockID(encodeLock(notice)), notice},
 		{relaymesh.PerpMakersTopic(g), offer.Encode(), offer.Digest(g), offer},
 		{relaymesh.PerpQuotesTopic(g, 1), quote.Encode(), quote.Digest(g), quote},
 	} {
@@ -747,6 +748,288 @@ func TestBridgeOptions(t *testing.T) {
 	} {
 		if _, err := parseOptions(append([]string{"-genesis", chain}, args...)); err == nil {
 			t.Fatalf("accepted %v", args)
+		}
+	}
+}
+
+// Package api has the same vector, as both must compute the same ID.
+func TestLockIDVector(t *testing.T) {
+	n := griefing.LockNotice{
+		LockTerms: griefing.LockTerms{
+			Bitcoin: griefing.Outpoint{TxID: [32]byte{1}, Vout: 2}, LockScript: [34]byte{0x51, 32, 3},
+			Deadline: 112, Maker: [32]byte{4},
+		},
+		Signature: append([]byte{1, 64}, bytes.Repeat([]byte{5}, 64)...),
+	}
+	const want = "ea1856ffd9fc36ab5375337556b99779334e76acbabea230b43d4db7e1019482"
+	if got := fmt.Sprintf("%x", lockID(encodeLock(n))); got != want {
+		t.Fatalf("lock ID %s, want %s", got, want)
+	}
+}
+
+// Anyone can attach a bad signature to the terms of a lock. That must not keep the
+// signed notice from crossing the bridge in either direction.
+func TestBridgeForgedLockDoesNotBlockNotice(t *testing.T) {
+	ctx := context.Background()
+	topic := relaymesh.LocksTopic(chainID(t))
+	setup := func(t *testing.T) (*seqobd, node, griefing.LockNotice, []*relaymesh.Envelope) {
+		n, evidence := lock(t, 1)
+		s := newSeqobd(t, chain, evidence)
+		node := newNode(t, bridgeOptions(t, s.URL), false)
+		node.reconcile(ctx)
+		// Several, as one of two records with the same ID would win by chance.
+		var forged []*relaymesh.Envelope
+		for i := range 20 {
+			bad := n
+			bad.Signature = bytes.Clone(n.Signature)
+			bad.Signature[2+i] ^= 1
+			forged = append(forged, newSigner(t).envelope(t, topic, 1, encodeLock(bad)))
+		}
+		return s, node, n, forged
+	}
+	serves := func(t *testing.T, s *seqobd, n griefing.LockNotice) {
+		t.Helper()
+		var got struct{ Locks []griefing.LockNotice }
+		must(t, json.Unmarshal([]byte(s.get(t, "/v1/locks")), &got))
+		if !reflect.DeepEqual(got.Locks, []griefing.LockNotice{n}) {
+			t.Fatalf("seqobd serves %+v", got.Locks)
+		}
+	}
+	t.Run("seqobd to mesh", func(t *testing.T) {
+		s, node, n, forged := setup(t)
+		for _, e := range forged {
+			node.put(t, e)
+		}
+		s.post(t, "/v1/locks", n)
+		node.reconcile(ctx)
+		for _, e := range node.Store().Snapshot(topic, unix()) {
+			if bytes.Equal(e.Payload, encodeLock(n)) {
+				return
+			}
+		}
+		t.Fatal("the signed notice did not reach the mesh")
+	})
+	t.Run("mesh to seqobd by gossip", func(t *testing.T) {
+		s, node, n, forged := setup(t)
+		real := newSigner(t).envelope(t, topic, 1, encodeLock(n))
+		for _, e := range []*relaymesh.Envelope{forged[0], real} {
+			node.put(t, e)
+			node.gossip(ctx, e)
+		}
+		serves(t, s, n)
+	})
+	t.Run("mesh to seqobd by reconciliation", func(t *testing.T) {
+		s, node, n, forged := setup(t)
+		for _, e := range append(forged, newSigner(t).envelope(t, topic, 1, encodeLock(n))) {
+			node.put(t, e)
+		}
+		node.reconcile(ctx)
+		serves(t, s, n)
+	})
+}
+
+// The cancellation takes the place of the only envelope with the latest offer. The
+// offer that it replaced is still on the mesh or in seqobd, and must stay there.
+func TestBridgeWithdrawalDoesNotReviveOlderRecord(t *testing.T) {
+	ctx := context.Background()
+	makers := relaymesh.PerpMakersTopic(chainID(t))
+	for _, test := range []struct {
+		name             string
+		gossiped, listed bool
+	}{
+		{"reconciled", false, false},
+		{"gossiped", true, false},
+		{"listed by seqobd", false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := newSeqobd(t, chain)
+			n := newNode(t, bridgeOptions(t, s.URL), false)
+			n.reconcile(ctx)
+			topic := n.byTopic[makers]
+			maker, otherBridge := newSigner(t), newSigner(t)
+			old, latest := maker.offer(t, 1), maker.offer(t, 2)
+			n.put(t, maker.envelope(t, makers, 1, latest.Encode()))
+			older := otherBridge.envelope(t, makers, 1, old.Encode())
+			posts := 0
+			if test.listed {
+				s.post(t, "/v1/perp/makers", old)
+				posts++
+			} else {
+				n.put(t, older)
+			}
+			topic.load(n.Store())
+			cancel := maker.cancel(t, makers, 1, 2)
+			n.put(t, cancel)
+			if test.gossiped {
+				n.gossip(ctx, cancel)
+				n.gossip(ctx, older)
+			}
+			before := n.Store().Keys(makers, unix())
+			for range 3 {
+				n.reconcile(ctx)
+			}
+			n.gossip(ctx, older)
+			if c := s.count("POST /v1/perp/makers"); c != posts {
+				t.Fatalf("%d posts, want %d", c, posts)
+			}
+			if after := n.Store().Keys(makers, unix()); !reflect.DeepEqual(after, before) {
+				t.Fatalf("%d envelopes became %d", len(before), len(after))
+			}
+		})
+	}
+}
+
+func TestBridgeWithdrawalExpiry(t *testing.T) {
+	s := newSeqobd(t, chain)
+	n := newNode(t, bridgeOptions(t, s.URL), false)
+	topic := n.byTopic[relaymesh.PerpMakersTopic(chainID(t))]
+	r, err := offerRecord(topic.topic, newSigner(t).offer(t, 1), unix())
+	must(t, err)
+	for want, until := range []uint64{unix() + 60, unix()} {
+		topic.withdrawn[r.slot] = withdrawal{r, until}
+		must(t, n.post(context.Background(), topic, r))
+		if c := s.count("POST /v1/perp/makers"); c != want {
+			t.Fatalf("%d posts, want %d", c, want)
+		}
+	}
+}
+
+func TestBridgeWithdrawalsAreBounded(t *testing.T) {
+	topics, err := bridgeTopics([]relaymesh.Topic{relaymesh.PerpMakersTopic(chainID(t))})
+	must(t, err)
+	topic := topics[0]
+	const extra = 10
+	cancels := make(map[envelopeSlot]bridgeEnvelope)
+	key := func(i int) [32]byte { return [32]byte{byte(i), byte(i >> 8), 1} }
+	for i := range maxWithdrawn + extra {
+		slot := envelopeSlot{maker: key(i)}
+		r := &record{id: key(i), slot: key(i), maker: key(i)}
+		topic.envelopes[key(i)] = bridgeEnvelope{slot: slot, nonce: 1, record: r}
+		cancels[slot] = bridgeEnvelope{slot: slot, nonce: 2, cancel: true, expires: unix() + 100 + uint64(i)}
+	}
+	topic.withdraw(cancels)
+	if len(topic.withdrawn) != maxWithdrawn {
+		t.Fatalf("%d withdrawals", len(topic.withdrawn))
+	}
+	for i := range extra {
+		if _, ok := topic.withdrawn[key(i)]; ok {
+			t.Fatalf("kept withdrawal %d, which expires before others", i)
+		}
+	}
+}
+
+// A listed offer on the verge of expiry does not end the announcements.
+func TestBridgeAnnounceSkipsExpiring(t *testing.T) {
+	n := newNode(t, bridgeOptions(t, newSeqobd(t, chain).URL), false)
+	makers := relaymesh.PerpMakersTopic(chainID(t))
+	var listed []*record
+	for _, left := range []uint64{0, 1, 600} {
+		maker := newSigner(t)
+		o := maker.offer(t, 1)
+		r, err := offerRecord(makers, o, unix())
+		must(t, err)
+		r.expires = unix() + left
+		listed = append(listed, r)
+	}
+	must(t, n.announce(context.Background(), n.byTopic[makers], listed, nil, nil))
+	got := n.Store().Snapshot(makers, unix())
+	if len(got) != 1 || !bytes.Equal(got[0].Payload, listed[2].payload) {
+		t.Fatalf("%d offers announced", len(got))
+	}
+}
+
+func TestStaticRecordChecks(t *testing.T) {
+	g, maker := chainID(t), newSigner(t)
+	quote := func(market uint8, change func(*perprelay.PerpQuote)) error {
+		q := maker.quote(t, 1)
+		q.MarketID = market
+		change(&q)
+		q.Signature = maker.sign(t, q.Digest(g))
+		_, err := quoteRecord(relaymesh.PerpQuotesTopic(g, market), q, unix())
+		return err
+	}
+	imr := func(market int) uint16 {
+		m, err := perpmath.Lookup(market)
+		must(t, err)
+		return uint16(m.IMRBPS)
+	}
+	for name, change := range map[string]func(*perprelay.PerpQuote){
+		"ask":           func(q *perprelay.PerpQuote) { q.Side = perprelay.Ask },
+		"priced in BTC": func(q *perprelay.PerpQuote) { q.PricedInBTC = true },
+		"limits":        func(q *perprelay.PerpQuote) { q.PriceE8, q.SizeAtoms = perpmath.MaxPrice, perpmath.MaxQuantity },
+		"least margin":  func(q *perprelay.PerpQuote) { q.MaxIMRBPS = imr(1) },
+		"closed margin": func(q *perprelay.PerpQuote) { q.SessionOpen, q.MaxIMRBPS = false, 2*imr(1) },
+	} {
+		if err := quote(1, change); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for _, test := range []struct {
+		name   string
+		market uint8
+		change func(*perprelay.PerpQuote)
+		want   error
+	}{
+		{"no quote ID", 1, func(q *perprelay.PerpQuote) { q.QuoteID = [32]byte{} }, perprelay.ErrQuoteID},
+		{"no side", 1, func(q *perprelay.PerpQuote) { q.Side = 0 }, perprelay.ErrSide},
+		{"other side", 1, func(q *perprelay.PerpQuote) { q.Side = perprelay.Ask + 1 }, perprelay.ErrSide},
+		{"no price", 1, func(q *perprelay.PerpQuote) { q.PriceE8 = 0 }, perprelay.ErrPrice},
+		{"high price", 1, func(q *perprelay.PerpQuote) { q.PriceE8 = perpmath.MaxPrice + 1 }, perprelay.ErrPrice},
+		{"negative size", 1, func(q *perprelay.PerpQuote) { q.SizeAtoms = -1 }, perprelay.ErrSize},
+		{"large size", 1, func(q *perprelay.PerpQuote) { q.SizeAtoms = perpmath.MaxQuantity + 1 }, perprelay.ErrSize},
+		{"BTC in BTC", 0, func(q *perprelay.PerpQuote) { q.PricedInBTC = true }, perprelay.ErrMarket},
+		{"low margin", 1, func(q *perprelay.PerpQuote) { q.MaxIMRBPS = imr(1) - 1 }, perprelay.ErrMargin},
+		{"low closed margin", 1, func(q *perprelay.PerpQuote) { q.SessionOpen, q.MaxIMRBPS = false, 2*imr(1)-1 }, perprelay.ErrMargin},
+		{"high margin", 1, func(q *perprelay.PerpQuote) { q.MaxIMRBPS = maxBPS + 1 }, perprelay.ErrMargin},
+	} {
+		if err := quote(test.market, test.change); !errors.Is(err, test.want) {
+			t.Errorf("%s: %v, want %v", test.name, err, test.want)
+		}
+	}
+
+	// A witness stack of items, each shorter than 253 bytes.
+	stack := func(items ...[]byte) []byte {
+		b := []byte{byte(len(items))}
+		for _, item := range items {
+			b = append(append(b, byte(len(item))), item...)
+		}
+		return b
+	}
+	ending := func(n int, last byte) []byte { return append(make([]byte, n-1), last) }
+	pub := append([]byte{2}, make([]byte, 32)...)
+	good, _ := lock(t, 1)
+	for name, change := range map[string]func(*griefing.LockNotice){
+		"unchanged":     func(*griefing.LockNotice) {},
+		"explicit ALL":  func(n *griefing.LockNotice) { n.Signature = stack(ending(65, 1)) },
+		"P2WPKH":        func(n *griefing.LockNotice) { n.Signature = stack(ending(72, 1), pub) },
+		"last deadline": func(n *griefing.LockNotice) { n.Deadline = maxLockDeadline },
+	} {
+		n := good
+		change(&n)
+		if _, err := lockRecord(n); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for name, change := range map[string]func(*griefing.LockNotice){
+		"null vout":        func(n *griefing.LockNotice) { n.Bitcoin.Vout = ^uint32(0) },
+		"zero output key":  func(n *griefing.LockNotice) { n.LockScript = [34]byte{0x51, 32} },
+		"no deadline":      func(n *griefing.LockNotice) { n.Deadline = 0 },
+		"late deadline":    func(n *griefing.LockNotice) { n.Deadline = maxLockDeadline + 1 },
+		"no signature":     func(n *griefing.LockNotice) { n.Signature = nil },
+		"no items":         func(n *griefing.LockNotice) { n.Signature = stack() },
+		"empty item":       func(n *griefing.LockNotice) { n.Signature = stack(nil) },
+		"three items":      func(n *griefing.LockNotice) { n.Signature = stack(ending(64, 1), pub, pub) },
+		"short item":       func(n *griefing.LockNotice) { n.Signature = stack(ending(63, 1)) },
+		"other hash type":  func(n *griefing.LockNotice) { n.Signature = stack(ending(65, 2)) },
+		"P2WPKH hash type": func(n *griefing.LockNotice) { n.Signature = stack(ending(72, 2), pub) },
+		"P2WPKH key":       func(n *griefing.LockNotice) { n.Signature = stack(ending(72, 1), pub[:32]) },
+		"cut short":        func(n *griefing.LockNotice) { n.Signature = good.Signature[:60] },
+		"trailing byte":    func(n *griefing.LockNotice) { n.Signature = append(bytes.Clone(good.Signature), 0) },
+	} {
+		n := good
+		change(&n)
+		if _, err := lockRecord(n); err == nil {
+			t.Errorf("%s: accepted", name)
 		}
 	}
 }
