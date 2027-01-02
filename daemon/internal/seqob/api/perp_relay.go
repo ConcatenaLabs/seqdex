@@ -554,7 +554,9 @@ func (p *perpRelay) registerLock(n griefing.LockNotice, now uint64) error {
 
 // openLocks serves both GET and sync. Visibility depends only on the current
 // view, so relays with the same notices and snapshot agree whatever views they
-// saw before. Hidden notices are retained until expiry and can reappear.
+// saw before. The evidence must still verify the ladder of these exact terms: a
+// reorg can commit the same outpoint to another lock. Hidden notices are
+// retained until expiry and can reappear.
 func (p *perpRelay) openLocks(now uint64) ([]griefing.LockNotice, error) {
 	p.mu.RLock()
 	if p.expires != 0 && p.expires <= now {
@@ -563,7 +565,8 @@ func (p *perpRelay) openLocks(now uint64) ([]griefing.LockNotice, error) {
 	}
 	out := make([]griefing.LockNotice, 0, len(p.notices))
 	for outpoint, n := range p.notices {
-		if ev, ok := p.evidence[outpoint]; ok && ev.Unspent {
+		ev, ok := p.evidence[outpoint]
+		if ok && ev.Unspent && ev.LadderVerified && ev.Terms == n.LockTerms {
 			out = append(out, n)
 		}
 	}

@@ -7,7 +7,8 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 )
 
-func verify(pubkey, digest [32]byte, signature [64]byte) bool {
+// VerifySchnorr checks a BIP-340 signature by an x-only key.
+func VerifySchnorr(pubkey, digest [32]byte, signature [64]byte) bool {
 	key, err := schnorr.ParsePubKey(pubkey[:])
 	if err != nil {
 		return false

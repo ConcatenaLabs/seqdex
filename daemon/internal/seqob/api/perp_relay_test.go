@@ -657,6 +657,14 @@ func TestRelayLockViewHistory(t *testing.T) {
 	spent := relayView()
 	spent.Evidence = []griefing.LockEvidence{e}
 	omitted := relayView()
+	e.Unspent = true
+	e.LadderVerified = false
+	unverified := relayView()
+	unverified.Evidence = []griefing.LockEvidence{e}
+	e.LadderVerified = true
+	e.Terms.Deadline++
+	replaced := relayView()
+	replaced.Evidence = []griefing.LockEvidence{e}
 
 	idx, err := relaymesh.NewIndex(nil)
 	if err != nil {
@@ -696,10 +704,12 @@ func TestRelayLockViewHistory(t *testing.T) {
 		{"omitted", omitted, false},
 		{"unspent", unspent, true},
 		{"spent", spent, false},
+		{"unverified ladder", unverified, false},
+		{"other terms", replaced, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var gets, syncs []string
-			for _, history := range [][]RelayView{nil, {spent}, {omitted}, {spent, omitted}} {
+			for _, history := range [][]RelayView{nil, {spent}, {omitted}, {spent, omitted}, {unverified}, {replaced}} {
 				s := relayServer(t, &unspent)
 				h := s.Handler()
 				relayHTTP(t, h, "POST", locksURL, n, 200, nil)
@@ -731,6 +741,49 @@ func TestRelayLockViewHistory(t *testing.T) {
 					t.Fatalf("history %d diverged: GET %s vs %s, sync %s vs %s",
 						i, gets[i], gets[0], syncs[i], syncs[0])
 				}
+			}
+		})
+	}
+}
+
+// A relay that saw the evidence change must agree with one that only ever had
+// the later evidence, which refuses the notice outright.
+func TestRelayLockEvidenceReplaced(t *testing.T) {
+	n, e := relayNotice(t, 1)
+	for name, change := range map[string]func(*griefing.LockEvidence){
+		"deadline": func(e *griefing.LockEvidence) { e.Terms.Deadline-- },
+		"maker":    func(e *griefing.LockEvidence) { e.Terms.Maker[0] ^= 1 },
+		"script":   func(e *griefing.LockEvidence) { e.Terms.LockScript[33] ^= 1 },
+		"ladder":   func(e *griefing.LockEvidence) { e.LadderVerified = false },
+	} {
+		t.Run(name, func(t *testing.T) {
+			before, after := relayView(), relayView()
+			before.Evidence = []griefing.LockEvidence{e}
+			changed := e
+			change(&changed)
+			after.Evidence = []griefing.LockEvidence{changed}
+
+			early, late := relayServer(t, &before), relayServer(t, &after)
+			relayHTTP(t, early.Handler(), "POST", locksURL, n, 200, nil)
+			relayHTTP(t, late.Handler(), "POST", locksURL, n, 400, nil)
+			if err := early.SetRelayView(after); err != nil {
+				t.Fatal(err)
+			}
+			for _, s := range []*Server{early, late} {
+				var got struct{ Locks []griefing.LockNotice }
+				relayHTTP(t, s.Handler(), "GET", locksURL, nil, 200, &got)
+				keys, err := s.relay.relayKeys(relaymesh.LocksTopic(relayGenesis), relayTime)
+				if err != nil || len(got.Locks) != 0 || len(keys) != 0 {
+					t.Fatalf("GET %d locks, sync %d keys, err %v", len(got.Locks), len(keys), err)
+				}
+			}
+			// Restored evidence brings the retained notice back.
+			if err := early.SetRelayView(before); err != nil {
+				t.Fatal(err)
+			}
+			keys, err := early.relay.relayKeys(relaymesh.LocksTopic(relayGenesis), relayTime)
+			if err != nil || len(keys) != 1 || keys[0].ID != n.Digest() {
+				t.Fatalf("restored keys %x, err %v", keys, err)
 			}
 		})
 	}
