@@ -133,6 +133,7 @@ type countingNode struct {
 	calls   []rpcCall
 	spks    map[string]string                 // address -> scriptPubKey hex
 	issued  map[string]bool                   // scriptPubKey hex of each address given out
+	labels  map[string]string                 // label -> the address given out under it
 	funded  map[string]map[string]interface{} // txid -> its one output
 	spends  []string                          // raw hex of each broadcast
 	spendTx map[string]bool                   // txid of each broadcast
@@ -140,7 +141,7 @@ type countingNode struct {
 
 func newCountingNode(t *testing.T) *countingNode {
 	t.Helper()
-	n := &countingNode{spks: map[string]string{}, issued: map[string]bool{},
+	n := &countingNode{spks: map[string]string{}, issued: map[string]bool{}, labels: map[string]string{},
 		funded: map[string]map[string]interface{}{}, spendTx: map[string]bool{}}
 	n.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -178,7 +179,18 @@ func (n *countingNode) answer(method string, params []json.RawMessage) (interfac
 		i := len(n.issued) + 1
 		addr, spk := fmt.Sprintf("tsq1qdestination%04d", i), fmt.Sprintf("0014%040x", i)
 		n.spks[addr], n.issued[spk] = spk, true
+		if arg != "" {
+			n.labels[arg] = addr
+		}
 		return addr, 0
+	case "getaddressesbylabel":
+		addr, ok := n.labels[arg]
+		if !ok {
+			return nil, -11
+		}
+		return map[string]interface{}{addr: map[string]string{"purpose": "receive"}}, 0
+	case "getaddressinfo":
+		return map[string]bool{"ismine": true}, 0
 	case "decodescript":
 		return map[string]string{"p2sh": n.p2shLocked(arg)}, 0
 	case "validateaddress":
@@ -766,8 +778,7 @@ func TestSubmarineFillClaimsToAWalletAddressAndRequotesWithout(t *testing.T) {
 		paid[dest] = true
 
 		// From the lift to the quote after it: the claim's destination before its broadcast,
-		// the address Chain.Mine takes after it (to mine a block, which only regtest does),
-		// then the burial check of that very claim, and no address from there on.
+		// then the burial check of that very claim, and no address from the broadcast on.
 		calls := n.takeCalls()
 		sent, buried := indexCall(calls, "sendrawtransaction", raws[i]), indexCall(calls, "getrawtransaction", claim)
 		if sent < 0 || buried < sent {
@@ -779,7 +790,7 @@ func TestSubmarineFillClaimsToAWalletAddressAndRequotesWithout(t *testing.T) {
 			want  int
 		}{
 			{"up to the broadcast of the claim", calls[:sent], 1},
-			{"from the broadcast to the burial check", calls[sent:buried], 1},
+			{"from the broadcast to the burial check", calls[sent:buried], 0},
 			{"from the burial check to the requote", calls[buried:], 0},
 		} {
 			if got := countCalls(part.calls, "getnewaddress"); got != part.want {
@@ -795,8 +806,7 @@ func TestSubmarineFillClaimsToAWalletAddressAndRequotesWithout(t *testing.T) {
 
 // The other three spends these makers make: the claim of a sub-asset buyer's on-chain leg,
 // and the refunds of a sub-asset seller's and a submarine seller's own locks. No two spends
-// pay the same address, and each takes the same number of them: its destination and, for the
-// two that call Chain.Mine after their broadcast, the one that takes.
+// pay the same address, and each takes one address: its destination.
 func TestSubAssetAndReverseSubmarineSpendsPayAWalletAddress(t *testing.T) {
 	const locktime, amount, fee = 900, 1_000_000, 1000
 	for _, tc := range []struct {
@@ -813,11 +823,11 @@ func TestSubAssetAndReverseSubmarineSpendsPayAWalletAddress(t *testing.T) {
 			}
 			_, err := ops.ClaimBTCLeg(leg, key, fee)
 			return err
-		}, true, 2},
+		}, true, 1},
 		{"subasset-sell refund", addrTestQuote, func(c *xchain.Chain, leg *xchain.LegLock, key *xchain.Key, secret, _ []byte) error {
 			_, err := client.NewLiveSubAssetSellMakerOpsSeq(c, addrTestQuote, nil, secret).RefundBTCLeg(leg, key, locktime, fee)
 			return err
-		}, false, 2},
+		}, false, 1},
 		{"submarine sell refund", addrTestAsset, func(c *xchain.Chain, leg *xchain.LegLock, key *xchain.Key, secret, _ []byte) error {
 			ops := &client.LiveSubReverseMakerOps{Sub: xchain.NewSubmarineSwap(c, nil, xchain.NewHashLock(secret))}
 			raw, err := ops.RefundReverseSEQ(leg, key, locktime, fee)
