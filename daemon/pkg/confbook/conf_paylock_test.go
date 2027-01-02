@@ -1,6 +1,7 @@
 package confbook
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -162,12 +163,97 @@ func TestPayLockFalseSplit(t *testing.T) {
 	check(t, VerifyPayLockTerms(p), ErrOpening)
 }
 
+// eachEntry changes one ladder entry at a time. Step 0 has a change output and
+// step 1 spends all of the funding on the fee.
+func eachEntry(t *testing.T, want error, change func(p *PayLockTerms, ladder []LadderEntry, step int)) {
+	t.Helper()
+	for i, leaf := range []string{"claim", "refund", "emergency"} {
+		for step, outputs := range []int{5, 4} {
+			t.Run(fmt.Sprintf("%s step %d", leaf, step), func(t *testing.T) {
+				p := payLock(t)
+				ladder := [][]LadderEntry{p.Claim, p.Refund, p.EmergencyRefund}[i]
+				if len(ladder[step].Outputs) != outputs {
+					t.Fatal("wrong output count")
+				}
+				change(&p, ladder, step)
+				check(t, VerifyPayLockTerms(p), want)
+			})
+		}
+	}
+}
+
 func TestPayLockReusedCarrierGenerator(t *testing.T) {
-	p := payLock(t)
-	e := &p.Claim[0]
-	e.CarrierOpening = &Opening{S: p.LockOpening.S, R: e.CarrierOpening.R}
-	e.Outputs[2].Coin = committed(t, e.Outputs[2].Amount, *e.CarrierOpening)
-	check(t, VerifyPayLockTerms(p), ErrCarrier)
+	eachEntry(t, ErrCarrier, func(p *PayLockTerms, ladder []LadderEntry, step int) {
+		e := &ladder[step]
+		e.CarrierOpening = &Opening{S: p.LockOpening.S, R: e.CarrierOpening.R}
+		e.Outputs[2].Coin = committed(t, e.Outputs[2].Amount, *e.CarrierOpening)
+	})
+}
+
+func TestPayLockReusedInputGenerator(t *testing.T) {
+	lock, credit, other := AssetID{3}, AssetID{4}, AssetID{5}
+	// The receipt and carrier always add up to the lock: 20*5 + 9 = 109.
+	receipt, carrier := Opening{scalar(2), scalar(4)}, Opening{scalar(8), scalar(65)}
+	bareReceipt, bareCarrier := Opening{R: scalar(44)}, Opening{R: scalar(65)}
+	blinded := func(in *Input) { in.AssetGenerator, in.ValueCommitment = point(3), point(4) }
+	for name, tc := range map[string]struct {
+		funding, carrier AssetID
+		receiptOpening   Opening
+		carrierOpening   Opening
+		malform          func(*Input)
+		want             error
+	}{
+		"carrier matches credit":       {other, credit, receipt, bareCarrier, nil, ErrCarrier},
+		"carrier matches funding":      {other, other, receipt, bareCarrier, nil, ErrCarrier},
+		"carrier matches lock funding": {lock, lock, receipt, bareCarrier, nil, ErrCarrier},
+		"receipt matches lock funding": {lock, lock, bareReceipt, carrier, nil, ErrReblind},
+		"fresh credit carrier":         {other, credit, receipt, carrier, nil, nil},
+		"fresh funding carrier":        {other, other, receipt, carrier, nil, nil},
+		"fresh lock carrier":           {lock, lock, receipt, carrier, nil, nil},
+		// Funding that is not explicit has no H_0 to collide with.
+		"blinded funding, bare carrier": {other, other, receipt, bareCarrier, blinded, ErrFee},
+		"blinded funding, bare receipt": {lock, lock, bareReceipt, carrier, blinded, ErrFee},
+		"partial funding, bare carrier": {other, other, receipt, bareCarrier,
+			func(in *Input) { in.ValueCommitment = point(4) }, ErrFee},
+	} {
+		t.Run(name, func(t *testing.T) {
+			eachEntry(t, tc.want, func(p *PayLockTerms, ladder []LadderEntry, step int) {
+				// All entries of a ladder pay fees in the same asset.
+				for i := range ladder {
+					ladder[i].Inputs[2].Asset = tc.funding
+					for j := range ladder[i].Outputs[3:] {
+						ladder[i].Outputs[3+j].Asset = tc.funding
+					}
+				}
+				e := &ladder[step]
+				e.ReceiptOpening, e.CarrierOpening = &tc.receiptOpening, &tc.carrierOpening
+				e.Outputs[0].Coin = committed(t, p.Lock.Amount, tc.receiptOpening)
+				e.Outputs[2].Coin = committed(t, Amount{Asset: tc.carrier}, tc.carrierOpening)
+				if tc.malform != nil {
+					tc.malform(&e.Inputs[2])
+				}
+			})
+		})
+	}
+}
+
+func TestPayLockCarrierAsset(t *testing.T) {
+	for name, tc := range map[string]struct {
+		asset AssetID
+		want  error
+	}{
+		"lock":    {AssetID{3}, nil},
+		"credit":  {AssetID{4}, nil},
+		"funding": {AssetID{5}, nil},
+		"phantom": {AssetID{9}, ErrCarrier},
+	} {
+		t.Run(name, func(t *testing.T) {
+			eachEntry(t, tc.want, func(_ *PayLockTerms, ladder []LadderEntry, step int) {
+				e := &ladder[step]
+				e.Outputs[2].Coin = committed(t, Amount{Asset: tc.asset}, *e.CarrierOpening)
+			})
+		})
+	}
 }
 
 func TestFullWidthRate(t *testing.T) {
